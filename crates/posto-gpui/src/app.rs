@@ -7,11 +7,14 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::button::Button;
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Action as GpuiAction, AsyncApp, Context, Entity, FocusHandle, Global, InteractiveElement as _,
-    IntoElement, KeyBinding, Render, Styled as _, Task, TestSupportExt as _, WeakEntity, Window,
-    div,
+    Action as GpuiAction, App, AppContext as _, AsyncApp, Context, Entity, FocusHandle, Global,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, ScrollHandle,
+    Styled as _, Subscription, Task, TestSupportExt as _, WeakEntity, Window, div, px,
 };
 use posto_core::classify::{self, Classifier, ClassifyReport, JEV_BASE_URL, JevClient, Tray};
 use posto_core::config::{Account, Config, Secrets};
@@ -3725,21 +3728,92 @@ impl AppState {
         self.last_sync = None;
         cx.notify();
     }
+
+    /// Re-registers GPUI Kit's captured base bindings followed by the active
+    /// keymap's bindings.
+    pub fn apply_keymap(&mut self, cx: &mut Context<Self>) {
+        let kit_bindings = cx
+            .try_global::<KitBindings>()
+            .map(|kb| kb.0.clone())
+            .unwrap_or_default();
+        let app_bindings = crate::keymap::bindings(&self.keymap, cx);
+
+        cx.clear_key_bindings();
+        cx.bind_keys(kit_bindings);
+        cx.bind_keys(app_bindings);
+    }
+
+    /// Stores `theme` as the active Omarchy theme and applies it onto GPUI Kit.
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.theme = Some(theme);
+        crate::theme::apply(self.theme.as_ref(), cx.window_appearance(), cx);
+        cx.refresh_windows();
+        cx.notify();
+    }
+
+    /// Persists resized sidebar and/or message-list widths after a divider drag
+    /// completes.
+    pub fn set_pane_widths(
+        &mut self,
+        sidebar: Option<u32>,
+        list: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+
+        if let Some(width) = sidebar {
+            let clamped = clamp_sidebar(width);
+
+            if clamped != self.sidebar_width {
+                self.sidebar_width = clamped;
+                self.backend.cfg.ui.sidebar_width = clamped;
+                changed = true;
+            }
+        }
+
+        if let Some(width) = list {
+            let clamped = clamp_list(width);
+
+            if clamped != self.list_width {
+                self.list_width = clamped;
+                self.backend.cfg.ui.list_width = clamped;
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.save_config(cx);
+            cx.notify();
+        }
+    }
 }
 
-/// Root window view holding the [`AppState`] entity and top-level focus handle.
+/// Root window view holding the [`AppState`] entity, panes, focus net, and
+/// top-level action dispatch.
 pub struct Shell {
     /// Central application state.
     state: Entity<AppState>,
     /// Root keyboard focus handle for the `Shell` context.
     focus: FocusHandle,
+    /// Sidebar view entity, present only while `sidebar_open` is true.
+    sidebar: Option<Entity<crate::views::sidebar::SidebarView>>,
+    /// Scroll handle for the message list pane.
+    list_scroll: ScrollHandle,
+    /// Last logical window width reported to [`AppState::set_window_width`].
+    last_width: Option<f64>,
     /// Whether the first-frame log callback has been scheduled.
     first_frame_logged: bool,
+    /// Live Omarchy theme file watcher, kept alive for the window's lifetime.
+    _theme_watcher: Option<theme::Watcher>,
+    /// Foreground task draining theme updates from `_theme_watcher`.
+    _theme_task: Option<Task<()>>,
+    /// Window and entity observer subscriptions.
+    _subs: Vec<Subscription>,
 }
 
 impl Shell {
-    /// Builds the root shell view, starts initial loading, and gives it initial
-    /// keyboard focus.
+    /// Builds the root shell view, wires theme and window observers, starts
+    /// initial loading, and gives the shell initial keyboard focus.
     pub fn new(
         state: Entity<AppState>,
         refresh: bool,
@@ -3747,21 +3821,134 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
+        let mut subs = Vec::new();
 
-        cx.observe(&state, |_, _, cx| cx.notify()).detach();
-        state.update(cx, |s, cx| s.start(refresh, cx).detach());
+        subs.push(cx.observe(&state, |_, _, cx| cx.notify()));
+        subs.push(cx.observe_window_bounds(window, |this, window, cx| {
+            this.sync_window_width(window, cx);
+        }));
+        subs.push(cx.observe_window_appearance(window, |this, window, cx| {
+            if this.state.read(cx).theme.is_none() {
+                crate::theme::apply(None, window.appearance(), cx);
+                cx.notify();
+            }
+        }));
+        subs.push(cx.on_focus_lost(window, |this, window, cx| {
+            this.focus_top(window, cx);
+        }));
+
+        let theme_path = state.read(cx).theme_path.clone();
+        let (theme_watcher, theme_task) = if let Some(path) = theme_path {
+            let detected = theme::detect_at(&path);
+
+            state.update(cx, |s, _| {
+                s.theme = detected;
+            });
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let watcher = theme::watch_at(&path, move |t| {
+                let _ = tx.send(t);
+            })
+            .ok()
+            .flatten();
+            let task = cx.spawn(async move |this, cx| {
+                while let Some(t) = rx.recv().await {
+                    if this
+                        .update(cx, |shell, cx| {
+                            shell.state.update(cx, |s, cx| s.set_theme(t, cx));
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+
+            (watcher, Some(task))
+        } else {
+            (None, None)
+        };
+
+        let initial_theme = state.read(cx).theme.clone();
+
+        crate::theme::apply(initial_theme.as_ref(), window.appearance(), cx);
+
+        let initial_width = f64::from(window.viewport_size().width.as_f32());
+
+        state.update(cx, |s, cx| {
+            s.set_window_width(initial_width, cx);
+            s.start(refresh, cx).detach();
+        });
+
+        let sidebar = state.read(cx).sidebar_open.then(|| {
+            cx.new(|cx| crate::views::sidebar::SidebarView::new(state.clone(), window, cx))
+        });
+
         window.focus(&focus, cx);
 
         Self {
             state,
             focus,
+            sidebar,
+            list_scroll: ScrollHandle::new(),
+            last_width: Some(initial_width),
             first_frame_logged: false,
+            _theme_watcher: theme_watcher,
+            _theme_task: theme_task,
+            _subs: subs,
         }
     }
 
     /// Returns the central [`AppState`] entity owned by this shell.
     pub fn state(&self) -> &Entity<AppState> {
         &self.state
+    }
+
+    /// Forwards the current logical window width to [`AppState::set_window_width`]
+    /// whenever it changes.
+    fn sync_window_width(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let width = f64::from(window.viewport_size().width.as_f32());
+
+        if self.last_width != Some(width) {
+            self.last_width = Some(width);
+            self.state.update(cx, |s, cx| s.set_window_width(width, cx));
+        }
+    }
+
+    /// True when any modal overlay or popup menu is open in [`AppState`].
+    fn has_open_layer(&self, cx: &App) -> bool {
+        let s = self.state.read(cx);
+
+        s.composer.is_some()
+            || s.show_move_picker
+            || s.show_label_picker
+            || s.show_classify_picker
+            || s.confirm.is_some()
+            || s.menu.is_some()
+    }
+
+    /// Focuses the topmost open layer in stacking order, or the shell root
+    /// when no layer is open.
+    pub fn focus_top(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.focus, cx);
+    }
+
+    /// True when keyboard focus currently lies inside a text input control
+    /// rather than directly on the shell.
+    fn in_text_field(&self, window: &Window) -> bool {
+        !self.focus.is_focused(window)
+            && window
+                .context_stack()
+                .iter()
+                .any(|ctx| ctx.contains("Input"))
+    }
+
+    /// Dispatches a core shortcut [`Action`] into [`AppState::dispatch`].
+    fn dispatch_action(&mut self, action: Action, window: &Window, cx: &mut Context<Self>) {
+        let from_text_field = self.in_text_field(window);
+
+        self.state
+            .update(cx, |s, cx| s.dispatch(action, from_text_field, cx));
     }
 }
 
@@ -3774,13 +3961,349 @@ impl Render for Shell {
             });
         }
 
-        div()
+        self.sync_window_width(window, cx);
+
+        let (
+            sidebar_open,
+            show_settings,
+            sidebar_width,
+            list_width,
+            config_error,
+            needs_token,
+            status,
+        ) = {
+            let s = self.state.read(cx);
+
+            (
+                s.sidebar_open,
+                s.show_settings,
+                s.sidebar_width,
+                s.list_width,
+                s.backend.config_error.clone(),
+                s.needs_token,
+                s.status.clone(),
+            )
+        };
+
+        if sidebar_open {
+            if self.sidebar.is_none() {
+                let state = self.state.clone();
+
+                self.sidebar =
+                    Some(cx.new(|cx| crate::views::sidebar::SidebarView::new(state, window, cx)));
+            }
+        } else {
+            self.sidebar = None;
+        }
+
+        let focus_search = sidebar_open
+            && self.state.update(cx, |s, _| {
+                let pending = s.focus_search;
+
+                if pending {
+                    s.focus_search = false;
+                }
+
+                pending
+            });
+
+        if focus_search {
+            if !self.has_open_layer(cx)
+                && let Some(sidebar) = self.sidebar.clone()
+            {
+                sidebar.update(cx, |s, cx| s.focus_search(window, cx));
+            } else {
+                self.focus_top(window, cx);
+            }
+        }
+
+        let focus_request = self.state.update(cx, |s, _| s.focus_request.take());
+
+        if let Some(target) = focus_request {
+            match target.as_str() {
+                "app" => self.focus_top(window, cx),
+                "search" => {
+                    if !self.has_open_layer(cx)
+                        && let Some(sidebar) = self.sidebar.clone()
+                    {
+                        sidebar.update(cx, |s, cx| s.focus_search(window, cx));
+                    } else {
+                        self.focus_top(window, cx);
+                    }
+                }
+                "reader-body" => {
+                    tracing::debug!(target = "reader-body", "reader body target not mounted");
+                }
+                other => {
+                    tracing::debug!(target = other, "unknown focus target");
+                }
+            }
+        }
+
+        if window.focused(cx).is_none() {
+            self.focus_top(window, cx);
+        }
+
+        let state_for_banner = self.state.clone();
+        let state_for_settings_toggle = self.state.clone();
+        let sidebar_view = self.sidebar.clone();
+        let panes = if show_settings {
+            let state_for_resize = self.state.clone();
+            let settings_pane = v_flex()
+                .id("settings")
+                .test_support()
+                .size_full()
+                .overflow_hidden()
+                .bg(cx.theme().background)
+                .when(!sidebar_open, |this| {
+                    this.child(
+                        h_flex()
+                            .flex_none()
+                            .h(px(crate::views::HEAD))
+                            .px(px(8.0))
+                            .items_center()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(crate::views::sidebar::sidebar_open_button(
+                                state_for_settings_toggle,
+                            )),
+                    )
+                });
+
+            h_resizable("panes-settings")
+                .on_resize(move |resizable, _, cx| {
+                    let sizes = resizable.read(cx).sizes();
+                    let sidebar = sidebar_open
+                        .then(|| sizes.first().map(|p| p.as_f32().round().max(0.0) as u32))
+                        .flatten();
+
+                    state_for_resize.update(cx, |s, cx| s.set_pane_widths(sidebar, None, cx));
+                })
+                .child(
+                    resizable_panel()
+                        .visible(sidebar_open)
+                        .size(px(sidebar_width as f32))
+                        .size_range(
+                            px(crate::views::SIDEBAR_MIN_WIDTH)
+                                ..px(crate::views::SIDEBAR_MAX_WIDTH),
+                        )
+                        .fixed()
+                        .when_some(sidebar_view, |panel, view| panel.child(view)),
+                )
+                .child(resizable_panel().child(settings_pane))
+                .into_any_element()
+        } else {
+            let state_for_resize = self.state.clone();
+            let list_view =
+                crate::views::message_list::render(self.state.clone(), &self.list_scroll, cx);
+            let toolbar_view = crate::views::toolbar::render(self.state.clone(), cx);
+            let reader_pane = v_flex()
+                .id("reader")
+                .test_support()
+                .flex_1()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .text_color(cx.theme().muted_foreground)
+                .child(crate::views::text::text("Select a message"));
+            let right_column = v_flex()
+                .size_full()
+                .overflow_hidden()
+                .bg(cx.theme().background)
+                .child(toolbar_view)
+                .child(reader_pane);
+
+            h_resizable("panes-mail")
+                .on_resize(move |resizable, _, cx| {
+                    let sizes = resizable.read(cx).sizes();
+                    let sidebar = sidebar_open
+                        .then(|| sizes.first().map(|p| p.as_f32().round().max(0.0) as u32))
+                        .flatten();
+                    let list = sizes.get(1).map(|p| p.as_f32().round().max(0.0) as u32);
+
+                    state_for_resize.update(cx, |s, cx| s.set_pane_widths(sidebar, list, cx));
+                })
+                .child(
+                    resizable_panel()
+                        .visible(sidebar_open)
+                        .size(px(sidebar_width as f32))
+                        .size_range(
+                            px(crate::views::SIDEBAR_MIN_WIDTH)
+                                ..px(crate::views::SIDEBAR_MAX_WIDTH),
+                        )
+                        .fixed()
+                        .when_some(sidebar_view, |panel, view| panel.child(view)),
+                )
+                .child(
+                    resizable_panel()
+                        .size(px(list_width as f32))
+                        .size_range(
+                            px(crate::views::LIST_MIN_WIDTH)..px(crate::views::LIST_MAX_WIDTH),
+                        )
+                        .fixed()
+                        .child(list_view),
+                )
+                .child(resizable_panel().child(right_column))
+                .into_any_element()
+        };
+
+        v_flex()
             .id("app")
             .test_support()
             .track_focus(&self.focus)
             .key_context("Shell")
+            .relative()
             .size_full()
             .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .on_action(cx.listener(|this, _: &Next, window, cx| {
+                this.dispatch_action(Action::Next, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Prev, window, cx| {
+                this.dispatch_action(Action::Prev, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Open, window, cx| {
+                if !this.focus.is_focused(window) {
+                    cx.propagate();
+
+                    return;
+                }
+
+                this.dispatch_action(Action::Open, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Back, window, cx| {
+                this.dispatch_action(Action::Back, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Archive, window, cx| {
+                this.dispatch_action(Action::Archive, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Delete, window, cx| {
+                this.dispatch_action(Action::Delete, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Reply, window, cx| {
+                this.dispatch_action(Action::Reply, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ReplyAll, window, cx| {
+                this.dispatch_action(Action::ReplyAll, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Compose, window, cx| {
+                this.dispatch_action(Action::Compose, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleRead, window, cx| {
+                this.dispatch_action(Action::ToggleRead, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleFlag, window, cx| {
+                this.dispatch_action(Action::ToggleFlag, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Move, window, cx| {
+                this.dispatch_action(Action::Move, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Search, window, cx| {
+                this.dispatch_action(Action::Search, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Sync, window, cx| {
+                this.dispatch_action(Action::Sync, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Junk, window, cx| {
+                this.dispatch_action(Action::Junk, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Send, window, cx| {
+                this.dispatch_action(Action::Send, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                this.dispatch_action(Action::Escape, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ExtendNext, window, cx| {
+                this.dispatch_action(Action::ExtendNext, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ExtendPrev, window, cx| {
+                this.dispatch_action(Action::ExtendPrev, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectAll, window, cx| {
+                this.dispatch_action(Action::SelectAll, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Classify, window, cx| {
+                this.dispatch_action(Action::Classify, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Label, window, cx| {
+                this.dispatch_action(Action::Label, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &DeleteConfirmed, window, cx| {
+                this.dispatch_action(Action::DeleteConfirmed, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
+                this.dispatch_action(Action::ToggleSidebar, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
+                this.state.update(cx, |s, cx| {
+                    s.show_settings = !s.show_settings;
+                    cx.notify();
+                });
+            }))
+            .when_some(config_error, |this, err| {
+                this.child(
+                    h_flex()
+                        .id("config-error-banner")
+                        .test_support()
+                        .flex_none()
+                        .w_full()
+                        .items_center()
+                        .gap(px(12.0))
+                        .py(px(6.0))
+                        .px(px(12.0))
+                        .bg(cx.theme().warning.opacity(0.25))
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(crate::views::text::text(format!(
+                            "config.toml could not be loaded; settings are read-only until it is fixed: {err}"
+                        ))),
+                )
+            })
+            .when(needs_token, |this| {
+                this.child(
+                    h_flex()
+                        .id("not-signed-in-banner")
+                        .test_support()
+                        .flex_none()
+                        .w_full()
+                        .items_center()
+                        .gap(px(12.0))
+                        .py(px(6.0))
+                        .px(px(12.0))
+                        .bg(cx.theme().warning.opacity(0.25))
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(crate::views::text::text("Not signed in — open Settings"))
+                        .child(crate::views::text::labelled(
+                            Button::new("banner-settings")
+                                .small()
+                                .label("Settings")
+                                .on_click(move |_, _, cx| {
+                                    state_for_banner.update(cx, |s, cx| s.open_settings(cx));
+                                }),
+                            "Settings",
+                        )),
+                )
+            })
+            .child(div().flex_1().min_h_0().w_full().child(panes))
+            .when(!status.is_empty(), |this| {
+                this.child(
+                    div()
+                        .id("toast")
+                        .test_support()
+                        .absolute()
+                        .right(px(crate::views::GAP))
+                        .bottom(px(crate::views::GAP))
+                        .py(px(8.0))
+                        .px(px(14.0))
+                        .rounded(px(crate::views::RADIUS_MD))
+                        .bg(cx.theme().secondary)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .shadow_md()
+                        .child(crate::views::text::text(status)),
+                )
+            })
     }
 }
 

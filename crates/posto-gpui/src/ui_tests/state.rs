@@ -1156,7 +1156,6 @@ async fn label_from_merged_view_removes_every_member_and_names_missing_accounts(
 }
 
 #[gpui_kit::test]
-#[ignore = "needs task 003: message list"]
 async fn merged_view_hides_the_classification_chip_of_the_open_group(cx: &mut TestAppContext) {
     let (window, state, store) = two_accounts(cx);
 
@@ -1361,7 +1360,6 @@ async fn triage_folder_lists_owed_mail_oldest_first(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-#[ignore = "needs task 003: sidebar and message list"]
 async fn triage_row_is_always_shown_and_titles_the_list(cx: &mut TestAppContext) {
     let (window, state) = setup(backend_with(Config::default()), cx);
 
@@ -1444,7 +1442,6 @@ async fn triage_drops_a_replied_original_after_send(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-#[ignore = "needs task 003: message list"]
 async fn triage_tags_accounts_with_several_accounts(cx: &mut TestAppContext) {
     let (window, state, store) = two_accounts(cx);
     let flagged = |account: &str, id: &str, received_at: &str| EmailSummary {

@@ -66,75 +66,77 @@ pub fn run() {
 
     let tokio = bridge::Tokio::new(runtime.handle().clone());
 
-    gpui_kit::application().run(move |cx| {
-        gpui_kit::init(cx);
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
 
-        let kit_bindings = cx
-            .key_bindings()
-            .borrow()
-            .bindings()
-            .cloned()
-            .collect::<Vec<_>>();
-        cx.set_global(app::KitBindings(kit_bindings));
+            let kit_bindings = cx
+                .key_bindings()
+                .borrow()
+                .bindings()
+                .cloned()
+                .collect::<Vec<_>>();
+            cx.set_global(app::KitBindings(kit_bindings));
 
-        let keymap =
-            Keymap::from_config(&backend.cfg.shortcuts).unwrap_or_else(|_| Keymap::defaults());
-        cx.bind_keys(keymap::bindings(&keymap, cx));
+            let keymap =
+                Keymap::from_config(&backend.cfg.shortcuts).unwrap_or_else(|_| Keymap::defaults());
+            cx.bind_keys(keymap::bindings(&keymap, cx));
 
-        let menus = menu::build();
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        cx.set_menus(menus);
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let _ = menus;
+            let menus = menu::build();
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            cx.set_menus(menus);
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            let _ = menus;
 
-        let theme_path = posto_core::theme::omarchy_theme_path();
-        let detected = posto_core::theme::detect_at(&theme_path);
-        let appearance = cx.window_appearance();
-        theme::apply(detected.as_ref(), appearance, cx);
+            let theme_path = posto_core::theme::omarchy_theme_path();
+            let detected = posto_core::theme::detect_at(&theme_path);
+            let appearance = cx.window_appearance();
+            theme::apply(detected.as_ref(), appearance, cx);
 
-        let decorated = want_decorations(&backend.cfg.ui.decorations);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(
-                None,
-                size(px(1400.0), px(900.0)),
-                cx,
-            )),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Posto".into()),
-                appears_transparent: !decorated,
+            let decorated = want_decorations(&backend.cfg.ui.decorations);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::centered(
+                    None,
+                    size(px(1400.0), px(900.0)),
+                    cx,
+                )),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Posto".into()),
+                    appears_transparent: !decorated,
+                    ..Default::default()
+                }),
+                app_id: Some("posto".into()),
+                window_min_size: Some(size(px(360.0), px(320.0))),
+                window_decorations: Some(if decorated {
+                    WindowDecorations::Server
+                } else {
+                    WindowDecorations::Client
+                }),
                 ..Default::default()
-            }),
-            app_id: Some("posto".into()),
-            window_min_size: Some(size(px(360.0), px(320.0))),
-            window_decorations: Some(if decorated {
-                WindowDecorations::Server
-            } else {
-                WindowDecorations::Client
-            }),
-            ..Default::default()
-        };
+            };
 
-        let opened = gpui_kit::open_window(options, cx, |window, cx| {
-            let state = cx.new(|_| app::AppState::new(backend, tokio, Some(theme_path)));
-            cx.new(|cx| app::Shell::new(state, true, window, cx))
+            let opened = gpui_kit::open_window(options, cx, |window, cx| {
+                let state = cx.new(|_| app::AppState::new(backend, tokio, Some(theme_path)));
+                cx.new(|cx| app::Shell::new(state, true, window, cx))
+            });
+
+            if let Err(e) = opened {
+                tracing::error!(error = %e, "open window failed");
+                eprintln!("posto-gui: {e}");
+                std::process::exit(1);
+            }
+
+            if let Some(ms) = exit_after_ms {
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(ms))
+                        .await;
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            }
         });
-
-        if let Err(e) = opened {
-            tracing::error!(error = %e, "open window failed");
-            eprintln!("posto-gui: {e}");
-            std::process::exit(1);
-        }
-
-        if let Some(ms) = exit_after_ms {
-            cx.spawn(async move |cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(ms))
-                    .await;
-                cx.update(|cx| cx.quit());
-            })
-            .detach();
-        }
-    });
 
     drop(runtime);
 }

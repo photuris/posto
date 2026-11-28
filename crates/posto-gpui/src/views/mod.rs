@@ -1,7 +1,10 @@
 //! Shared UI views, sizing constants, and colour helpers.
 
 pub mod input;
+pub mod message_list;
+pub mod sidebar;
 pub mod text;
+pub mod toolbar;
 
 use gpui_kit::{Hsla, hsla};
 
@@ -62,4 +65,9 @@ pub const COMPOSER_MAX_HEIGHT: f32 = 720.0;
 /// `hue`.
 pub fn hue_color(hue: u16) -> Hsla {
     hsla(f32::from(hue) / 360.0, 0.55, 0.45, 1.0)
+}
+
+/// Contrasting ink painted over a [`hue_color`] avatar fill.
+pub fn on_hue_color() -> Hsla {
+    hsla(0.0, 0.0, 1.0, 1.0)
 }

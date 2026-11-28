@@ -1,9 +1,11 @@
 //! Headless GPUI UI test harness and scaffold verification tests.
 
+mod shell;
 mod state;
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context as TaskContext, Waker};
@@ -66,6 +68,15 @@ pub(crate) fn setup(
     backend: Backend,
     cx: &mut TestAppContext,
 ) -> (AnyWindowHandle, Entity<AppState>) {
+    setup_with_theme_path(backend, None, cx)
+}
+
+/// Like [`setup`], passing an explicit `theme_path` to [`AppState::new`].
+pub(crate) fn setup_with_theme_path(
+    backend: Backend,
+    theme_path: Option<PathBuf>,
+    cx: &mut TestAppContext,
+) -> (AnyWindowHandle, Entity<AppState>) {
     let (window, state) = cx.update(|cx| {
         if !cx.has_global::<KitBindings>() {
             gpui_kit::init(cx);
@@ -77,11 +88,15 @@ pub(crate) fn setup(
                 .cloned()
                 .collect::<Vec<_>>();
             cx.set_global(KitBindings(kit_bindings));
-
-            let keymap =
-                Keymap::from_config(&backend.cfg.shortcuts).unwrap_or_else(|_| Keymap::defaults());
-            cx.bind_keys(keymap::bindings(&keymap, cx));
         }
+
+        let kit_bindings = cx.global::<KitBindings>().0.clone();
+        let keymap =
+            Keymap::from_config(&backend.cfg.shortcuts).unwrap_or_else(|_| Keymap::defaults());
+
+        cx.clear_key_bindings();
+        cx.bind_keys(kit_bindings);
+        cx.bind_keys(keymap::bindings(&keymap, cx));
 
         let bounds = Bounds {
             origin: Point::default(),
@@ -95,8 +110,9 @@ pub(crate) fn setup(
             },
             cx,
             |window, cx| {
-                let state = cx
-                    .new(|_| AppState::new(backend, Tokio::new(runtime().handle().clone()), None));
+                let state = cx.new(|_| {
+                    AppState::new(backend, Tokio::new(runtime().handle().clone()), theme_path)
+                });
                 state_slot = Some(state.clone());
                 cx.new(|cx| Shell::new(state, false, window, cx))
             },
