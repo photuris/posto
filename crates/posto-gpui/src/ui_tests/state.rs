@@ -2359,11 +2359,11 @@ async fn concurrent_callers_share_one_connection(cx: &mut TestAppContext) {
             s.connect_with("default", rev, make(), cx),
         )
     });
-    let a = a_task.await.unwrap();
-    let b = b_task.await.unwrap();
+    let a = a_task.await;
+    let b = b_task.await;
 
     assert_eq!(made.load(Ordering::SeqCst), 1, "connected twice");
-    assert!(Arc::ptr_eq(&a, &b));
+    assert!(Arc::ptr_eq(&a.unwrap(), &b.unwrap()));
 }
 
 #[gpui_kit::test]
@@ -2684,4 +2684,45 @@ async fn a_push_queued_during_reconcile_keeps_its_stale_mark(cx: &mut TestAppCon
             "Mailbox/get"
         ]
     );
+}
+
+#[gpui_kit::test]
+fn confirmed_permanent_delete_does_not_reenter_state(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+
+    let mut ui = backend_with(Config::default());
+
+    ui.ui_test = true;
+
+    let (window, state) = setup(ui, cx);
+    let store = cx.read(|cx| state.read(cx).backend.store.clone());
+
+    posto_core::fixtures::seed(&store).unwrap();
+    in_app(cx, &state, |s, cx| {
+        s.reload_mailboxes(cx);
+        s.selected_mailbox = Some(Folder::Mailbox {
+            account_id: "default".into(),
+            id: "mb-trash".into(),
+        });
+        s.reload_list(cx).detach();
+
+        let key = "default/fx-14".to_string();
+
+        s.selection = Selection {
+            anchor: Some(key.clone()),
+            focus: Some(key.clone()),
+            ids: vec![key],
+        };
+        s.dispatch(Action::DeleteConfirmed, false, cx);
+    });
+
+    drive(cx, window, &state, |s| !s.busy && idle(s));
+
+    assert!(store.email("default", "fx-14").unwrap().is_none());
+    cx.read(|cx| {
+        let s = state.read(cx);
+
+        assert!(s.emails.is_empty());
+        assert_eq!(s.status, "Permanently deleted 1");
+    });
 }

@@ -5,7 +5,6 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::ActiveTheme as _;
@@ -1635,6 +1634,23 @@ impl AppState {
         })
     }
 
+    /// Applies `action` synchronously to `refs` on the local store and queues
+    /// pushes; callers only invoke this for non-`Destroy` actions.
+    fn apply_local_sync(
+        &mut self,
+        refs: &[MsgRef],
+        action: actions::Action,
+        cx: &mut Context<Self>,
+    ) -> Result<usize> {
+        let mut applied = 0;
+
+        for (account, ids) in group_by_account(refs) {
+            applied += self.apply_one_account_local(&account, &ids, action.clone(), cx)?;
+        }
+
+        Ok(applied)
+    }
+
     /// Applies `action` to the server and store, account by account, and re-reads
     /// the mailbox badges.
     pub(crate) fn apply_local(
@@ -1643,20 +1659,11 @@ impl AppState {
         action: actions::Action,
         cx: &mut Context<Self>,
     ) -> Task<Result<usize>> {
-        let groups = group_by_account(refs);
-
         if action != actions::Action::Destroy {
-            let mut applied = 0;
-
-            for (account, ids) in groups {
-                match self.apply_one_account_local(&account, &ids, action.clone(), cx) {
-                    Ok(n) => applied += n,
-                    Err(e) => return Task::ready(Err(e)),
-                }
-            }
-
-            return Task::ready(Ok(applied));
+            return Task::ready(self.apply_local_sync(refs, action, cx));
         }
+
+        let groups = group_by_account(refs);
 
         cx.spawn(async move |this, cx| {
             let mut applied = 0;
@@ -2291,64 +2298,7 @@ impl AppState {
             return Task::ready(());
         }
 
-        let store = self.backend.store.clone();
-        let tokio = self.tokio.clone();
-        let trash_task = self.apply_local(&trash, actions::Action::Delete, cx);
-        let weak = cx.weak_entity();
-        let mut async_cx = cx.to_async();
-        let settled = self.settle_selection(
-            async move {
-                trash_task.await?;
-
-                if destroy.is_empty() {
-                    return Ok(());
-                }
-
-                let turn = weak
-                    .update(&mut async_cx, |s, cx| {
-                        s.in_turn(
-                            move |rev, this, mut cx| async move {
-                                for (account, ids) in group_by_account(&destroy) {
-                                    let client_task = this
-                                        .update(&mut cx, |s, cx| s.get_client(&account, cx))
-                                        .map_err(|_| cancelled())?;
-                                    let client = client_task.await?;
-
-                                    this.read_with(&cx, |s, _| s.same_rev(rev))
-                                        .unwrap_or_else(|_| Err(cancelled()))?;
-
-                                    let store = store.clone();
-                                    let account = account.clone();
-
-                                    tokio
-                                        .run(async move {
-                                            actions::apply(
-                                                &store,
-                                                client.as_deref(),
-                                                &account,
-                                                &ids,
-                                                actions::Action::Destroy,
-                                            )
-                                            .await
-                                        })
-                                        .await??;
-
-                                    let _ = this.update(&mut cx, |s, cx| s.reload_mailboxes(cx));
-                                }
-
-                                Ok::<(), Error>(())
-                            },
-                            cx,
-                        )
-                    })
-                    .map_err(|_| cancelled())?;
-
-                turn.await??;
-
-                Ok(())
-            },
-            cx,
-        );
+        let (old_index, had_selection) = self.selection_snapshot();
         let done = match (d, t) {
             (d, 0) => format!("Permanently deleted {d}"),
             (0, t) => format!(
@@ -2357,6 +2307,71 @@ impl AppState {
             ),
             (d, t) => format!("Permanently deleted {d}, moved {t} to Trash"),
         };
+
+        if let Err(e) = self.apply_local_sync(&trash, actions::Action::Delete, cx) {
+            self.busy = false;
+            self.fail("Action failed", e, cx);
+
+            return Task::ready(());
+        }
+
+        if destroy.is_empty() {
+            let result = self.settle_selection_now(old_index, had_selection, Ok(()), cx);
+
+            self.busy = false;
+
+            match result {
+                Ok(()) => self.set_status(done, cx),
+                Err(e) => self.fail("Action failed", e, cx),
+            }
+
+            return Task::ready(());
+        }
+
+        let store = self.backend.store.clone();
+        let tokio = self.tokio.clone();
+        let turn = self.in_turn(
+            move |rev, this, mut cx| async move {
+                for (account, ids) in group_by_account(&destroy) {
+                    let client_task = this
+                        .update(&mut cx, |s, cx| s.get_client(&account, cx))
+                        .map_err(|_| cancelled())?;
+                    let client = client_task.await?;
+
+                    this.read_with(&cx, |s, _| s.same_rev(rev))
+                        .unwrap_or_else(|_| Err(cancelled()))?;
+
+                    let store = store.clone();
+                    let account = account.clone();
+
+                    tokio
+                        .run(async move {
+                            actions::apply(
+                                &store,
+                                client.as_deref(),
+                                &account,
+                                &ids,
+                                actions::Action::Destroy,
+                            )
+                            .await
+                        })
+                        .await??;
+
+                    let _ = this.update(&mut cx, |s, cx| s.reload_mailboxes(cx));
+                }
+
+                Ok::<(), Error>(())
+            },
+            cx,
+        );
+        let settled = self.settle_selection(
+            async move {
+                turn.await??;
+
+                Ok(())
+            },
+            cx,
+        );
 
         cx.spawn(async move |this, cx| {
             let result = settled.await;
@@ -2419,15 +2434,46 @@ impl AppState {
         action: actions::Action,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        let change = self.apply_local(refs, action, cx);
-        let mut settled = Box::pin(self.settle_selection(change, cx));
-        let mut poll_cx = TaskContext::from_waker(Waker::noop());
+        if action != actions::Action::Destroy {
+            let (old_index, had_selection) = self.selection_snapshot();
+            let applied = self.apply_local_sync(refs, action, cx).map(|_| ());
 
-        if let Poll::Ready(res) = settled.as_mut().poll(&mut poll_cx) {
-            return Task::ready(res.map(|_| ()));
+            return Task::ready(self.settle_selection_now(old_index, had_selection, applied, cx));
         }
 
+        let change = self.apply_local(refs, action, cx);
+        let settled = self.settle_selection(change, cx);
+
         cx.spawn(async move |_, _| settled.await.map(|_| ()))
+    }
+
+    /// Captures the focused row's current list index and whether any row is selected.
+    fn selection_snapshot(&self) -> (Option<usize>, bool) {
+        let old_index = self
+            .selection
+            .focus
+            .as_ref()
+            .and_then(|f| self.emails.iter().position(|e| row_key(e) == *f));
+
+        (old_index, !self.selection.is_empty())
+    }
+
+    /// Reloads counts, list, and selection immediately after a synchronous change.
+    fn settle_selection_now<T>(
+        &mut self,
+        old_index: Option<usize>,
+        had_selection: bool,
+        result: Result<T>,
+        cx: &mut Context<Self>,
+    ) -> Result<T> {
+        let done = result?;
+
+        self.reload_unsure_counts(cx);
+        self.reload_triage_counts(cx);
+        self.reload_list(cx).detach();
+        self.restore_selection(old_index, had_selection, cx);
+
+        Ok(done)
     }
 
     /// Restores the selection after a list reload, falling back to `old_index`.
@@ -2460,28 +2506,7 @@ impl AppState {
         change: impl Future<Output = Result<T>> + 'static,
         cx: &mut Context<Self>,
     ) -> Task<Result<T>> {
-        let old_index = self
-            .selection
-            .focus
-            .as_ref()
-            .and_then(|f| self.emails.iter().position(|e| row_key(e) == *f));
-        let had_selection = !self.selection.is_empty();
-        let mut change = Box::pin(change);
-        let mut poll_cx = TaskContext::from_waker(Waker::noop());
-
-        if let Poll::Ready(res) = change.as_mut().poll(&mut poll_cx) {
-            let done = match res {
-                Ok(done) => done,
-                Err(e) => return Task::ready(Err(e)),
-            };
-
-            self.reload_unsure_counts(cx);
-            self.reload_triage_counts(cx);
-            self.reload_list(cx).detach();
-            self.restore_selection(old_index, had_selection, cx);
-
-            return Task::ready(Ok(done));
-        }
+        let (old_index, had_selection) = self.selection_snapshot();
 
         cx.spawn(async move |this, cx| {
             let done = change.await?;
