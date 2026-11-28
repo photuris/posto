@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use gpui_kit::{App, KeyBinding, KeyBindingContextPredicate};
+use gpui_kit::{Action as GpuiAction, App, KeyBinding, KeyBindingContextPredicate};
 use posto_core::shortcuts::{Action, Chord, Keymap};
 
 use crate::app;
@@ -53,13 +53,32 @@ pub enum Os {
     Other,
 }
 
+/// Action attached to a [`Planned`] key binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlannedAction {
+    /// A configurable shortcut action from `posto_core`.
+    Core(Action),
+    /// The macOS `Settings…` menu accelerator (`cmd-,`).
+    OpenSettings,
+}
+
+impl PlannedAction {
+    /// Converts this planned action into its boxed GPUI action value.
+    pub fn boxed(self) -> Box<dyn GpuiAction> {
+        match self {
+            Self::Core(action) => app::gpui_action(action),
+            Self::OpenSettings => Box::new(app::OpenSettings),
+        }
+    }
+}
+
 /// One planned GPUI key binding before parsing with [`KeyBinding::load`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Planned {
     /// GPUI keystroke syntax such as `secondary-enter` or `shift-#`.
     pub keystroke: String,
-    /// Core action triggered by this binding.
-    pub action: Action,
+    /// Action triggered by this binding.
+    pub action: PlannedAction,
     /// GPUI key context predicate string.
     pub predicate: &'static str,
 }
@@ -118,16 +137,52 @@ fn predicate_for(chord: &Chord) -> &'static str {
     }
 }
 
+/// Buckets entries by `(ctrl, meta)` modifier class so that GPUI's later-wins
+/// resolution gives exact `meta` priority over `ctrl`, and both priority over
+/// `ctrl+meta`.
+#[derive(Default)]
+struct ModifierBuckets {
+    /// Chords with both `ctrl` and `meta`.
+    ctrl_and_meta: Vec<Planned>,
+    /// Chords with `ctrl` and without `meta`.
+    ctrl_only: Vec<Planned>,
+    /// Chords with `meta` and without `ctrl`.
+    meta_only: Vec<Planned>,
+    /// Chords with neither `ctrl` nor `meta`.
+    neither: Vec<Planned>,
+}
+
+impl ModifierBuckets {
+    /// Appends `entry` to the bucket matching `chord`'s `ctrl` and `meta` bits.
+    fn push(&mut self, chord: &Chord, entry: Planned) {
+        match (chord.ctrl, chord.meta) {
+            (true, true) => self.ctrl_and_meta.push(entry),
+            (true, false) => self.ctrl_only.push(entry),
+            (false, true) => self.meta_only.push(entry),
+            (false, false) => self.neither.push(entry),
+        }
+    }
+
+    /// Appends all four classes to `out` in ascending precedence order.
+    fn extend_into(self, out: &mut Vec<Planned>) {
+        out.extend(self.ctrl_and_meta);
+        out.extend(self.ctrl_only);
+        out.extend(self.meta_only);
+        out.extend(self.neither);
+    }
+}
+
 /// Translates every chord in `keymap` into ordered [`Planned`] entries for `os`.
 ///
-/// Synthesized shifted forms for single non-letter chords come first, then
-/// chords without `meta`, then chords with `meta`. Because GPUI picks the later
-/// binding at the same depth, explicit bindings beat synthesized ones and
-/// explicit `meta` chords beat `ctrl` chords on macOS.
+/// Entries are ordered by modifier class so that GPUI's later-binding rule
+/// matches the precedence of an exact `meta` lookup before a `ctrl` fallback
+/// (and `ctrl+meta` losing to both on macOS): every synthesized shifted symbol
+/// comes first, then `ctrl+meta`, then `ctrl`-only, then `meta`-only, then the
+/// rest. On [`Os::Mac`], a final `cmd-,` entry binds [`PlannedAction::OpenSettings`]
+/// in `Shell` so the native Settings menu item shows its accelerator.
 pub fn plan(keymap: &Keymap, os: Os) -> Vec<Planned> {
-    let mut synthesized = Vec::new();
-    let mut without_meta = Vec::new();
-    let mut with_meta = Vec::new();
+    let mut synthesized = ModifierBuckets::default();
+    let mut explicit = ModifierBuckets::default();
 
     for action in ALL_ACTIONS {
         for chord in keymap.chords_for(action) {
@@ -140,31 +195,41 @@ pub fn plan(keymap: &Keymap, os: Os) -> Vec<Planned> {
                 };
 
                 if keymap.lookup(&shifted).is_none() {
-                    synthesized.push(Planned {
-                        keystroke: format_keystroke(&shifted, os),
-                        action,
-                        predicate,
-                    });
+                    synthesized.push(
+                        &shifted,
+                        Planned {
+                            keystroke: format_keystroke(&shifted, os),
+                            action: PlannedAction::Core(action),
+                            predicate,
+                        },
+                    );
                 }
             }
 
-            let entry = Planned {
-                keystroke: format_keystroke(&chord, os),
-                action,
-                predicate,
-            };
-
-            if chord.meta {
-                with_meta.push(entry);
-            } else {
-                without_meta.push(entry);
-            }
+            explicit.push(
+                &chord,
+                Planned {
+                    keystroke: format_keystroke(&chord, os),
+                    action: PlannedAction::Core(action),
+                    predicate,
+                },
+            );
         }
     }
 
-    synthesized.extend(without_meta);
-    synthesized.extend(with_meta);
-    synthesized
+    let mut out = Vec::new();
+    synthesized.extend_into(&mut out);
+    explicit.extend_into(&mut out);
+
+    if os == Os::Mac {
+        out.push(Planned {
+            keystroke: "cmd-,".to_string(),
+            action: PlannedAction::OpenSettings,
+            predicate: "Shell",
+        });
+    }
+
+    out
 }
 
 /// Loads `keymap` into GPUI [`KeyBinding`]s for the host OS of `cx`.
@@ -193,7 +258,7 @@ pub fn bindings(keymap: &Keymap, cx: &App) -> Vec<KeyBinding> {
 
         match KeyBinding::load(
             &planned.keystroke,
-            app::gpui_action(planned.action),
+            planned.action.boxed(),
             Some(predicate),
             false,
             None,
@@ -255,7 +320,7 @@ pub fn chord_text(c: &Chord) -> String {
 mod tests {
     use std::collections::BTreeMap;
 
-    use gpui_kit::{Modifiers, TestAppContext};
+    use gpui_kit::{Keystroke, Modifiers, OperatingSystem, TestAppContext};
 
     use super::*;
 
@@ -282,18 +347,19 @@ mod tests {
 
         assert!(planned.contains(&Planned {
             keystroke: "a".to_string(),
-            action: Action::Archive,
+            action: PlannedAction::Core(Action::Archive),
             predicate: NORMAL,
         }));
         assert!(
-            !planned
-                .iter()
-                .any(|p| p.action == Action::Archive && p.keystroke == default_archive_keystroke),
+            !planned.iter().any(|p| {
+                p.action == PlannedAction::Core(Action::Archive)
+                    && p.keystroke == default_archive_keystroke
+            }),
             "default archive chord {default_archive_keystroke:?} remained bound to Archive"
         );
         assert!(planned.contains(&Planned {
             keystroke: "secondary-enter".to_string(),
-            action: Action::Send,
+            action: PlannedAction::Core(Action::Send),
             predicate: SPECIAL,
         }));
     }
@@ -325,7 +391,7 @@ mod tests {
 
         assert!(planned.contains(&Planned {
             keystroke: "secondary-shift-enter".to_string(),
-            action: Action::Send,
+            action: PlannedAction::Core(Action::Send),
             predicate: SPECIAL,
         }));
         assert!(special_count > 0);
@@ -346,12 +412,12 @@ mod tests {
 
         assert!(default_plan.contains(&Planned {
             keystroke: "#".to_string(),
-            action: Action::Delete,
+            action: PlannedAction::Core(Action::Delete),
             predicate: NORMAL,
         }));
         assert!(default_plan.contains(&Planned {
             keystroke: "shift-#".to_string(),
-            action: Action::Delete,
+            action: PlannedAction::Core(Action::Delete),
             predicate: NORMAL,
         }));
 
@@ -362,7 +428,7 @@ mod tests {
             .collect();
 
         assert_eq!(shifted.len(), 1, "expected one shift-# entry: {shifted:?}");
-        assert_eq!(shifted[0].action, Action::Archive);
+        assert_eq!(shifted[0].action, PlannedAction::Core(Action::Archive));
     }
 
     #[test]
@@ -375,7 +441,10 @@ mod tests {
             .rfind(|p| p.keystroke == "cmd-x" || p.keystroke == "secondary-x")
             .unwrap();
 
-        assert_eq!(mac_first_winner.action, Action::Archive);
+        assert_eq!(
+            mac_first_winner.action,
+            PlannedAction::Core(Action::Archive)
+        );
 
         let swapped =
             Keymap::from_config(&overrides(&[("delete", "meta+x"), ("archive", "ctrl+x")]))
@@ -386,20 +455,82 @@ mod tests {
             .rfind(|p| p.keystroke == "cmd-x" || p.keystroke == "secondary-x")
             .unwrap();
 
-        assert_eq!(mac_swapped_winner.action, Action::Delete);
+        assert_eq!(
+            mac_swapped_winner.action,
+            PlannedAction::Core(Action::Delete)
+        );
 
         let other = plan(&first, Os::Other);
 
         assert!(other.contains(&Planned {
             keystroke: "super-x".to_string(),
-            action: Action::Archive,
+            action: PlannedAction::Core(Action::Archive),
             predicate: NORMAL,
         }));
         assert!(other.contains(&Planned {
             keystroke: "secondary-x".to_string(),
-            action: Action::Delete,
+            action: PlannedAction::Core(Action::Delete),
             predicate: NORMAL,
         }));
+    }
+
+    #[test]
+    fn mac_collisions_follow_the_old_lookup() {
+        let cmd_x = Keystroke::parse_with_os("cmd-x", OperatingSystem::Mac).unwrap();
+        let winner_for_cmd_x = |planned: &[Planned]| {
+            planned
+                .iter()
+                .rfind(|p| {
+                    Keystroke::parse_with_os(&p.keystroke, OperatingSystem::Mac).ok()
+                        == Some(cmd_x.clone())
+                })
+                .map(|p| p.action)
+        };
+
+        let meta_vs_both = Keymap::from_config(&overrides(&[
+            ("archive", "ctrl+meta+x"),
+            ("back", "meta+x"),
+        ]))
+        .unwrap();
+        let mac_plan = plan(&meta_vs_both, Os::Mac);
+
+        assert_eq!(
+            winner_for_cmd_x(&mac_plan),
+            Some(PlannedAction::Core(Action::Back))
+        );
+
+        let ctrl_vs_both = Keymap::from_config(&overrides(&[
+            ("archive", "ctrl+meta+x"),
+            ("delete", "ctrl+x"),
+        ]))
+        .unwrap();
+
+        assert_eq!(
+            winner_for_cmd_x(&plan(&ctrl_vs_both, Os::Mac)),
+            Some(PlannedAction::Core(Action::Delete))
+        );
+
+        let defaults = Keymap::defaults();
+        let mac_settings: Vec<_> = plan(&defaults, Os::Mac)
+            .into_iter()
+            .filter(|p| p.action == PlannedAction::OpenSettings)
+            .collect();
+
+        assert_eq!(
+            mac_settings,
+            vec![Planned {
+                keystroke: "cmd-,".to_string(),
+                action: PlannedAction::OpenSettings,
+                predicate: "Shell",
+            }]
+        );
+
+        let other_settings: Vec<_> = plan(&defaults, Os::Other)
+            .into_iter()
+            .filter(|p| p.action == PlannedAction::OpenSettings)
+            .collect();
+
+        assert!(other_settings.is_empty());
     }
 
     #[gpui_kit::test]
