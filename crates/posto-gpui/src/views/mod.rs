@@ -1,12 +1,25 @@
 //! Shared UI views, sizing constants, and colour helpers.
 
+pub mod confirm;
+pub mod context_menu;
 pub mod input;
 pub mod message_list;
+pub mod pickers;
+pub mod reader;
 pub mod sidebar;
 pub mod text;
 pub mod toolbar;
 
-use gpui_kit::{Hsla, hsla};
+use gpui_kit::{Hsla, KeyBinding, hsla};
+
+/// Returns the fixed key bindings owned by modal overlays and popup menus.
+pub fn layer_bindings() -> Vec<KeyBinding> {
+    let mut bindings = confirm::bindings();
+
+    bindings.extend(context_menu::bindings());
+    bindings.extend(pickers::bindings());
+    bindings
+}
 
 /// Standard list/sidebar row height in pixels.
 pub const ROW: f32 = 28.0;

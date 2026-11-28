@@ -3764,6 +3764,7 @@ impl AppState {
         cx.clear_key_bindings();
         cx.bind_keys(kit_bindings);
         cx.bind_keys(app_bindings);
+        cx.bind_keys(crate::views::layer_bindings());
     }
 
     /// Stores `theme` as the active Omarchy theme and applies it onto GPUI Kit.
@@ -3820,6 +3821,18 @@ pub struct Shell {
     focus: FocusHandle,
     /// Sidebar view entity, present only while `sidebar_open` is true.
     sidebar: Option<Entity<crate::views::sidebar::SidebarView>>,
+    /// Message reader pane entity.
+    reader: Entity<crate::views::reader::ReaderView>,
+    /// Move picker modal entity, present while `show_move_picker` is true.
+    move_picker: Option<Entity<crate::views::pickers::ListPicker>>,
+    /// Label picker modal entity, present while `show_label_picker` is true.
+    label_picker: Option<Entity<crate::views::pickers::ListPicker>>,
+    /// Classify picker modal entity, present while `show_classify_picker` is true.
+    classify_picker: Option<Entity<crate::views::pickers::ListPicker>>,
+    /// Confirmation modal entity, present while `confirm` is `Some`.
+    confirm: Option<Entity<crate::views::confirm::ConfirmView>>,
+    /// Right-click context menu entity, present while `menu` is `Some`.
+    context_menu: Option<Entity<crate::views::context_menu::ContextMenuView>>,
     /// Scroll handle for the message list pane.
     list_scroll: ScrollHandle,
     /// Last logical window width reported to [`AppState::set_window_width`].
@@ -3906,6 +3919,7 @@ impl Shell {
         let sidebar = state.read(cx).sidebar_open.then(|| {
             cx.new(|cx| crate::views::sidebar::SidebarView::new(state.clone(), window, cx))
         });
+        let reader = cx.new(|cx| crate::views::reader::ReaderView::new(state.clone(), cx));
 
         window.focus(&focus, cx);
 
@@ -3913,6 +3927,12 @@ impl Shell {
             state,
             focus,
             sidebar,
+            reader,
+            move_picker: None,
+            label_picker: None,
+            classify_picker: None,
+            confirm: None,
+            context_menu: None,
             list_scroll: ScrollHandle::new(),
             last_width: Some(initial_width),
             first_frame_logged: false,
@@ -3950,10 +3970,50 @@ impl Shell {
             || s.menu.is_some()
     }
 
+    /// Returns `(container_handle, initial_target)` for the topmost open
+    /// overlay layer in stacking order, if any.
+    fn topmost_layer_handles(&self, cx: &App) -> Option<(FocusHandle, FocusHandle)> {
+        if let Some(menu) = &self.context_menu {
+            let h = menu.read(cx).focus_handle().clone();
+
+            return Some((h.clone(), h));
+        }
+
+        if let Some(confirm) = &self.confirm {
+            let h = confirm.read(cx).focus_handle().clone();
+
+            return Some((h.clone(), h));
+        }
+
+        if let Some(picker) = &self.classify_picker {
+            let p = picker.read(cx);
+
+            return Some((p.card_focus_handle().clone(), p.filter_focus_handle(cx)));
+        }
+
+        if let Some(picker) = &self.label_picker {
+            let p = picker.read(cx);
+
+            return Some((p.card_focus_handle().clone(), p.filter_focus_handle(cx)));
+        }
+
+        if let Some(picker) = &self.move_picker {
+            let p = picker.read(cx);
+
+            return Some((p.card_focus_handle().clone(), p.filter_focus_handle(cx)));
+        }
+
+        None
+    }
+
     /// Focuses the topmost open layer in stacking order, or the shell root
     /// when no layer is open.
     pub fn focus_top(&self, window: &mut Window, cx: &mut App) {
-        window.focus(&self.focus, cx);
+        if let Some((_, target)) = self.topmost_layer_handles(cx) {
+            window.focus(&target, cx);
+        } else {
+            window.focus(&self.focus, cx);
+        }
     }
 
     /// True when keyboard focus currently lies inside a text input control
@@ -3994,6 +4054,11 @@ impl Render for Shell {
             config_error,
             needs_token,
             status,
+            show_move_picker,
+            show_label_picker,
+            show_classify_picker,
+            has_confirm,
+            has_menu,
         ) = {
             let s = self.state.read(cx);
 
@@ -4005,6 +4070,11 @@ impl Render for Shell {
                 s.backend.config_error.clone(),
                 s.needs_token,
                 s.status.clone(),
+                s.show_move_picker,
+                s.show_label_picker,
+                s.show_classify_picker,
+                s.confirm.is_some(),
+                s.menu.is_some(),
             )
         };
 
@@ -4017,6 +4087,68 @@ impl Render for Shell {
             }
         } else {
             self.sidebar = None;
+        }
+
+        if show_move_picker {
+            if self.move_picker.is_none() {
+                let state = self.state.clone();
+
+                self.move_picker =
+                    Some(cx.new(|cx| {
+                        crate::views::pickers::ListPicker::move_picker(state, window, cx)
+                    }));
+            }
+        } else {
+            self.move_picker = None;
+        }
+
+        if show_label_picker {
+            if self.label_picker.is_none() {
+                let state = self.state.clone();
+
+                self.label_picker =
+                    Some(cx.new(|cx| {
+                        crate::views::pickers::ListPicker::label_picker(state, window, cx)
+                    }));
+            }
+        } else {
+            self.label_picker = None;
+        }
+
+        if show_classify_picker {
+            if self.classify_picker.is_none() {
+                let state = self.state.clone();
+
+                self.classify_picker = Some(cx.new(|cx| {
+                    crate::views::pickers::ListPicker::classify_picker(state, window, cx)
+                }));
+            }
+        } else {
+            self.classify_picker = None;
+        }
+
+        if has_confirm {
+            if self.confirm.is_none() {
+                let state = self.state.clone();
+
+                self.confirm =
+                    Some(cx.new(|cx| crate::views::confirm::ConfirmView::new(state, window, cx)));
+            }
+        } else {
+            self.confirm = None;
+        }
+
+        if has_menu {
+            if self.context_menu.is_none() {
+                let state = self.state.clone();
+
+                self.context_menu =
+                    Some(cx.new(|cx| {
+                        crate::views::context_menu::ContextMenuView::new(state, window, cx)
+                    }));
+            }
+        } else {
+            self.context_menu = None;
         }
 
         let focus_search = sidebar_open
@@ -4055,7 +4187,13 @@ impl Render for Shell {
                     }
                 }
                 "reader-body" => {
-                    tracing::debug!(target = "reader-body", "reader body target not mounted");
+                    if !self.has_open_layer(cx) && !show_settings {
+                        let handle = self.reader.read(cx).body_focus_handle().clone();
+
+                        window.focus(&handle, cx);
+                    } else {
+                        self.focus_top(window, cx);
+                    }
                 }
                 other => {
                     tracing::debug!(target = other, "unknown focus target");
@@ -4063,7 +4201,11 @@ impl Render for Shell {
             }
         }
 
-        if window.focused(cx).is_none() {
+        let outside_top_layer = self
+            .topmost_layer_handles(cx)
+            .is_some_and(|(container, _)| !container.contains_focused(window, cx));
+
+        if window.focused(cx).is_none() || outside_top_layer {
             self.focus_top(window, cx);
         }
 
@@ -4098,21 +4240,12 @@ impl Render for Shell {
             let list_view =
                 crate::views::message_list::render(self.state.clone(), &self.list_scroll, cx);
             let toolbar_view = crate::views::toolbar::render(self.state.clone(), cx);
-            let reader_pane = v_flex()
-                .id("reader")
-                .test_support()
-                .flex_1()
-                .min_h_0()
-                .items_center()
-                .justify_center()
-                .text_color(cx.theme().muted_foreground)
-                .child(crate::views::text::text("Select a message"));
             let right_column = v_flex()
                 .size_full()
                 .overflow_hidden()
                 .bg(cx.theme().background)
                 .child(toolbar_view)
-                .child(reader_pane);
+                .child(self.reader.clone());
 
             h_resizable("mail-panes")
                 .on_resize(move |resizable, _, cx| {
@@ -4293,6 +4426,13 @@ impl Render for Shell {
                 )
             })
             .child(div().flex_1().min_h_0().w_full().child(panes))
+            .when_some(self.move_picker.clone(), |this, picker| this.child(picker))
+            .when_some(self.label_picker.clone(), |this, picker| this.child(picker))
+            .when_some(self.classify_picker.clone(), |this, picker| {
+                this.child(picker)
+            })
+            .when_some(self.confirm.clone(), |this, confirm| this.child(confirm))
+            .when_some(self.context_menu.clone(), |this, menu| this.child(menu))
             .when(!status.is_empty(), |this| {
                 this.child(
                     div()

@@ -1,5 +1,6 @@
 //! Headless GPUI UI test harness and scaffold verification tests.
 
+mod reader;
 mod shell;
 mod state;
 
@@ -97,6 +98,7 @@ pub(crate) fn setup_with_theme_path(
         cx.clear_key_bindings();
         cx.bind_keys(kit_bindings);
         cx.bind_keys(keymap::bindings(&keymap, cx));
+        cx.bind_keys(views::layer_bindings());
 
         let bounds = Bounds {
             origin: Point::default(),

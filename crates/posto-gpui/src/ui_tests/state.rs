@@ -1225,7 +1225,6 @@ async fn merged_view_hides_the_classification_chip_of_the_open_group(cx: &mut Te
 }
 
 #[gpui_kit::test]
-#[ignore = "needs task 004: label picker"]
 async fn blocked_label_row_reports_why_on_enter_and_click(cx: &mut TestAppContext) {
     let (window, state, store) = two_accounts(cx);
 

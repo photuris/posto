@@ -7,6 +7,10 @@ use std::io::Write as _;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
+use std::time::Duration;
+
+use gpui_kit::http_client::http::{HeaderValue, Method};
+use gpui_kit::http_client::{AsyncBody, HttpClient, Request, Response, Url};
 
 thread_local! {
     /// Set on the current worker thread while polling or dropping a bridged
@@ -192,6 +196,133 @@ impl<F: Future> Future for Gated<F> {
         let _guard = this.gate.lock().unwrap_or_else(|e| e.into_inner());
 
         this.inner.as_mut().poll(cx)
+    }
+}
+
+/// Maximum response body size accepted for remote mail images (10 MiB).
+const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+/// Maximum HTTP redirect hops followed when loading a remote mail image.
+const MAX_IMAGE_REDIRECTS: usize = 5;
+/// Total request timeout for loading a remote mail image.
+const IMAGE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Fixed `User-Agent` header sent on remote mail image requests.
+const IMAGE_USER_AGENT: &str = "Posto";
+
+/// GPUI [`HttpClient`] for remote mail images, executing `reqwest` on [`Tokio`].
+///
+/// Only `GET` requests over `http` or `https` are permitted, with no cookie
+/// store, at most five redirects, a 30-second timeout, and a 10 MiB body cap.
+pub struct MailImages {
+    /// Tokio runtime handle used to run `reqwest` futures.
+    tokio: Tokio,
+    /// Shared HTTP client configured with redirect limit and timeout.
+    client: reqwest::Client,
+    /// When true, every request is refused without touching the network.
+    deny: bool,
+    /// Fixed `User-Agent` header value reported by [`HttpClient::user_agent`].
+    user_agent: HeaderValue,
+}
+
+impl MailImages {
+    /// Creates a new image client running on `tokio`; when `deny` is true,
+    /// every request is refused with an error and no network call is made.
+    pub fn new(tokio: Tokio, deny: bool) -> Self {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::limited(MAX_IMAGE_REDIRECTS))
+            .timeout(IMAGE_TIMEOUT)
+            .user_agent(IMAGE_USER_AGENT)
+            .build()
+            .unwrap_or_default();
+
+        Self {
+            tokio,
+            client,
+            deny,
+            user_agent: HeaderValue::from_static(IMAGE_USER_AGENT),
+        }
+    }
+}
+
+impl HttpClient for MailImages {
+    fn user_agent(&self) -> Option<&HeaderValue> {
+        Some(&self.user_agent)
+    }
+
+    fn proxy(&self) -> Option<&Url> {
+        None
+    }
+
+    fn send(
+        &self,
+        req: Request<AsyncBody>,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Response<AsyncBody>>> + Send + 'static>> {
+        if self.deny {
+            return Box::pin(async { Err(anyhow::anyhow!("remote images are disabled")) });
+        }
+
+        if req.method() != Method::GET {
+            return Box::pin(async { Err(anyhow::anyhow!("only GET requests are allowed")) });
+        }
+
+        let scheme = req.uri().scheme_str().map(str::to_ascii_lowercase);
+
+        if !matches!(scheme.as_deref(), Some("http" | "https")) {
+            return Box::pin(async { Err(anyhow::anyhow!("unsupported image URL scheme")) });
+        }
+
+        let url = req.uri().to_string();
+        let tokio = self.tokio.clone();
+        let client = self.client.clone();
+
+        Box::pin(async move {
+            tokio
+                .run(async move {
+                    let mut resp = client
+                        .get(&url)
+                        .send()
+                        .await
+                        .map_err(|_| anyhow::anyhow!("image fetch failed"))?;
+
+                    if resp
+                        .content_length()
+                        .is_some_and(|len| len > MAX_IMAGE_BYTES as u64)
+                    {
+                        return Err(anyhow::anyhow!("image exceeds 10 MiB limit"));
+                    }
+
+                    let status = resp.status().as_u16();
+                    let content_type = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let mut bytes = Vec::new();
+
+                    while let Some(chunk) = resp
+                        .chunk()
+                        .await
+                        .map_err(|_| anyhow::anyhow!("image body read failed"))?
+                    {
+                        if bytes.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
+                            return Err(anyhow::anyhow!("image exceeds 10 MiB limit"));
+                        }
+
+                        bytes.extend_from_slice(&chunk);
+                    }
+
+                    let mut builder = Response::builder().status(status);
+
+                    if let Some(content_type) = content_type {
+                        builder = builder.header("content-type", content_type);
+                    }
+
+                    builder
+                        .body(AsyncBody::from(bytes))
+                        .map_err(|_| anyhow::anyhow!("failed to build image response"))
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+        })
     }
 }
 

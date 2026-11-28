@@ -1,0 +1,774 @@
+//! Headless UI tests for the reader pane, remote-content consent and image
+//! loading, confirmation modal, pickers, and context menu.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::http_client::{AsyncBody, HttpClient as _, Method, Request};
+use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, MouseButton, TestAppContext, point, px};
+use posto_core::config::Config;
+use posto_core::store::{EmailBody, MsgRef};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use crate::app::{AppState, Menu, MenuKind};
+use crate::bridge::{MailImages, Tokio};
+use crate::selection::Click;
+use crate::ui_tests::{
+    WAIT, backend_with, button, drive, has_text, in_app, runtime, setup, texts_in,
+};
+
+/// Minimal valid 1×1 transparent RGBA PNG used by remote-image tests.
+const PNG_1X1: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+    0x42, 0x60, 0x82,
+];
+
+/// Builds a minimal [`EmailBody`] with optional plain text and HTML parts.
+fn make_body(text: Option<&str>, html: Option<&str>) -> EmailBody {
+    EmailBody {
+        email_id: String::new(),
+        text: text.map(String::from),
+        html: html.map(String::from),
+        attachments: Vec::new(),
+        message_id: Vec::new(),
+        in_reply_to: Vec::new(),
+        references: Vec::new(),
+        reply_to: Vec::new(),
+        unsubscribe: None,
+    }
+}
+
+/// Opens a seeded UI-test window and returns the window, state, and inbox row keys.
+fn seeded(
+    cfg: Config,
+    cx: &mut TestAppContext,
+) -> (AnyWindowHandle, Entity<AppState>, Vec<String>) {
+    let mut ui = backend_with(cfg);
+
+    ui.ui_test = true;
+    posto_core::fixtures::seed(&ui.store).unwrap();
+
+    let (window, state) = setup(ui, cx);
+    let order = cx.read(|cx| state.read(cx).list_order());
+
+    assert!(order.len() >= 2, "fixture inbox must list at least 2 rows");
+
+    (window, state, order)
+}
+
+/// Selects the first inbox message and waits for its body to load.
+fn select_first_with_body(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    state: &Entity<AppState>,
+    key: &str,
+    mut body: EmailBody,
+) -> MsgRef {
+    let msg_ref = MsgRef::parse(key).unwrap();
+    let store = cx.read(|cx| state.read(cx).backend.store.clone());
+
+    body.email_id = msg_ref.id.clone();
+    store.put_body(&msg_ref.account_id, &body).unwrap();
+
+    in_app(cx, state, |s, cx| s.click_email(key, Click::Plain, cx));
+    drive(cx, window, state, |s| {
+        s.body.as_ref().is_some_and(|(r, _)| *r == msg_ref)
+    });
+
+    msg_ref
+}
+
+/// Drains queued tasks, advances the test clock past short UI delays, and
+/// renders a frame before checking that something is absent.
+fn settle_absence(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+}
+
+/// Clicks the single visible button with accessible `label` at its centre.
+fn click_button(cx: &mut TestAppContext, window: AnyWindowHandle, label: &str) {
+    let center = button(cx, window, label).bounds().center();
+
+    cx.update_window(window, |_, window, cx| {
+        window.pointer_down(center, MouseButton::Left, cx);
+        window.pointer_up(center, MouseButton::Left, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn html_mail_draws_through_the_text_view(cx: &mut TestAppContext) {
+    let (window, state, order) = seeded(Config::default(), cx);
+
+    select_first_with_body(
+        cx,
+        window,
+        &state,
+        &order[0],
+        make_body(
+            None,
+            Some(r#"<p>Hello <b>there</b></p><p><a href="https://example.com/x">link</a></p>"#),
+        ),
+    );
+
+    let texts = texts_in(cx, window, "reader-body");
+    let joined = texts.concat();
+
+    assert!(
+        joined.contains("Hello there"),
+        "expected 'Hello there' in reader-body texts: {texts:?}"
+    );
+    assert!(
+        joined.contains("link"),
+        "expected 'link' in reader-body texts: {texts:?}"
+    );
+    assert!(
+        !joined.contains("<p>"),
+        "raw HTML tag leaked into painted text: {texts:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn reader_mode_draws_the_reader_html(cx: &mut TestAppContext) {
+    let (window, state, order) = seeded(Config::default(), cx);
+
+    select_first_with_body(
+        cx,
+        window,
+        &state,
+        &order[0],
+        make_body(None, Some(r#"<p style="color:red">Readable paragraph</p>"#)),
+    );
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("mail-html").is_some());
+        assert!(window.try_find("reader-column").is_none());
+    })
+    .unwrap();
+
+    click_button(cx, window, "Reader Mode");
+
+    cx.update_window(window, |_, window, _cx| {
+        assert!(window.try_find("reader-column").is_some());
+        assert!(window.try_find("mail-html").is_none());
+    })
+    .unwrap();
+
+    let reader_texts = texts_in(cx, window, "reader-column").concat();
+
+    assert!(
+        reader_texts.contains("Readable paragraph"),
+        "reader-column did not hold body text: {reader_texts:?}"
+    );
+
+    click_button(cx, window, "Reader Mode");
+
+    cx.update_window(window, |_, window, _cx| {
+        assert!(window.try_find("mail-html").is_some());
+        assert!(window.try_find("reader-column").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn plain_text_mail_draws_as_text(cx: &mut TestAppContext) {
+    let (window, state, order) = seeded(Config::default(), cx);
+
+    select_first_with_body(
+        cx,
+        window,
+        &state,
+        &order[0],
+        make_body(Some("Plain line one\nPlain line two"), None),
+    );
+
+    for reader_mode in [false, true] {
+        in_app(cx, &state, |s, cx| {
+            s.reader_mode = reader_mode;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("reader-text").is_some(),
+                "reader-text missing when reader_mode={reader_mode}"
+            );
+            assert!(window.try_find("mail-html").is_none());
+            assert!(window.try_find("reader-column").is_none());
+        })
+        .unwrap();
+
+        let texts = texts_in(cx, window, "reader-text").concat();
+
+        assert!(
+            texts.contains("Plain line one\nPlain line two"),
+            "reader-text missing plain content (reader_mode={reader_mode}): {texts:?}"
+        );
+        assert!(
+            !has_text(cx, window, "Loading…"),
+            "Loading… shown alongside plain text (reader_mode={reader_mode})"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn remote_bar_shows_only_when_remote_content_was_dropped(cx: &mut TestAppContext) {
+    let (window, state, order) = seeded(Config::default(), cx);
+
+    // Body without remote content never shows the remote bar.
+    select_first_with_body(
+        cx,
+        window,
+        &state,
+        &order[0],
+        make_body(None, Some("<p>Local only</p>")),
+    );
+    settle_absence(cx, window);
+    assert!(!has_text(
+        cx,
+        window,
+        "This message contains remote content."
+    ));
+
+    // Body with a remote image shows the remote bar when allow_remote is false.
+    select_first_with_body(
+        cx,
+        window,
+        &state,
+        &order[1],
+        make_body(
+            None,
+            Some(r#"<p>Hi</p><img src="http://127.0.0.1:9/p.png">"#),
+        ),
+    );
+    assert!(has_text(
+        cx,
+        window,
+        "This message contains remote content."
+    ));
+
+    // In Reader Mode the remote bar is hidden.
+    in_app(cx, &state, |s, cx| {
+        s.reader_mode = true;
+        cx.notify();
+    });
+    settle_absence(cx, window);
+    assert!(!has_text(
+        cx,
+        window,
+        "This message contains remote content."
+    ));
+
+    // Back out of Reader Mode: bar returns until Load Remote Content is clicked.
+    in_app(cx, &state, |s, cx| {
+        s.reader_mode = false;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(has_text(
+        cx,
+        window,
+        "This message contains remote content."
+    ));
+
+    click_button(cx, window, "Load Remote Content");
+    settle_absence(cx, window);
+    assert!(!has_text(
+        cx,
+        window,
+        "This message contains remote content."
+    ));
+}
+
+#[gpui_kit::test]
+fn a_replaced_body_recomputes_the_remote_bar(cx: &mut TestAppContext) {
+    let (window, state, order) = seeded(Config::default(), cx);
+    let msg_ref = select_first_with_body(
+        cx,
+        window,
+        &state,
+        &order[0],
+        make_body(None, Some("<p>Clean body</p>")),
+    );
+
+    assert!(!cx.read(|cx| state.read(cx).allow_remote));
+    settle_absence(cx, window);
+    assert!(!has_text(
+        cx,
+        window,
+        "This message contains remote content."
+    ));
+
+    // Replace the body under the same MsgRef with one containing a remote image.
+    in_app(cx, &state, |s, cx| {
+        s.body = Some((
+            msg_ref.clone(),
+            make_body(
+                None,
+                Some(r#"<p>Now remote</p><img src="http://127.0.0.1:9/p.png">"#),
+            ),
+        ));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(!cx.read(|cx| state.read(cx).allow_remote));
+    assert!(has_text(
+        cx,
+        window,
+        "This message contains remote content."
+    ));
+
+    // Replace back to a body without remote content.
+    in_app(cx, &state, |s, cx| {
+        s.body = Some((msg_ref, make_body(None, Some("<p>Clean again</p>"))));
+        cx.notify();
+    });
+    settle_absence(cx, window);
+    assert!(!cx.read(|cx| state.read(cx).allow_remote));
+    assert!(!has_text(
+        cx,
+        window,
+        "This message contains remote content."
+    ));
+}
+
+#[gpui_kit::test]
+fn remote_images_load_only_after_consent(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+
+    let server = runtime().block_on(async {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/p.png"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(PNG_1X1),
+            )
+            .mount(&server)
+            .await;
+
+        server
+    });
+    let (window, state, order) = seeded(Config::default(), cx);
+
+    cx.update(|cx| {
+        cx.set_http_client(Arc::new(MailImages::new(
+            Tokio::new(runtime().handle().clone()),
+            false,
+        )));
+    });
+
+    let img_url = format!("{}/p.png", server.uri());
+
+    select_first_with_body(
+        cx,
+        window,
+        &state,
+        &order[0],
+        make_body(
+            None,
+            Some(&format!(
+                r#"<p>Image</p><img src="{img_url}"><img src="cid:abc">"#
+            )),
+        ),
+    );
+    settle_absence(cx, window);
+
+    let before = runtime().block_on(server.received_requests()).unwrap();
+
+    assert_eq!(
+        before.len(),
+        0,
+        "remote image fetched before consent: {before:?}"
+    );
+
+    click_button(cx, window, "Load Remote Content");
+
+    let deadline = Instant::now() + WAIT;
+    let after = loop {
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+
+        let reqs = runtime().block_on(server.received_requests()).unwrap();
+
+        if !reqs.is_empty() || Instant::now() >= deadline {
+            break reqs;
+        }
+
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    assert_eq!(
+        after.len(),
+        1,
+        "expected exactly one request after consent: {after:?}"
+    );
+    assert_eq!(after[0].method.as_str(), "GET");
+    assert_eq!(after[0].url.path(), "/p.png");
+    assert!(
+        !after.iter().any(|r| r.url.as_str().contains("cid")),
+        "cid URL reached HTTP client: {after:?}"
+    );
+}
+
+#[test]
+fn mail_images_fetch_only_get_over_http() {
+    use futures_util::AsyncReadExt as _;
+
+    let rt = runtime();
+    let server = rt.block_on(async {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/p.png"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(b"PNG".to_vec()),
+            )
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/big.png"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(vec![0x41u8; 10 * 1024 * 1024 + 1]),
+            )
+            .mount(&server)
+            .await;
+
+        server
+    });
+    let client = MailImages::new(Tokio::new(rt.handle().clone()), false);
+    let url = format!("{}/p.png", server.uri());
+
+    rt.block_on(async {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(&url)
+            .body(AsyncBody::empty())
+            .unwrap();
+        let mut resp = client.send(req).await.expect("GET /p.png succeeded");
+        let mut body = Vec::new();
+
+        resp.body_mut().read_to_end(&mut body).await.unwrap();
+
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            resp.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+        assert_eq!(body, b"PNG");
+
+        let received = server.received_requests().await.unwrap();
+
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].method.as_str(), "GET");
+        assert_eq!(received[0].url.path(), "/p.png");
+        assert!(
+            !received[0]
+                .headers
+                .iter()
+                .any(|(k, _)| k.as_str().eq_ignore_ascii_case("cookie")),
+            "Cookie header was sent: {:?}",
+            received[0].headers
+        );
+
+        let post_req = Request::builder()
+            .method(Method::POST)
+            .uri(&url)
+            .body(AsyncBody::empty())
+            .unwrap();
+
+        assert!(client.send(post_req).await.is_err());
+
+        let ftp_req = Request::builder()
+            .method(Method::GET)
+            .uri("ftp://127.0.0.1/p.png")
+            .body(AsyncBody::empty())
+            .unwrap();
+
+        assert!(client.send(ftp_req).await.is_err());
+
+        let after_refused = server.received_requests().await.unwrap();
+
+        assert_eq!(
+            after_refused.len(),
+            1,
+            "refused requests must not hit the server"
+        );
+
+        let big_url = format!("{}/big.png", server.uri());
+        let big_req = Request::builder()
+            .method(Method::GET)
+            .uri(&big_url)
+            .body(AsyncBody::empty())
+            .unwrap();
+
+        assert!(client.send(big_req).await.is_err());
+
+        let denied = MailImages::new(Tokio::new(rt.handle().clone()), true);
+        let denied_req = Request::builder()
+            .method(Method::GET)
+            .uri(&url)
+            .body(AsyncBody::empty())
+            .unwrap();
+
+        assert!(denied.send(denied_req).await.is_err());
+    });
+}
+
+#[gpui_kit::test]
+fn confirm_takes_the_focus_and_escape_cancels(cx: &mut TestAppContext) {
+    let (window, state, order) = seeded(Config::default(), cx);
+
+    assert!(
+        order.len() >= 4,
+        "fixture inbox must have at least 4 messages"
+    );
+
+    let open_delete_confirm =
+        |cx: &mut TestAppContext, window: AnyWindowHandle, state: &Entity<AppState>| {
+            let current = cx.read(|cx| state.read(cx).list_order());
+
+            in_app(cx, state, |s, cx| {
+                s.click_email(&current[0], Click::Plain, cx);
+                s.click_email(&current[1], Click::Toggle, cx);
+            });
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.press("#", cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+
+    // 1. Open delete confirm for 2 rows: card has focus, `e` archives nothing,
+    //    `enter` accepts and removes those 2 rows.
+    let first_two = [order[0].clone(), order[1].clone()];
+
+    open_delete_confirm(cx, window, &state);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("confirm").focused(), Some(true));
+        window.press("e", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("confirm").is_some());
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let after_e = cx.read(|cx| state.read(cx).list_order());
+
+    assert!(after_e.contains(&first_two[0]) && after_e.contains(&first_two[1]));
+
+    cx.update_window(window, |_, window, cx| {
+        window.press("enter", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let after_enter = cx.read(|cx| state.read(cx).list_order());
+
+    assert!(!after_enter.contains(&first_two[0]));
+    assert!(!after_enter.contains(&first_two[1]));
+    assert!(cx.read(|cx| state.read(cx).confirm.is_none()));
+
+    // 2. Opened again: Cancel button cancels and rows stay.
+    let remaining = cx.read(|cx| state.read(cx).list_order());
+
+    open_delete_confirm(cx, window, &state);
+    click_button(cx, window, "Cancel");
+    cx.run_until_parked();
+
+    assert!(cx.read(|cx| state.read(cx).confirm.is_none()));
+    assert_eq!(cx.read(|cx| state.read(cx).list_order()), remaining);
+
+    // 3. Opened again: clicking the scrim outside the card cancels.
+    open_delete_confirm(cx, window, &state);
+    cx.update_window(window, |_, window, cx| {
+        window.pointer_down(point(px(10.0), px(10.0)), MouseButton::Left, cx);
+        window.pointer_up(point(px(10.0), px(10.0)), MouseButton::Left, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert!(cx.read(|cx| state.read(cx).confirm.is_none()));
+    assert_eq!(cx.read(|cx| state.read(cx).list_order()), remaining);
+
+    // 4. Opened again: literal `escape` cancels.
+    open_delete_confirm(cx, window, &state);
+    cx.update_window(window, |_, window, cx| {
+        window.press("escape", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert!(cx.read(|cx| state.read(cx).confirm.is_none()));
+    assert_eq!(cx.read(|cx| state.read(cx).list_order()), remaining);
+
+    // 5. With `[shortcuts] escape = "q"`, `q` does not close the prompt and
+    //    literal `escape` still does.
+    let mut cfg_q = Config::default();
+
+    cfg_q.shortcuts.insert("escape".into(), "q".into());
+
+    let (window_q, state_q, _order_q) = seeded(cfg_q, cx);
+
+    open_delete_confirm(cx, window_q, &state_q);
+    cx.update_window(window_q, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("confirm").focused(), Some(true));
+        window.press("q", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("confirm").is_some());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(cx.read(|cx| state_q.read(cx).confirm.is_some()));
+
+    cx.update_window(window_q, |_, window, cx| {
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("confirm").is_none());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(cx.read(|cx| state_q.read(cx).confirm.is_none()));
+}
+
+#[gpui_kit::test]
+fn picker_arrows_and_enter_pick_the_active_row(cx: &mut TestAppContext) {
+    let mut cfg = Config::default();
+
+    cfg.accounts[0].name = "Home".into();
+
+    let mut ui = backend_with(cfg);
+
+    ui.ui_test = true;
+    ui.store
+        .upsert_mailboxes(&[
+            posto_core::store::Mailbox {
+                account_id: "default".into(),
+                id: "inbox".into(),
+                name: "Inbox".into(),
+                role: Some("inbox".into()),
+                parent_id: None,
+                sort_order: 0,
+                total: 1,
+                unread: 1,
+            },
+            posto_core::store::Mailbox {
+                account_id: "default".into(),
+                id: "archive".into(),
+                name: "Archive".into(),
+                role: Some("archive".into()),
+                parent_id: None,
+                sort_order: 1,
+                total: 0,
+                unread: 0,
+            },
+        ])
+        .unwrap();
+    ui.store
+        .upsert_emails(&[posto_core::store::EmailSummary {
+            account_id: "default".into(),
+            id: "m1".into(),
+            thread_id: "t1".into(),
+            received_at: "2026-10-12T10:00:00Z".into(),
+            from: vec![],
+            to: vec![],
+            cc: vec![],
+            subject: "Move me".into(),
+            preview: String::new(),
+            size: 10,
+            has_attachment: false,
+            mailbox_ids: vec!["inbox".into()],
+            keywords: vec![],
+        }])
+        .unwrap();
+
+    let store = ui.store.clone();
+    let (window, state) = setup(ui, cx);
+
+    in_app(cx, &state, |s, cx| {
+        s.click_email("default/m1", Click::Plain, cx);
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("m", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("picker").is_some());
+        window.press("down", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert!(!cx.read(|cx| state.read(cx).show_move_picker));
+    assert_eq!(
+        cx.read(|cx| state.read(cx).status.clone()),
+        "Moved 1 message"
+    );
+    assert_eq!(
+        store.email("default", "m1").unwrap().unwrap().mailbox_ids,
+        vec!["archive".to_string()]
+    );
+}
+
+#[gpui_kit::test]
+fn context_menu_stays_inside_the_window(cx: &mut TestAppContext) {
+    let (window, state, _order) = seeded(Config::default(), cx);
+
+    in_app(cx, &state, |s, cx| {
+        s.menu = Some(Menu {
+            x: 1395.0,
+            y: 895.0,
+            kind: MenuKind::Messages,
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let bounds = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("context-menu").bounds()
+        })
+        .unwrap();
+
+    assert!(bounds.origin.x >= px(0.0), "left overflow: {bounds:?}");
+    assert!(bounds.origin.y >= px(0.0), "top overflow: {bounds:?}");
+    assert!(
+        bounds.right() <= px(1400.0),
+        "right overflow past 1400: {bounds:?}"
+    );
+    assert!(
+        bounds.bottom() <= px(900.0),
+        "bottom overflow past 900: {bounds:?}"
+    );
+}

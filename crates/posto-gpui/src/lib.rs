@@ -13,6 +13,7 @@ pub mod views;
 #[cfg(test)]
 mod ui_tests;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::{
@@ -70,6 +71,10 @@ pub fn run() {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            cx.set_http_client(Arc::new(bridge::MailImages::new(
+                tokio.clone(),
+                backend.ui_test,
+            )));
 
             let kit_bindings = cx
                 .key_bindings()
@@ -82,6 +87,7 @@ pub fn run() {
             let keymap =
                 Keymap::from_config(&backend.cfg.shortcuts).unwrap_or_else(|_| Keymap::defaults());
             cx.bind_keys(keymap::bindings(&keymap, cx));
+            cx.bind_keys(views::layer_bindings());
 
             let menus = menu::build();
             #[cfg(any(target_os = "macos", target_os = "windows"))]
