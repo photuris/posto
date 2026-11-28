@@ -8155,10 +8155,12 @@ name = "posto-gpui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "chrono",
  "dirs 7.0.0",
  "futures-util",
  "gpui-kit",
+ "percent-encoding",
  "posto-core",
  "reqwest",
  "serde_json",

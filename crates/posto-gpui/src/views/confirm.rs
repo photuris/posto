@@ -91,13 +91,7 @@ impl Render for ConfirmView {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation())
-            .on_action(cx.listener(|this, _: &ConfirmAccept, window, cx| {
-                if !this.focus.is_focused(window) {
-                    cx.propagate();
-
-                    return;
-                }
-
+            .on_action(cx.listener(|this, _: &ConfirmAccept, _, cx| {
                 this.finish(true, cx);
             }))
             .on_action(cx.listener(|this, _: &ConfirmCancel, _, cx| {

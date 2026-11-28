@@ -1,6 +1,11 @@
 //! Right pane: selected message reader, bulk action panel, remote-content
 //! consent bar, HTML/text body rendering, and attachment list.
 
+use std::sync::Arc;
+
+use base64::Engine as _;
+use base64::alphabet::STANDARD as BASE64_STANDARD;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::SelectableText;
 use gpui_kit::base::text::TextView;
@@ -10,9 +15,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Context, ElementId, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, TestSupportExt as _, Window, div, px, relative,
+    App, Context, ElementId, Entity, FocusHandle, Image, ImageCacheError, ImageFormat, ImageSource,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Resource, SharedString,
+    SharedUri, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
+    Window, div, px, relative,
 };
 use posto_core::actions;
 use posto_core::html;
@@ -22,6 +28,95 @@ use posto_core::store::{Address, Attachment, EmailBody, EmailSummary, MsgRef};
 use crate::app::AppState;
 use crate::format;
 use crate::views::{RADIUS_MD, READER_MAX_WIDTH, hue_color, on_hue_color, text};
+
+/// Builds an [`ImageSource`] that fails immediately without reading files,
+/// issuing network requests, or invoking the SVG decoder.
+fn blocked_image_source() -> ImageSource {
+    ImageSource::Custom(Arc::new(|_, _| {
+        Some(Err(ImageCacheError::Asset("blocked image source".into())))
+    }))
+}
+
+/// Decodes a raster `data:` URL payload (base64 or percent-encoded) into raw
+/// bytes, returning `None` when the URL is malformed or names SVG/non-raster
+/// data.
+fn decode_raster_data_url(rest: &str) -> Option<(ImageFormat, Vec<u8>)> {
+    let (meta, raw_data) = rest.split_once(',')?;
+    let mut parts = meta.split(';');
+    let mime = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+    let format = ImageFormat::from_mime_type(&mime)?;
+
+    if format == ImageFormat::Svg {
+        return None;
+    }
+
+    let is_base64 = parts.any(|part| part.trim().eq_ignore_ascii_case("base64"));
+    let payload = raw_data.split('#').next().unwrap_or(raw_data);
+    let bytes = if is_base64 {
+        let unescaped = percent_encoding::percent_decode_str(payload)
+            .decode_utf8()
+            .ok()?;
+        let compact: String = unescaped
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        let engine = GeneralPurpose::new(
+            &BASE64_STANDARD,
+            GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+        );
+
+        engine.decode(compact.as_bytes()).ok()?
+    } else {
+        percent_encoding::percent_decode_str(payload).collect()
+    };
+    let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+
+    if bytes.is_empty()
+        || trimmed
+            .iter()
+            .find(|b| !b.is_ascii_whitespace())
+            .is_some_and(|&b| b == b'<')
+    {
+        return None;
+    }
+
+    Some((format, bytes))
+}
+
+/// Authoritative image resolver installed on every mail [`TextView`].
+///
+/// `http` and `https` URIs load through the application's HTTP image client;
+/// raster `data:` URLs decode in memory; SVG data URLs and every other scheme
+/// (`file:`, `cid:`, empty, etc.) fail immediately without reading local files
+/// or making network requests.
+pub fn mail_image_source(uri: &SharedUri) -> ImageSource {
+    let trimmed = uri.as_ref().trim();
+
+    if trimmed.is_empty() {
+        return blocked_image_source();
+    }
+
+    let Some(colon) = trimmed.find(':') else {
+        return blocked_image_source();
+    };
+
+    if colon == 0 || trimmed[..colon].contains('/') {
+        return blocked_image_source();
+    }
+
+    let scheme = trimmed[..colon].to_ascii_lowercase();
+
+    match scheme.as_str() {
+        "http" | "https" => {
+            ImageSource::Resource(Resource::Uri(SharedUri::from(trimmed.to_string())))
+        }
+        "data" => match decode_raster_data_url(&trimmed[colon + 1..]) {
+            Some((format, bytes)) => ImageSource::Image(Arc::new(Image::from_bytes(format, bytes))),
+            None => blocked_image_source(),
+        },
+        _ => blocked_image_source(),
+    }
+}
 
 /// Action decided for a link click inside the message reader.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -626,6 +721,7 @@ impl ReaderView {
                             .child(
                                 TextView::html("reader-html", html_doc.clone())
                                     .selectable(true)
+                                    .image_source(mail_image_source)
                                     .on_link_click(link_handler),
                             ),
                     )
@@ -662,6 +758,7 @@ impl ReaderView {
                 .child(
                     TextView::html("mail-html-content", html_doc.clone())
                         .selectable(true)
+                        .image_source(mail_image_source)
                         .on_link_click(link_handler),
                 )
                 .into_any_element(),
@@ -972,5 +1069,43 @@ mod tests {
             body_view(Some(&text_only), None, true, false),
             BodyView::Text("Plain hello".into())
         );
+    }
+
+    #[test]
+    fn mail_image_source_refuses_svg_and_files() {
+        for url in ["http://example.com/a.png", "https://example.com/b.jpg"] {
+            let source = mail_image_source(&SharedUri::from(url));
+
+            assert!(
+                matches!(source, ImageSource::Resource(Resource::Uri(ref u)) if u.as_ref() == url),
+                "expected URI resource for {url}"
+            );
+        }
+
+        let png = mail_image_source(&SharedUri::from("data:image/png;base64,iVBORw0KGgo="));
+
+        match png {
+            ImageSource::Image(img) => {
+                assert_eq!(img.format, ImageFormat::Png);
+                assert_eq!(img.bytes, b"\x89PNG\r\n\x1a\n");
+            }
+            _ => panic!("expected decoded PNG ImageSource"),
+        }
+
+        for blocked in [
+            "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
+            "data:image/svg+xml,%3Csvg%3E%3C/svg%3E",
+            "DATA:IMAGE/SVG+XML;charset=utf-8,%3Csvg%3E%3C/svg%3E",
+            "file:///tmp/x.png",
+            "cid:a",
+            "",
+        ] {
+            let source = mail_image_source(&SharedUri::from(blocked));
+
+            assert!(
+                matches!(source, ImageSource::Custom(_)),
+                "expected blocked ImageSource for {blocked:?}"
+            );
+        }
     }
 }

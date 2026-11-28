@@ -1,10 +1,15 @@
 //! Headless UI tests for the reader pane, remote-content consent and image
 //! loading, confirmation modal, pickers, and context menu.
 
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use gpui_kit::http_client::{AsyncBody, HttpClient as _, Method, Request};
+use gpui_kit::http_client::http::HeaderValue;
+use gpui_kit::http_client::{AsyncBody, HttpClient as _, Method, Request, Response, Url};
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, MouseButton, TestAppContext, point, px};
 use posto_core::config::Config;
@@ -454,6 +459,26 @@ fn mail_images_fetch_only_get_over_http() {
             .mount(&server)
             .await;
 
+        Mock::given(method("GET"))
+            .and(path("/icon.svg"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/svg+xml; charset=utf-8")
+                    .set_body_bytes(b"PNG".to_vec()),
+            )
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/disguised.png"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(b"  <svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".to_vec()),
+            )
+            .mount(&server)
+            .await;
+
         server
     });
     let client = MailImages::new(Tokio::new(rt.handle().clone()), false);
@@ -526,6 +551,30 @@ fn mail_images_fetch_only_get_over_http() {
 
         assert!(client.send(big_req).await.is_err());
 
+        let svg_url = format!("{}/icon.svg", server.uri());
+        let svg_req = Request::builder()
+            .method(Method::GET)
+            .uri(&svg_url)
+            .body(AsyncBody::empty())
+            .unwrap();
+
+        assert!(
+            client.send(svg_req).await.is_err(),
+            "image/svg+xml Content-Type must be refused"
+        );
+
+        let disguised_url = format!("{}/disguised.png", server.uri());
+        let disguised_req = Request::builder()
+            .method(Method::GET)
+            .uri(&disguised_url)
+            .body(AsyncBody::empty())
+            .unwrap();
+
+        assert!(
+            client.send(disguised_req).await.is_err(),
+            "<svg body served as image/png must be refused"
+        );
+
         let denied = MailImages::new(Tokio::new(rt.handle().clone()), true);
         let denied_req = Request::builder()
             .method(Method::GET)
@@ -535,6 +584,114 @@ fn mail_images_fetch_only_get_over_http() {
 
         assert!(denied.send(denied_req).await.is_err());
     });
+}
+
+/// Counting [`gpui_kit::http_client::HttpClient`] that refuses every request
+/// and records how many reached it.
+struct CountingRefusingClient(Arc<AtomicUsize>);
+
+impl gpui_kit::http_client::HttpClient for CountingRefusingClient {
+    fn user_agent(&self) -> Option<&HeaderValue> {
+        None
+    }
+
+    fn proxy(&self) -> Option<&Url> {
+        None
+    }
+
+    fn send(
+        &self,
+        _req: Request<AsyncBody>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = anyhow::Result<Response<AsyncBody>>> + Send + 'static>,
+    > {
+        self.0.fetch_add(1, Ordering::SeqCst);
+
+        Box::pin(async { Err(anyhow::anyhow!("refused in test")) })
+    }
+}
+
+#[gpui_kit::test]
+fn an_svg_mail_image_opens_no_local_file(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+
+    let dir = tempfile::tempdir().unwrap();
+    let sentinel = dir.path().join("sentinel.png");
+    let status = Command::new("mkfifo").arg(&sentinel).status().unwrap();
+
+    assert!(status.success(), "mkfifo failed for {}", sentinel.display());
+
+    let opened = Arc::new(AtomicBool::new(false));
+    let teardown = Arc::new(AtomicBool::new(false));
+    let watcher_path = sentinel.clone();
+    let watcher_opened = Arc::clone(&opened);
+    let watcher_teardown = Arc::clone(&teardown);
+    // Opening a POSIX FIFO for writing blocks until a reader opens it, so any
+    // local read of `sentinel` flips `opened` immediately on every filesystem.
+    let watcher = std::thread::spawn(move || {
+        while !watcher_teardown.load(Ordering::SeqCst) {
+            let Ok(mut writer) = OpenOptions::new().write(true).open(&watcher_path) else {
+                break;
+            };
+
+            if watcher_teardown.load(Ordering::SeqCst) {
+                break;
+            }
+
+            watcher_opened.store(true, Ordering::SeqCst);
+            let _ = writer.write_all(PNG_1X1);
+        }
+    });
+
+    let http_hits = Arc::new(AtomicUsize::new(0));
+    let (window, state, order) = seeded(Config::default(), cx);
+
+    cx.update(|cx| {
+        cx.set_http_client(Arc::new(CountingRefusingClient(Arc::clone(&http_hits))));
+    });
+
+    let sentinel_str = sentinel.to_string_lossy();
+    let raw_svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="20" height="20"><image width="20" height="20" xlink:href="{sentinel_str}"/></svg>"#
+    );
+    let encoded_svg =
+        percent_encoding::utf8_percent_encode(&raw_svg, percent_encoding::NON_ALPHANUMERIC)
+            .to_string();
+    let svg_body = format!(r#"<p>SVG</p><img src="data:image/svg+xml,{encoded_svg}">"#);
+    let file_body = format!(r#"<p>File</p><img src="file://{sentinel_str}">"#);
+
+    for (ix, html) in [svg_body, file_body].into_iter().enumerate() {
+        for reader_mode in [false, true] {
+            in_app(cx, &state, |s, cx| {
+                s.reader_mode = reader_mode;
+                cx.notify();
+            });
+            select_first_with_body(cx, window, &state, &order[ix], make_body(None, Some(&html)));
+
+            for _ in 0..5 {
+                cx.run_until_parked();
+                cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                    .unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    teardown.store(true, Ordering::SeqCst);
+    let _unblock = OpenOptions::new().read(true).write(true).open(&sentinel);
+    watcher.join().unwrap();
+    drop(_unblock);
+
+    assert!(
+        !opened.load(Ordering::SeqCst),
+        "mail image opened local sentinel file {}",
+        sentinel.display()
+    );
+    assert_eq!(
+        http_hits.load(Ordering::SeqCst),
+        0,
+        "mail SVG or file:// image reached HTTP client"
+    );
 }
 
 #[gpui_kit::test]
@@ -630,7 +787,42 @@ fn confirm_takes_the_focus_and_escape_cancels(cx: &mut TestAppContext) {
     assert!(cx.read(|cx| state.read(cx).confirm.is_none()));
     assert_eq!(cx.read(|cx| state.read(cx).list_order()), remaining);
 
-    // 5. With `[shortcuts] escape = "q"`, `q` does not close the prompt and
+    // 5. Opened again: Tab to `confirm-cancel`, Space cancels and rows stay.
+    open_delete_confirm(cx, window, &state);
+    cx.update_window(window, |_, window, cx| {
+        window.press("tab", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("confirm-cancel").focused(), Some(true));
+        window.press("space", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert!(cx.read(|cx| state.read(cx).confirm.is_none()));
+    assert_eq!(cx.read(|cx| state.read(cx).list_order()), remaining);
+
+    // 6. Opened again: Tab to `confirm-cancel`, Enter still accepts and deletes the rows.
+    let next_two = [remaining[0].clone(), remaining[1].clone()];
+
+    open_delete_confirm(cx, window, &state);
+    cx.update_window(window, |_, window, cx| {
+        window.press("tab", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("confirm-cancel").focused(), Some(true));
+        window.press("enter", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let after_tab_enter = cx.read(|cx| state.read(cx).list_order());
+
+    assert!(!after_tab_enter.contains(&next_two[0]));
+    assert!(!after_tab_enter.contains(&next_two[1]));
+    assert!(cx.read(|cx| state.read(cx).confirm.is_none()));
+
+    // 7. With `[shortcuts] escape = "q"`, `q` does not close the prompt and
     //    literal `escape` still does.
     let mut cfg_q = Config::default();
 

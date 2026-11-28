@@ -208,6 +208,24 @@ const IMAGE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Fixed `User-Agent` header sent on remote mail image requests.
 const IMAGE_USER_AGENT: &str = "Posto";
 
+/// True when a `Content-Type` header names SVG (ignoring case and parameters).
+fn is_svg_content_type(value: &str) -> bool {
+    value
+        .split(';')
+        .next()
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("image/svg+xml"))
+}
+
+/// True when `bytes` begins with `<` after an optional UTF-8 BOM and ASCII
+/// whitespace, indicating XML or SVG content.
+fn looks_like_xml(bytes: &[u8]) -> bool {
+    let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+
+    body.iter()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_some_and(|&b| b == b'<')
+}
+
 /// GPUI [`HttpClient`] for remote mail images, executing `reqwest` on [`Tokio`].
 ///
 /// Only `GET` requests over `http` or `https` are permitted, with no cookie
@@ -296,6 +314,11 @@ impl HttpClient for MailImages {
                         .get(reqwest::header::CONTENT_TYPE)
                         .and_then(|v| v.to_str().ok())
                         .map(str::to_owned);
+
+                    if content_type.as_deref().is_some_and(is_svg_content_type) {
+                        return Err(anyhow::anyhow!("SVG mail images are not allowed"));
+                    }
+
                     let mut bytes = Vec::new();
 
                     while let Some(chunk) = resp
@@ -308,6 +331,10 @@ impl HttpClient for MailImages {
                         }
 
                         bytes.extend_from_slice(&chunk);
+                    }
+
+                    if looks_like_xml(&bytes) {
+                        return Err(anyhow::anyhow!("SVG mail images are not allowed"));
                     }
 
                     let mut builder = Response::builder().status(status);
