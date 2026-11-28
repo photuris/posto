@@ -157,8 +157,30 @@ fn relative_luminance(color: Hsla) -> f64 {
     0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
 }
 
+/// Black or white ink, whichever contrasts more with `bg` by WCAG relative
+/// luminance (delegating to [`on_color`]).
+pub(crate) fn on_hsla(bg: Hsla) -> Hsla {
+    let (r, g, b) = hsla_to_rgb8(bg);
+    let hex = format!("#{r:02x}{g:02x}{b:02x}");
+
+    match on_color(&hex) {
+        Some("#000000") => Hsla {
+            h: 0.0,
+            s: 0.0,
+            l: 0.0,
+            a: 1.0,
+        },
+        _ => Hsla {
+            h: 0.0,
+            s: 0.0,
+            l: 1.0,
+            a: 1.0,
+        },
+    }
+}
+
 /// WCAG contrast ratio between `a` and `b`.
-fn contrast_ratio(a: Hsla, b: Hsla) -> f64 {
+pub(crate) fn contrast_ratio(a: Hsla, b: Hsla) -> f64 {
     let la = relative_luminance(a);
     let lb = relative_luminance(b);
     let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };

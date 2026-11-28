@@ -1,11 +1,13 @@
 //! Shell layout, keybinding context, focus net, and theme UI tests.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::{ActiveTheme as _, try_parse_color};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Point, TestAppContext, px};
 use posto_core::config::Config;
 use posto_core::theme::Theme;
 
@@ -235,4 +237,148 @@ fn a_remapped_chord_reaches_dispatch(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     assert!(!cx.read(|cx| state.read(cx).list_order().contains(&first)));
+}
+
+#[gpui_kit::test]
+fn each_divider_resizes_only_its_pane(cx: &mut TestAppContext) {
+    let (window, state, _order) = seeded_shell(Config::default(), cx);
+    let saved: Rc<RefCell<Vec<Config>>> = Rc::new(RefCell::new(Vec::new()));
+
+    in_app(cx, &state, |s, _| {
+        let saved = Rc::clone(&saved);
+
+        s.config_writer = Some(Rc::new(move |cfg| {
+            saved.borrow_mut().push(cfg.clone());
+            Ok(())
+        }));
+    });
+
+    let drag_handle = |cx: &mut TestAppContext, ix: usize, dx: f32| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+
+            let mut handles: Vec<_> = window
+                .find_all(("resizable-handle", 0usize))
+                .into_iter()
+                .map(|h| h.bounds())
+                .collect();
+
+            handles.sort_by(|a, b| a.origin.x.as_f32().total_cmp(&b.origin.x.as_f32()));
+            assert_eq!(handles.len(), 2, "expected sidebar and list resize handles");
+
+            let center = handles[ix].center();
+            let target = Point::new(center.x + px(dx), center.y);
+
+            window.drag(center, target, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+
+    let pane_widths = |cx: &mut TestAppContext| -> (u32, u32) {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+
+            let sidebar = window.find("sidebar").bounds().size.width.as_f32().round() as u32;
+            let list = window
+                .find("message-list")
+                .bounds()
+                .size
+                .width
+                .as_f32()
+                .round() as u32;
+
+            (sidebar, list)
+        })
+        .unwrap()
+    };
+
+    assert_eq!(cx.read(|cx| state.read(cx).sidebar_width), 220);
+    assert_eq!(cx.read(|cx| state.read(cx).list_width), 360);
+    assert_eq!(pane_widths(cx), (220, 360));
+
+    // Drag the sidebar divider right by 50 px: only sidebar_width changes and saves.
+    drag_handle(cx, 0, 50.0);
+
+    let after_sidebar_right = cx.read(|cx| state.read(cx).sidebar_width);
+
+    assert!(
+        (268..=272).contains(&after_sidebar_right),
+        "sidebar_width after +50 px drag: {after_sidebar_right}"
+    );
+    assert_eq!(cx.read(|cx| state.read(cx).list_width), 360);
+    assert_eq!(pane_widths(cx), (after_sidebar_right, 360));
+    assert_eq!(saved.borrow().len(), 1);
+    assert_eq!(
+        saved.borrow().last().unwrap().ui.sidebar_width,
+        after_sidebar_right
+    );
+    assert_eq!(saved.borrow().last().unwrap().ui.list_width, 360);
+
+    // Drag the sidebar divider left by 30 px: only sidebar_width changes and saves.
+    drag_handle(cx, 0, -30.0);
+
+    let after_sidebar_left = cx.read(|cx| state.read(cx).sidebar_width);
+
+    assert!(
+        (238..=242).contains(&after_sidebar_left),
+        "sidebar_width after -30 px drag: {after_sidebar_left}"
+    );
+    assert_eq!(cx.read(|cx| state.read(cx).list_width), 360);
+    assert_eq!(pane_widths(cx), (after_sidebar_left, 360));
+    assert_eq!(saved.borrow().len(), 2);
+    assert_eq!(
+        saved.borrow().last().unwrap().ui.sidebar_width,
+        after_sidebar_left
+    );
+    assert_eq!(saved.borrow().last().unwrap().ui.list_width, 360);
+
+    // Drag the message-list divider right by 50 px: only list_width changes and saves.
+    drag_handle(cx, 1, 50.0);
+
+    let after_list_right = cx.read(|cx| state.read(cx).list_width);
+
+    assert!(
+        (408..=412).contains(&after_list_right),
+        "list_width after +50 px drag: {after_list_right}"
+    );
+    assert_eq!(
+        cx.read(|cx| state.read(cx).sidebar_width),
+        after_sidebar_left
+    );
+    assert_eq!(pane_widths(cx), (after_sidebar_left, after_list_right));
+    assert_eq!(saved.borrow().len(), 3);
+    assert_eq!(
+        saved.borrow().last().unwrap().ui.sidebar_width,
+        after_sidebar_left
+    );
+    assert_eq!(
+        saved.borrow().last().unwrap().ui.list_width,
+        after_list_right
+    );
+
+    // Drag the message-list divider left by 30 px: only list_width changes and saves.
+    drag_handle(cx, 1, -30.0);
+
+    let after_list_left = cx.read(|cx| state.read(cx).list_width);
+
+    assert!(
+        (378..=382).contains(&after_list_left),
+        "list_width after -30 px drag: {after_list_left}"
+    );
+    assert_eq!(
+        cx.read(|cx| state.read(cx).sidebar_width),
+        after_sidebar_left
+    );
+    assert_eq!(pane_widths(cx), (after_sidebar_left, after_list_left));
+    assert_eq!(saved.borrow().len(), 4);
+    assert_eq!(
+        saved.borrow().last().unwrap().ui.sidebar_width,
+        after_sidebar_left
+    );
+    assert_eq!(
+        saved.borrow().last().unwrap().ui.list_width,
+        after_list_left
+    );
 }

@@ -67,7 +67,27 @@ pub fn hue_color(hue: u16) -> Hsla {
     hsla(f32::from(hue) / 360.0, 0.55, 0.45, 1.0)
 }
 
-/// Contrasting ink painted over a [`hue_color`] avatar fill.
-pub fn on_hue_color() -> Hsla {
-    hsla(0.0, 0.0, 1.0, 1.0)
+/// Contrasting black or white ink painted over a [`hue_color`] avatar fill.
+pub fn on_hue_color(hue: u16) -> Hsla {
+    crate::theme::on_hsla(hue_color(hue))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::contrast_ratio;
+
+    #[test]
+    fn avatar_ink_contrasts_with_every_hue() {
+        for hue in 0..360 {
+            let bg = hue_color(hue);
+            let fg = on_hue_color(hue);
+            let ratio = contrast_ratio(bg, fg);
+
+            assert!(
+                ratio >= 4.5,
+                "hue {hue}: contrast ratio {ratio:.2} is below 4.5"
+            );
+        }
+    }
 }

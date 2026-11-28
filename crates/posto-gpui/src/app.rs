@@ -247,6 +247,10 @@ pub enum LabelState {
 /// An account, its first group member and the email ids to act on there.
 type Target = (String, String, Vec<String>);
 
+/// Test-only callback passed to [`AppState::save_config`] in place of disk writes.
+#[cfg(test)]
+pub(crate) type ConfigWriter = std::rc::Rc<dyn Fn(&Config) -> Result<()>>;
+
 /// What a group action did, summed over the accounts it was sent to.
 #[derive(Default)]
 struct GroupOutcome {
@@ -799,6 +803,9 @@ pub struct AppState {
     pub(crate) live: Arc<Mutex<Live>>,
     /// Serialises foreground optimistic writes against bridged reconcile polls.
     pub(crate) gate: Arc<Mutex<()>>,
+    /// Test-only sink for `save_config`, recording saved configs without touching disk.
+    #[cfg(test)]
+    pub(crate) config_writer: Option<ConfigWriter>,
 }
 
 impl AppState {
@@ -868,6 +875,8 @@ impl AppState {
             list_gen: 0,
             live,
             gate: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            config_writer: None,
         }
     }
 
@@ -1218,6 +1227,20 @@ impl AppState {
     /// Writes the current config to disk, reporting a failure in the toast.
     /// Does nothing in UI test mode.
     pub fn save_config(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if let Some(writer) = self.config_writer.clone() {
+            let result = match self.backend.config_for_save() {
+                Ok(cfg) => writer(cfg).map_err(|e| e.to_string()),
+                Err(_) => return,
+            };
+
+            if let Err(e) = result {
+                self.set_status(format!("Could not save settings: {e}"), cx);
+            }
+
+            return;
+        }
+
         self.save_config_with(Config::save, cx);
     }
 
@@ -4046,10 +4069,10 @@ impl Render for Shell {
 
         let state_for_banner = self.state.clone();
         let state_for_settings_toggle = self.state.clone();
+        let state_for_sidebar_resize = self.state.clone();
         let sidebar_view = self.sidebar.clone();
-        let panes = if show_settings {
-            let state_for_resize = self.state.clone();
-            let settings_pane = v_flex()
+        let main_pane = if show_settings {
+            v_flex()
                 .id("settings")
                 .test_support()
                 .size_full()
@@ -4068,32 +4091,10 @@ impl Render for Shell {
                                 state_for_settings_toggle,
                             )),
                     )
-                });
-
-            h_resizable("panes-settings")
-                .on_resize(move |resizable, _, cx| {
-                    let sizes = resizable.read(cx).sizes();
-                    let sidebar = sidebar_open
-                        .then(|| sizes.first().map(|p| p.as_f32().round().max(0.0) as u32))
-                        .flatten();
-
-                    state_for_resize.update(cx, |s, cx| s.set_pane_widths(sidebar, None, cx));
                 })
-                .child(
-                    resizable_panel()
-                        .visible(sidebar_open)
-                        .size(px(sidebar_width as f32))
-                        .size_range(
-                            px(crate::views::SIDEBAR_MIN_WIDTH)
-                                ..px(crate::views::SIDEBAR_MAX_WIDTH),
-                        )
-                        .fixed()
-                        .when_some(sidebar_view, |panel, view| panel.child(view)),
-                )
-                .child(resizable_panel().child(settings_pane))
                 .into_any_element()
         } else {
-            let state_for_resize = self.state.clone();
+            let state_for_list_resize = self.state.clone();
             let list_view =
                 crate::views::message_list::render(self.state.clone(), &self.list_scroll, cx);
             let toolbar_view = crate::views::toolbar::render(self.state.clone(), cx);
@@ -4113,27 +4114,13 @@ impl Render for Shell {
                 .child(toolbar_view)
                 .child(reader_pane);
 
-            h_resizable("panes-mail")
+            h_resizable("mail-panes")
                 .on_resize(move |resizable, _, cx| {
                     let sizes = resizable.read(cx).sizes();
-                    let sidebar = sidebar_open
-                        .then(|| sizes.first().map(|p| p.as_f32().round().max(0.0) as u32))
-                        .flatten();
-                    let list = sizes.get(1).map(|p| p.as_f32().round().max(0.0) as u32);
+                    let list = sizes.first().map(|p| p.as_f32().round().max(0.0) as u32);
 
-                    state_for_resize.update(cx, |s, cx| s.set_pane_widths(sidebar, list, cx));
+                    state_for_list_resize.update(cx, |s, cx| s.set_pane_widths(None, list, cx));
                 })
-                .child(
-                    resizable_panel()
-                        .visible(sidebar_open)
-                        .size(px(sidebar_width as f32))
-                        .size_range(
-                            px(crate::views::SIDEBAR_MIN_WIDTH)
-                                ..px(crate::views::SIDEBAR_MAX_WIDTH),
-                        )
-                        .fixed()
-                        .when_some(sidebar_view, |panel, view| panel.child(view)),
-                )
                 .child(
                     resizable_panel()
                         .size(px(list_width as f32))
@@ -4146,6 +4133,26 @@ impl Render for Shell {
                 .child(resizable_panel().child(right_column))
                 .into_any_element()
         };
+        let panes = h_resizable("panes")
+            .on_resize(move |resizable, _, cx| {
+                let sizes = resizable.read(cx).sizes();
+                let sidebar = sidebar_open
+                    .then(|| sizes.first().map(|p| p.as_f32().round().max(0.0) as u32))
+                    .flatten();
+
+                state_for_sidebar_resize.update(cx, |s, cx| s.set_pane_widths(sidebar, None, cx));
+            })
+            .child(
+                resizable_panel()
+                    .visible(sidebar_open)
+                    .size(px(sidebar_width as f32))
+                    .size_range(
+                        px(crate::views::SIDEBAR_MIN_WIDTH)..px(crate::views::SIDEBAR_MAX_WIDTH),
+                    )
+                    .fixed()
+                    .when_some(sidebar_view, |panel, view| panel.child(view)),
+            )
+            .child(resizable_panel().child(main_pane));
 
         v_flex()
             .id("app")

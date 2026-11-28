@@ -4,6 +4,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -229,7 +230,8 @@ pub fn render(
         let menu_id = key.clone();
         let archive_id = key.clone();
         let delete_id = key.clone();
-        let group_name = SharedString::from(format!("row-hover-{key}"));
+        let key_shared = SharedString::from(key);
+        let group_name = SharedString::from(format!("row-hover-{key_shared}"));
         let date_text = format::short_date(&e.received_at, now);
         let initials = format::initials(&name);
 
@@ -250,6 +252,9 @@ pub fn render(
             .when(is_unread, |this| {
                 this.child(
                     div()
+                        .id((ElementId::from("row-unread"), key_shared.clone()))
+                        .aria_label("Unread")
+                        .tooltip(|window, cx| Tooltip::new("Unread").build(window, cx))
                         .flex_none()
                         .size(px(8.0))
                         .rounded_full()
@@ -258,16 +263,34 @@ pub fn render(
             })
             .when(is_flagged, |this| {
                 this.child(
-                    Icon::new(IconName::Flag)
-                        .size(px(12.0))
-                        .text_color(cx.theme().primary),
+                    div()
+                        .id((ElementId::from("row-flag"), key_shared.clone()))
+                        .aria_label("Flagged")
+                        .tooltip(|window, cx| Tooltip::new("Flagged").build(window, cx))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .child(
+                            Icon::new(IconName::Flag)
+                                .size(px(12.0))
+                                .text_color(cx.theme().primary),
+                        ),
                 )
             })
             .when(e.has_attachment, |this| {
                 this.child(
-                    Icon::new(IconName::Paperclip)
-                        .size(px(12.0))
-                        .text_color(cx.theme().muted_foreground),
+                    div()
+                        .id((ElementId::from("row-attachment"), key_shared.clone()))
+                        .aria_label("Has attachment")
+                        .tooltip(|window, cx| Tooltip::new("Has attachment").build(window, cx))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .child(
+                            Icon::new(IconName::Paperclip)
+                                .size(px(12.0))
+                                .text_color(cx.theme().muted_foreground),
+                        ),
                 )
             })
             .child(
@@ -291,53 +314,47 @@ pub fn render(
                     .invisible()
                     .group_hover(group_name.clone(), |style| style.visible())
                     .child(
-                        Button::new((
-                            ElementId::from("row-archive"),
-                            SharedString::from(key.clone()),
-                        ))
-                        .ghost()
-                        .xsmall()
-                        .icon(Icon::new(IconName::Archive).size(px(14.0)))
-                        .accessibility_label("Archive")
-                        .tooltip("Archive")
-                        .on_click({
-                            let state = state.clone();
-                            move |_, _, cx| {
-                                cx.stop_propagation();
-                                state.update(cx, |s, cx| {
-                                    s.click_email(&archive_id, Click::Plain, cx);
-                                    s.dispatch(Action::Archive, false, cx);
-                                });
-                            }
-                        }),
+                        Button::new((ElementId::from("row-archive"), key_shared.clone()))
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::Archive).size(px(14.0)))
+                            .accessibility_label("Archive")
+                            .tooltip("Archive")
+                            .on_click({
+                                let state = state.clone();
+                                move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    state.update(cx, |s, cx| {
+                                        s.click_email(&archive_id, Click::Plain, cx);
+                                        s.dispatch(Action::Archive, false, cx);
+                                    });
+                                }
+                            }),
                     )
                     .child(
-                        Button::new((
-                            ElementId::from("row-delete"),
-                            SharedString::from(key.clone()),
-                        ))
-                        .ghost()
-                        .xsmall()
-                        .icon(Icon::new(IconName::Trash).size(px(14.0)))
-                        .accessibility_label("Delete")
-                        .tooltip("Delete")
-                        .on_click({
-                            let state = state.clone();
-                            move |_, _, cx| {
-                                cx.stop_propagation();
-                                state.update(cx, |s, cx| {
-                                    s.click_email(&delete_id, Click::Plain, cx);
-                                    s.dispatch(Action::Delete, false, cx);
-                                });
-                            }
-                        }),
+                        Button::new((ElementId::from("row-delete"), key_shared.clone()))
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::Trash).size(px(14.0)))
+                            .accessibility_label("Delete")
+                            .tooltip("Delete")
+                            .on_click({
+                                let state = state.clone();
+                                move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    state.update(cx, |s, cx| {
+                                        s.click_email(&delete_id, Click::Plain, cx);
+                                        s.dispatch(Action::Delete, false, cx);
+                                    });
+                                }
+                            }),
                     ),
             );
 
         let has_chips = !chips.is_empty() || tray_chip.is_some() || unsure_chip;
 
         let row = h_flex()
-            .id((ElementId::from("row"), SharedString::from(key)))
+            .id((ElementId::from("row"), key_shared.clone()))
             .test_support()
             .group(group_name)
             .w_full()
@@ -392,7 +409,7 @@ pub fn render(
                     .size(px(36.0))
                     .rounded_full()
                     .bg(hue_color(hue))
-                    .text_color(on_hue_color())
+                    .text_color(on_hue_color(hue))
                     .text_xs()
                     .font_semibold()
                     .flex()
@@ -442,6 +459,11 @@ pub fn render(
                                 .when_some(tray_chip, |this, tray_name| {
                                     this.child(
                                         div()
+                                            .id((ElementId::from("row-tray"), key_shared.clone()))
+                                            .aria_description("Classified as")
+                                            .tooltip(|window, cx| {
+                                                Tooltip::new("Classified as").build(window, cx)
+                                            })
                                             .text_size(px(11.0))
                                             .px(px(7.0))
                                             .rounded(px(10.0))
@@ -453,6 +475,12 @@ pub fn render(
                                 .when(unsure_chip, |this| {
                                     this.child(
                                         div()
+                                            .id((ElementId::from("row-unsure"), key_shared.clone()))
+                                            .aria_description("Jev was not sure; review it")
+                                            .tooltip(|window, cx| {
+                                                Tooltip::new("Jev was not sure; review it")
+                                                    .build(window, cx)
+                                            })
                                             .text_size(px(11.0))
                                             .px(px(7.0))
                                             .rounded(px(10.0))
