@@ -49,6 +49,8 @@ pub fn run() {
         }
     };
 
+    bridge::install_panic_hook();
+
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

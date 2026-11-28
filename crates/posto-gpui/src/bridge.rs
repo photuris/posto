@@ -1,7 +1,95 @@
 //! Bridge from GPUI's foreground executor to a multi-thread Tokio runtime.
 
+use std::cell::Cell;
 use std::fmt;
 use std::future::Future;
+use std::io::Write as _;
+use std::pin::Pin;
+use std::sync::OnceLock;
+use std::task::{Context, Poll};
+
+thread_local! {
+    /// Set on the current worker thread while polling or dropping a bridged
+    /// future so the panic hook suppresses its payload and source location.
+    static IN_BRIDGE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Installs the process panic hook once so panics inside bridged Tokio tasks
+/// write only `background task panicked` to stderr without leaking panic
+/// payloads or locations. Panics outside a bridged task forward to the
+/// previous hook unchanged.
+pub fn install_panic_hook() {
+    static INSTALLED: OnceLock<()> = OnceLock::new();
+
+    INSTALLED.get_or_init(|| {
+        let prev = std::panic::take_hook();
+
+        std::panic::set_hook(Box::new(move |info| {
+            if IN_BRIDGE.with(Cell::get) {
+                let _ = writeln!(std::io::stderr(), "background task panicked");
+            } else {
+                prev(info);
+            }
+        }));
+    });
+}
+
+/// Marks the current thread as inside a bridged future for the lifetime of one
+/// poll or drop, restoring the previous value on normal return and on unwind.
+struct BridgeScope {
+    /// Value of `IN_BRIDGE` before entering this scope.
+    prev: bool,
+}
+
+impl BridgeScope {
+    /// Sets `IN_BRIDGE` to `true` and returns a guard that restores it.
+    fn enter() -> Self {
+        let prev = IN_BRIDGE.with(|flag| flag.replace(true));
+
+        Self { prev }
+    }
+}
+
+impl Drop for BridgeScope {
+    fn drop(&mut self) {
+        IN_BRIDGE.with(|flag| flag.set(self.prev));
+    }
+}
+
+/// Wraps a spawned future so every poll and drop runs with `IN_BRIDGE` set.
+struct BridgedFuture<F> {
+    /// Pinned inner future; `Option` lets `Drop` drop it inside a [`BridgeScope`].
+    inner: Option<Pin<Box<F>>>,
+}
+
+impl<F> BridgedFuture<F> {
+    /// Boxes and pins `fut` so it can be polled and dropped under [`BridgeScope`].
+    fn new(fut: F) -> Self {
+        Self {
+            inner: Some(Box::pin(fut)),
+        }
+    }
+}
+
+impl<F: Future> Future for BridgedFuture<F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let _scope = BridgeScope::enter();
+
+        match self.inner.as_mut() {
+            Some(fut) => fut.as_mut().poll(cx),
+            None => Poll::Pending,
+        }
+    }
+}
+
+impl<F> Drop for BridgedFuture<F> {
+    fn drop(&mut self) {
+        let _scope = BridgeScope::enter();
+        drop(self.inner.take());
+    }
+}
 
 /// Error returned when a bridged Tokio task panics or terminates without a
 /// value.
@@ -61,7 +149,7 @@ impl Tokio {
         &self,
         fut: impl Future<Output = T> + Send + 'static,
     ) -> Result<T, Panicked> {
-        let join = self.0.spawn(fut);
+        let join = self.0.spawn(BridgedFuture::new(fut));
         let mut guard = AbortGuard(Some(join.abort_handle()));
         let outcome = join.await;
 

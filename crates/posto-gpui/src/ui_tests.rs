@@ -35,6 +35,8 @@ pub(crate) const WAIT: Duration = Duration::from_secs(5);
 pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
+    crate::bridge::install_panic_hook();
+
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -429,4 +431,52 @@ fn bridge_aborts_a_dropped_task(cx: &mut TestAppContext) {
         "dropped bridge future did not abort the tokio task within {WAIT:?}"
     );
     drop(_tx);
+}
+
+#[gpui_kit::test]
+async fn a_bridged_panic_prints_no_payload(cx: &mut TestAppContext) {
+    const CHILD_ENV: &str = "POSTO_GPUI_BRIDGE_PANIC_CHILD";
+    const SENTINEL: &str = "posto-sentinel-7f3a";
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        cx.executor().allow_parking();
+
+        let bridge = Tokio::new(runtime().handle().clone());
+        let outcome: Result<(), Panicked> = bridge.run(async { panic!("{SENTINEL}") }).await;
+
+        assert_eq!(outcome, Err(Panicked));
+
+        return;
+    }
+
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "ui_tests::a_bridged_panic_prints_no_payload",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    assert!(
+        out.status.success(),
+        "child failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.status
+    );
+    assert!(
+        stdout.contains("1 passed"),
+        "expected child to run and pass 1 test:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains(SENTINEL),
+        "panic payload leaked to stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("background task panicked"),
+        "missing generic panic line on stderr:\n{stderr}"
+    );
 }
