@@ -5,7 +5,7 @@ use std::fmt;
 use std::future::Future;
 use std::io::Write as _;
 use std::pin::Pin;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 
 thread_local! {
@@ -162,5 +162,76 @@ impl Tokio {
                 Err(Panicked)
             }
         }
+    }
+}
+
+/// Wraps a future so every poll holds a shared mutex for the duration of that
+/// poll and releases it before returning.
+pub struct Gated<F> {
+    /// Shared gate held around each poll of `inner`.
+    gate: Arc<Mutex<()>>,
+    /// Inner future polled while holding `gate`.
+    inner: Pin<Box<F>>,
+}
+
+impl<F> Gated<F> {
+    /// Creates a gated future that locks `gate` around every poll of `inner`.
+    pub fn new(gate: Arc<Mutex<()>>, inner: F) -> Self {
+        Self {
+            gate,
+            inner: Box::pin(inner),
+        }
+    }
+}
+
+impl<F: Future> Future for Gated<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let _guard = this.gate.lock().unwrap_or_else(|e| e.into_inner());
+
+        this.inner.as_mut().poll(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::ui_tests::{WAIT, runtime};
+
+    #[test]
+    fn gated_polls_wait_for_the_gate() {
+        let rt = runtime();
+        let bridge = Tokio::new(rt.handle().clone());
+        let gate = Arc::new(Mutex::new(()));
+        let gate_for_task = gate.clone();
+        let held = gate.lock().unwrap();
+
+        rt.block_on(async move {
+            let mut handle =
+                tokio::spawn(
+                    async move { bridge.run(Gated::new(gate_for_task, async { 42 })).await },
+                );
+
+            let while_held = tokio::time::timeout(Duration::from_millis(200), &mut handle).await;
+
+            assert!(
+                while_held.is_err(),
+                "gated future finished while the gate was held"
+            );
+
+            drop(held);
+
+            let finished = tokio::time::timeout(WAIT, handle)
+                .await
+                .expect("gated future did not finish after gate release")
+                .expect("spawned task joined")
+                .expect("bridged future succeeded");
+
+            assert_eq!(finished, 42);
+        });
     }
 }

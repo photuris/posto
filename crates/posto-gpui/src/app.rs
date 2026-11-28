@@ -1,16 +1,35 @@
-//! Application state entity, GPUI actions, and the root [`Shell`] view.
+//! Application state entity, GPUI actions, job queue, and the root [`Shell`] view.
 
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll, Waker};
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{
-    Action as GpuiAction, Context, Entity, FocusHandle, Global, InteractiveElement as _,
-    IntoElement, KeyBinding, Render, Styled as _, TestSupportExt as _, Window, div,
+    Action as GpuiAction, AsyncApp, Context, Entity, FocusHandle, Global, InteractiveElement as _,
+    IntoElement, KeyBinding, Render, Styled as _, Task, TestSupportExt as _, WeakEntity, Window,
+    div,
 };
+use posto_core::classify::{self, Classifier, ClassifyReport, JEV_BASE_URL, JevClient, Tray};
+use posto_core::config::{Account, Config, Secrets};
+use posto_core::provider::{Connection, Identity, MaskedEmail};
 use posto_core::shortcuts::{Action, Keymap};
+use posto_core::store::{
+    Attachment, EmailBody, EmailSummary, ListQuery, Mailbox, MailboxGroup, MsgRef, Store,
+    mailbox_groups, mailbox_path,
+};
+use posto_core::theme::{self, Theme};
+use posto_core::unsubscribe::{self, Method};
+use posto_core::{Error, Result, actions, body, compose, sync};
 
-use crate::bridge::Tokio;
-use crate::state::Backend;
+use crate::bridge::{Gated, Tokio};
+use crate::format;
+use crate::selection::{Click, Selection};
+use crate::state::{self, Backend, Folder, group_by_account, row_key};
 
 gpui_kit::actions!(
     posto,
@@ -80,30 +99,3606 @@ pub struct KitBindings(pub Vec<KeyBinding>);
 
 impl Global for KitBindings {}
 
+/// Rows fetched per page of a list or search.
+pub(crate) const PAGE: u32 = 200;
+/// How often the background loop checks whether a sync is due.
+const TICK: Duration = Duration::from_secs(15);
+/// How long a status toast stays.
+const TOAST: Duration = Duration::from_secs(6);
+/// Narrowest reader, in pixels, before the sidebar folds away.
+const READER_MIN: u32 = 360;
+/// The report error of an account that has no credentials.
+const NO_TOKEN: &str = "no token";
+/// The report line of a run that found another one in progress.
+const ALREADY_RUNNING: &str = "classifier already running";
+
+/// A pending yes/no question; accepting runs `on_accept`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Confirm {
+    /// Dialog heading.
+    pub title: String,
+    /// Explanatory message.
+    pub body: String,
+    /// Label of the confirming button.
+    pub accept_label: String,
+    /// Action executed when confirmed.
+    pub on_accept: Accept,
+}
+
+/// What accepting a [`Confirm`] does.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Accept {
+    /// Runs a keyboard action.
+    Action(Action),
+    /// Permanently deletes everything in a Trash or Spam folder.
+    Empty(Folder),
+}
+
+/// A right-click menu at a viewport position.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Menu {
+    /// Pointer X coordinate in window pixels.
+    pub x: f64,
+    /// Pointer Y coordinate in window pixels.
+    pub y: f64,
+    /// Menu contents.
+    pub kind: MenuKind,
+}
+
+/// What a right-click menu offers.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MenuKind {
+    /// "Empty …" on a Trash or Spam row: the folder and its display name.
+    Empty {
+        /// Folder to empty.
+        folder: Folder,
+        /// Display name of the folder.
+        name: String,
+    },
+    /// Archive and Delete for the selected messages.
+    Messages,
+}
+
+/// A push with the connection revision it was made under.
+#[derive(Clone, Debug)]
+pub(crate) struct Queued {
+    /// Connection revision captured when the push was queued.
+    pub(crate) rev: u64,
+    /// Pending server update.
+    pub(crate) pending: actions::Pending,
+}
+
+/// Server work, done one job at a time in queue order.
+pub(crate) enum Job {
+    /// Send an optimistic change, then settle it from the server.
+    Push(Queued),
+    /// Server-first work, made by `in_turn`; it reports its own outcome.
+    Run(Pin<Box<dyn Future<Output = ()>>>),
+}
+
+/// Snapshot of queue and connection state shared with bridged reconcile tasks.
+pub(crate) struct Live {
+    /// Current `backend.conn_rev`.
+    pub(crate) conn_rev: u64,
+    /// Account slug and email ids of each push waiting in `jobs`, in order.
+    pub(crate) queued: Vec<(String, Vec<String>)>,
+    /// Account slug and email ids of the push currently in flight, if any.
+    pub(crate) in_flight: Option<(String, Vec<String>)>,
+}
+
+impl Live {
+    /// True when `id` of `account` appears in a queued push.
+    fn queued(&self, account: &str, id: &str) -> bool {
+        self.queued
+            .iter()
+            .any(|(a, ids)| a == account && ids.iter().any(|i| i == id))
+    }
+
+    /// True when `id` of `account` is queued or currently in flight.
+    fn owed(&self, account: &str, id: &str) -> bool {
+        self.queued(account, id)
+            || self
+                .in_flight
+                .as_ref()
+                .is_some_and(|(a, ids)| a == account && ids.iter().any(|i| i == id))
+    }
+}
+
+/// One line of the multi-account sidebar's group section.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SidebarRow {
+    /// A mailbox group with its summed unread count.
+    Group {
+        /// Group key.
+        key: String,
+        /// Group display name.
+        name: String,
+        /// The group's role, for its icon.
+        role: Option<String>,
+        /// Unread messages in all members.
+        unread: i64,
+        /// Whether the members follow.
+        expanded: bool,
+    },
+    /// One member of an expanded group.
+    Member {
+        /// The folder a click selects.
+        folder: Folder,
+        /// Account name, plus the mailbox path when the account has several members.
+        label: String,
+        /// Unread messages in the member.
+        unread: i64,
+    },
+}
+
+/// How many of the selected emails are in a mailbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabelState {
+    /// Every selected email.
+    All,
+    /// Some, not all.
+    Some,
+    /// None (also when nothing is selected).
+    None,
+}
+
+/// An account, its first group member and the email ids to act on there.
+type Target = (String, String, Vec<String>);
+
+/// What a group action did, summed over the accounts it was sent to.
+#[derive(Default)]
+struct GroupOutcome {
+    /// Emails the core reports as changed.
+    applied: usize,
+    /// Messages whose account was attempted.
+    attempted: usize,
+    /// `(account display name, error text)` of each account that failed.
+    failures: Vec<(String, String)>,
+}
+
+/// The question to ask before emptying `name`, which holds `total` messages.
+pub fn empty_prompt(folder: Folder, name: &str, total: i64) -> Confirm {
+    Confirm {
+        title: format!("Empty {name}?"),
+        body: format!(
+            "{total} message{} will be deleted permanently. This cannot be undone.",
+            if total == 1 { "" } else { "s" }
+        ),
+        accept_label: format!("Empty {name}"),
+        on_accept: Accept::Empty(folder),
+    }
+}
+
+/// The question to ask before deleting `selected` messages, `destroying` of
+/// which are already in Trash and would be deleted permanently. Permanent
+/// deletion always asks; moving to Trash asks only for several messages.
+pub fn delete_prompt(selected: usize, destroying: usize) -> Option<Confirm> {
+    let s = |n: usize| if n == 1 { "" } else { "s" };
+    let (title, body, accept_label) = if destroying > 0 {
+        let moved = selected - destroying;
+
+        (
+            format!("Permanently delete {destroying} message{}?", s(destroying)),
+            if moved > 0 {
+                format!("{destroying} will be deleted permanently and {moved} moved to Trash.")
+            } else {
+                "This cannot be undone.".into()
+            },
+            "Delete permanently",
+        )
+    } else if selected > 1 {
+        (
+            format!("Delete {selected} messages?"),
+            "They will be moved to Trash.".into(),
+            "Delete",
+        )
+    } else {
+        return None;
+    };
+
+    Some(Confirm {
+        title,
+        body,
+        accept_label: accept_label.into(),
+        on_accept: Accept::Action(Action::DeleteConfirmed),
+    })
+}
+
+/// Mailbox column width limits, in pixels.
+pub fn clamp_sidebar(width: u32) -> u32 {
+    width.clamp(180, 480)
+}
+
+/// Message-list column width limits, in pixels.
+pub fn clamp_list(width: u32) -> u32 {
+    width.clamp(240, 800)
+}
+
+/// The error of a job that was queued under settings that have since changed.
+fn cancelled() -> Error {
+    Error::Other("not done: the account settings changed".into())
+}
+
+/// The folder to start on: the merged inbox with several accounts, else the
+/// first inbox (or first mailbox).
+fn default_folder(mailboxes: &[Mailbox], accounts: &[String]) -> Option<Folder> {
+    if accounts.len() > 1 {
+        return Some(Folder::Merged {
+            key: "role:inbox".into(),
+        });
+    }
+
+    mailboxes
+        .iter()
+        .find(|m| m.role.as_deref() == Some("inbox"))
+        .or(mailboxes.first())
+        .map(|m| Folder::Mailbox {
+            account_id: m.account_id.clone(),
+            id: m.id.clone(),
+        })
+}
+
+/// True when `folder` still exists among `mailboxes` of the enabled `accounts`.
+fn folder_exists(folder: &Folder, mailboxes: &[Mailbox], accounts: &[String]) -> bool {
+    match folder {
+        Folder::Merged { key } => mailbox_groups(mailboxes, accounts)
+            .iter()
+            .any(|g| g.key == *key),
+        Folder::Mailbox { account_id, id } => mailboxes
+            .iter()
+            .any(|m| m.account_id == *account_id && m.id == *id),
+        Folder::Unsure | Folder::Triage => true,
+    }
+}
+
+/// The ids of the enabled accounts, in config order.
+pub fn enabled_ids(cfg: &Config) -> Vec<String> {
+    cfg.accounts_enabled().map(|a| a.id.clone()).collect()
+}
+
+/// The rows of the multi-account sidebar: one per group, each followed by its
+/// members when `expanded` holds its key. `accounts` are `(id, display name)`.
+pub fn sidebar_rows(
+    groups: &[MailboxGroup],
+    expanded: &BTreeSet<String>,
+    accounts: &[(String, String)],
+    mailboxes: &[Mailbox],
+) -> Vec<SidebarRow> {
+    let mut rows = Vec::new();
+
+    for g in groups {
+        let open = expanded.contains(&g.key);
+
+        rows.push(SidebarRow::Group {
+            key: g.key.clone(),
+            name: g.name.clone(),
+            role: g.role.clone(),
+            unread: g.unread,
+            expanded: open,
+        });
+
+        if !open {
+            continue;
+        }
+
+        for (account, id) in &g.members {
+            let name = accounts
+                .iter()
+                .find(|(a, _)| a == account)
+                .map_or(account.as_str(), |(_, name)| name.as_str());
+            let several = g.members.iter().filter(|(a, _)| a == account).count() > 1;
+            let label = match mailbox_path(mailboxes, account, id) {
+                Some(path) if several => format!("{name} › {path}"),
+                _ => name.to_string(),
+            };
+
+            rows.push(SidebarRow::Member {
+                folder: Folder::Mailbox {
+                    account_id: account.clone(),
+                    id: id.clone(),
+                },
+                label,
+                unread: mailboxes
+                    .iter()
+                    .find(|m| m.account_id == *account && m.id == *id)
+                    .map_or(0, |m| m.unread),
+            });
+        }
+    }
+
+    rows
+}
+
+/// The listed emails whose row is selected, in list order.
+pub fn selected_emails<'a>(
+    emails: &'a [EmailSummary],
+    selection: &Selection,
+) -> Vec<&'a EmailSummary> {
+    emails
+        .iter()
+        .filter(|e| selection.is_selected(&row_key(e)))
+        .collect()
+}
+
+/// The mailbox ids of `account` among the group `members`.
+fn account_members<'a>(
+    members: &'a [(String, String)],
+    account: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    members
+        .iter()
+        .filter(move |(a, _)| a == account)
+        .map(|(_, id)| id.as_str())
+}
+
+/// True when `email` is in any member of the group in its own account.
+fn has_label(email: &EmailSummary, members: &[(String, String)]) -> bool {
+    account_members(members, &email.account_id).any(|id| email.mailbox_ids.iter().any(|m| m == id))
+}
+
+/// Whether `selected` have the group `members`: all, some or none of them,
+/// each message judged by the members of its own account (a message of an
+/// account with no member does not have it).
+pub fn label_state(selected: &[&EmailSummary], members: &[(String, String)]) -> LabelState {
+    let has = selected.iter().filter(|e| has_label(e, members)).count();
+
+    if has == 0 {
+        LabelState::None
+    } else if has == selected.len() {
+        LabelState::All
+    } else {
+        LabelState::Some
+    }
+}
+
+/// What toggling the group would do to the messages that can take it (those
+/// whose account has a member): `None` when no message can, else `Some(true)`
+/// to add it and `Some(false)` to remove it because every such message has it.
+pub fn label_intent(selected: &[&EmailSummary], members: &[(String, String)]) -> Option<bool> {
+    let mut eligible = selected
+        .iter()
+        .filter(|e| account_members(members, &e.account_id).next().is_some())
+        .peekable();
+
+    eligible.peek()?;
+
+    Some(!eligible.all(|e| has_label(e, members)))
+}
+
+/// False when removing every member of the group from its account would leave
+/// one of `selected` in no mailbox.
+pub fn label_removable(selected: &[&EmailSummary], members: &[(String, String)]) -> bool {
+    !selected.iter().any(|e| {
+        let own: Vec<&str> = account_members(members, &e.account_id).collect();
+
+        !own.is_empty()
+            && !e.mailbox_ids.is_empty()
+            && e.mailbox_ids.iter().all(|m| own.contains(&m.as_str()))
+    })
+}
+
+/// The selected messages split by account: for each account in first-seen
+/// order its first member of the group and its email ids, then the ids of the
+/// selection's accounts that have no member, in `accounts` order.
+pub fn member_targets(
+    members: &[(String, String)],
+    refs: &[MsgRef],
+    accounts: &[String],
+) -> (Vec<Target>, Vec<String>) {
+    let mut targets = Vec::new();
+    let mut without = Vec::new();
+
+    for (account, ids) in group_by_account(refs) {
+        let first = account_members(members, &account).next().map(String::from);
+
+        match first {
+            Some(first) => targets.push((account, first, ids)),
+            None => without.push(account),
+        }
+    }
+
+    let missing = accounts
+        .iter()
+        .filter(|a| without.contains(a))
+        .cloned()
+        .collect();
+
+    (targets, missing)
+}
+
+/// The toast after a group action: `verb` ("Moved", "Labelled", …) over how many
+/// of `total` selected messages were `applied`; `attempted` counts those whose
+/// account had a member of group `name`, `missing` names the accounts without
+/// one and `failures` the `(account, error text)` of refused ones.
+pub fn action_toast(
+    verb: &str,
+    applied: usize,
+    total: usize,
+    attempted: usize,
+    missing: &[String],
+    failures: &[(String, String)],
+    name: &str,
+) -> String {
+    let s = if total == 1 { "" } else { "s" };
+
+    if applied == total && missing.is_empty() && failures.is_empty() {
+        return format!("{verb} {applied} message{s}");
+    }
+
+    if attempted == 0 && failures.is_empty() {
+        return format!("No \"{name}\" in {}", missing.join(", "));
+    }
+
+    let mut toast = format!("{verb} {applied} of {total} message{s}");
+
+    if !missing.is_empty() {
+        toast.push_str(&format!("; no \"{name}\" in {}", missing.join(", ")));
+    }
+
+    for (account, error) in failures {
+        toast.push_str(&format!("; {account}: {error}"));
+    }
+
+    toast
+}
+
+/// The mailbox name of `tray` in `cfg`; spam always goes to Junk.
+pub fn tray_label(cfg: &Config, tray: &Tray) -> String {
+    if *tray == Tray::SPAM {
+        return "Junk".to_string();
+    }
+
+    cfg.classify
+        .trays
+        .get(tray.as_str())
+        .cloned()
+        .unwrap_or_else(|| tray.as_str().to_string())
+}
+
+/// The message `draft` replies to: its id in the account it was received by,
+/// which is not the sending account for a reply from another identity.
+fn replied_to(draft: &compose::Draft) -> Option<MsgRef> {
+    let id = draft.reply_to_email_id.as_deref()?;
+    let account = draft
+        .reply_to_account_id
+        .as_deref()
+        .unwrap_or(&draft.account_id);
+
+    Some(MsgRef::new(account, id))
+}
+
+/// What follows a submitted mail, through `act`: a reply from another account
+/// marks the original answered (`compose::send` only does so in its own
+/// account), then `archive` archives it. A failed step does not stop the next
+/// one. Returns the toast: `Sent`, or the last failure.
+async fn finish_send(
+    replied_to: Option<MsgRef>,
+    cross_account: bool,
+    archive: bool,
+    act: impl AsyncFn(&MsgRef, actions::Action) -> Result<()>,
+) -> String {
+    let mut toast = "Sent";
+    let Some(r) = replied_to else {
+        return toast.into();
+    };
+
+    if cross_account && act(&r, actions::Action::MarkAnswered).await.is_err() {
+        toast = "Sent, but marking the original answered failed";
+    }
+
+    if archive && act(&r, actions::Action::Archive).await.is_err() {
+        toast = "Sent, but archiving failed";
+    }
+
+    toast.into()
+}
+
+/// One line about a sync pass: totals for one account, a per-account list for several.
+fn sync_summary(cfg: &Config, reports: &[sync::SyncReport]) -> String {
+    let outcome = |r: &sync::SyncReport| match r.error.as_deref() {
+        Some(NO_TOKEN) => "not signed in".to_string(),
+        Some(e) => format!("failed: {e}"),
+        None => format!(
+            "{} new, {} updated, {} removed",
+            r.emails_added, r.emails_updated, r.emails_removed
+        ),
+    };
+
+    match reports {
+        [only] => match only.error.as_deref() {
+            Some(NO_TOKEN) => "Not signed in — open Settings".to_string(),
+            Some(e) => format!("Sync failed: {e}"),
+            None => format!("Synced: {}", outcome(only)),
+        },
+        _ => {
+            let parts: Vec<String> = reports
+                .iter()
+                .map(|r| {
+                    let name = cfg
+                        .account(&r.account_id)
+                        .map_or(r.account_id.as_str(), Account::display_name);
+
+                    format!("{name}: {}", outcome(r))
+                })
+                .collect();
+
+            format!("Synced — {}", parts.join("; "))
+        }
+    }
+}
+
+/// Queries the local store for the active search or folder view.
+fn query_list(
+    store: &Store,
+    query: &str,
+    folder: Option<&Folder>,
+    members: &[(String, String)],
+    accounts: &[String],
+    unsure_mailbox: &str,
+    limit: u32,
+) -> Result<Vec<EmailSummary>> {
+    if !query.is_empty() {
+        return store.search(None, query, limit);
+    }
+
+    match folder {
+        Some(Folder::Merged { .. }) => store.list_emails_in(
+            members,
+            &ListQuery {
+                limit,
+                ..Default::default()
+            },
+        ),
+        Some(Folder::Mailbox { account_id, id }) => store.list_emails(
+            Some(account_id),
+            &ListQuery {
+                mailbox_id: Some(id.clone()),
+                limit,
+                ..Default::default()
+            },
+        ),
+        Some(Folder::Triage) => store.list_triage(accounts, limit, 0),
+        Some(Folder::Unsure) => {
+            let mut all = Vec::new();
+
+            for account in accounts {
+                let ids = store.unsure_email_ids(account, unsure_mailbox)?;
+
+                all.extend(
+                    store.list_emails_by_ids(account, &ids[..ids.len().min(limit as usize)])?,
+                );
+            }
+
+            all.sort_by(|a, b| {
+                b.received_at
+                    .cmp(&a.received_at)
+                    .then_with(|| a.account_id.cmp(&b.account_id))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            all.truncate(limit as usize);
+
+            Ok(all)
+        }
+        None => store.list_emails(
+            None,
+            &ListQuery {
+                limit,
+                ..Default::default()
+            },
+        ),
+    }
+}
+
 /// Central window state entity shared by the root shell and its views.
 pub struct AppState {
     /// Store, cached provider connections, and configuration.
     pub backend: Backend,
     /// Handle to the Tokio runtime used for network and async core calls.
     pub tokio: Tokio,
-    /// Active keyboard shortcut map.
-    pub keymap: Keymap,
+    /// Serialises provider connects so an account never opens two sessions at once.
+    pub connecting: Arc<tokio::sync::Mutex<()>>,
     /// Path to the Omarchy theme file to read and watch; `None` in tests.
     pub theme_path: Option<PathBuf>,
+    /// Last detected Omarchy theme, if any.
+    pub theme: Option<Theme>,
+    /// Element id the shell should move focus to on its next render.
+    pub focus_request: Option<String>,
+    /// Row key the message list should scroll into view on its next render.
+    pub scroll_request: Option<String>,
+    /// Active folder shown when search is empty.
+    pub selected_mailbox: Option<Folder>,
+    /// The mailboxes of every enabled account.
+    pub mailboxes: Vec<Mailbox>,
+    /// Keys of the mailbox groups whose per-account members the sidebar lists.
+    pub expanded: BTreeSet<String>,
+    /// Each account's sending identities, as last synced.
+    pub identities: BTreeMap<String, Vec<Identity>>,
+    /// Each account's masked email addresses, as last synced.
+    pub masked: BTreeMap<String, Vec<MaskedEmail>>,
+    /// Emails currently shown in the message list.
+    pub emails: Vec<EmailSummary>,
+    /// The selected messages, as row keys (`<account>/<id>`); the focused one is
+    /// shown in the reader.
+    pub selection: Selection,
+    /// The body of the focused message, with the message it belongs to.
+    pub body: Option<(MsgRef, EmailBody)>,
+    /// Error shown in the reader when loading the body failed.
+    pub body_error: Option<String>,
+    /// Whether remote content is allowed for the focused message.
+    pub allow_remote: bool,
+    /// Whether the reader displays messages in serif reader mode.
+    pub reader_mode: bool,
+    /// Current search query text.
+    pub search_query: String,
+    /// Maximum number of rows loaded for the current list or search.
+    pub list_limit: u32,
+    /// True when the last query filled its page, so older mail may remain.
+    pub has_more: bool,
+    /// Active composer draft, if the composer is open.
+    pub composer: Option<compose::Draft>,
+    /// Raw To field text in the open composer.
+    pub composer_to: String,
+    /// Raw Cc field text in the open composer.
+    pub composer_cc: String,
+    /// Whether the composer's From menu is open.
+    pub from_menu: bool,
+    /// Whether Settings is shown in the main pane.
+    pub show_settings: bool,
+    /// Whether the move picker is open.
+    pub show_move_picker: bool,
+    /// True while the label picker is open.
+    pub show_label_picker: bool,
+    /// Whether the classify picker is open.
+    pub show_classify_picker: bool,
+    /// The tray in force and whether it is unsure, for each listed message (by row key)
+    /// whose classification is not applied yet; once applied, its labels say it.
+    pub classified: HashMap<String, (String, bool)>,
+    /// Unsure, uncorrected messages per account.
+    pub unsure: BTreeMap<String, usize>,
+    /// Owed emails over the enabled accounts (`Store::triage_email_ids`).
+    pub triage: usize,
+    /// Active confirmation dialog, if any.
+    pub confirm: Option<Confirm>,
+    /// The open right-click menu, if any.
+    pub menu: Option<Menu>,
+    /// Current status toast text, empty when hidden.
+    pub status: String,
+    /// Active keyboard shortcut map.
+    pub keymap: Keymap,
+    /// Whether the sidebar pane is visible.
+    pub sidebar_open: bool,
+    /// The window folded the sidebar away (too narrow); widening brings it back.
+    sidebar_folded: bool,
+    /// Whether the window was narrower than the panes need at the last resize.
+    narrow: bool,
+    /// The search box takes focus when it next mounts (the sidebar was hidden).
+    pub focus_search: bool,
+    /// Persisted sidebar column width in pixels.
+    pub sidebar_width: u32,
+    /// Persisted message-list column width in pixels.
+    pub list_width: u32,
+    /// True when an account has no credentials and the sign-in banner should show.
+    pub needs_token: bool,
+    /// Set while a mutating action runs, so a second key press cannot race it.
+    pub(crate) busy: bool,
+    /// Set while a sync pass is running.
+    syncing: bool,
+    /// Timestamp of the start of the most recent sync pass.
+    last_sync: Option<Instant>,
+    /// Jobs waiting their turn, oldest first.
+    pub(crate) jobs: VecDeque<Job>,
+    /// The push being sent now (`None` while a `Run` job or nothing runs).
+    pub(crate) in_flight: Option<Queued>,
+    /// True while `drain_jobs` runs.
+    pub(crate) draining: bool,
+    /// Bumped by every `reload_list`; an older load never overwrites a newer one.
+    list_gen: u64,
+    /// Mirror of `conn_rev`, queued pushes, and in-flight push for reconcile callbacks.
+    pub(crate) live: Arc<Mutex<Live>>,
+    /// Serialises foreground optimistic writes against bridged reconcile polls.
+    pub(crate) gate: Arc<Mutex<()>>,
 }
 
 impl AppState {
-    /// Creates a new [`AppState`] with the keymap loaded from `backend.cfg`.
+    /// Creates a new [`AppState`] with keymap and column widths loaded from `backend.cfg`.
     pub fn new(backend: Backend, tokio: Tokio, theme_path: Option<PathBuf>) -> Self {
         let keymap =
             Keymap::from_config(&backend.cfg.shortcuts).unwrap_or_else(|_| Keymap::defaults());
+        let sidebar_width = clamp_sidebar(backend.cfg.ui.sidebar_width);
+        let list_width = clamp_list(backend.cfg.ui.list_width);
+        let theme = theme_path.as_deref().and_then(theme::detect_at);
+        let live = Arc::new(Mutex::new(Live {
+            conn_rev: backend.conn_rev,
+            queued: Vec::new(),
+            in_flight: None,
+        }));
 
         Self {
             backend,
             tokio,
-            keymap,
+            connecting: Arc::new(tokio::sync::Mutex::new(())),
             theme_path,
+            theme,
+            focus_request: None,
+            scroll_request: None,
+            selected_mailbox: None,
+            mailboxes: Vec::new(),
+            expanded: BTreeSet::new(),
+            identities: BTreeMap::new(),
+            masked: BTreeMap::new(),
+            emails: Vec::new(),
+            selection: Selection::default(),
+            body: None,
+            body_error: None,
+            allow_remote: false,
+            reader_mode: false,
+            search_query: String::new(),
+            list_limit: PAGE,
+            has_more: false,
+            composer: None,
+            composer_to: String::new(),
+            composer_cc: String::new(),
+            from_menu: false,
+            show_settings: false,
+            show_move_picker: false,
+            show_label_picker: false,
+            show_classify_picker: false,
+            classified: HashMap::new(),
+            unsure: BTreeMap::new(),
+            triage: 0,
+            confirm: None,
+            menu: None,
+            status: String::new(),
+            keymap,
+            sidebar_open: true,
+            sidebar_folded: false,
+            narrow: false,
+            focus_search: false,
+            sidebar_width,
+            list_width,
+            needs_token: false,
+            busy: false,
+            syncing: false,
+            last_sync: None,
+            jobs: VecDeque::new(),
+            in_flight: None,
+            draining: false,
+            list_gen: 0,
+            live,
+            gate: Arc::new(Mutex::new(())),
         }
+    }
+
+    /// Loads mailboxes, identities, and the initial message list, focuses the
+    /// root shell, and starts the periodic refresh loop when `refresh` is true.
+    pub fn start(&mut self, refresh: bool, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            let Ok(reload) = this.update(cx, |s, cx| {
+                s.reload_mailboxes(cx);
+                s.reload_identities(cx);
+                s.reload_list(cx)
+            }) else {
+                return;
+            };
+
+            reload.await;
+
+            let next = this.update(cx, |s, cx| {
+                tracing::info!(
+                    mailboxes = s.mailboxes.len(),
+                    emails = s.emails.len(),
+                    "loaded"
+                );
+                s.focus_root(cx);
+                refresh.then(|| s.refresh_loop(cx))
+            });
+
+            if let Ok(Some(loop_task)) = next {
+                loop_task.await;
+            }
+        })
+    }
+
+    /// Mirrors `backend.conn_rev`, queued push jobs, and the in-flight push into
+    /// `self.live` so bridged reconcile callbacks observe the latest state.
+    pub(crate) fn sync_live(&mut self) {
+        let queued = self
+            .jobs
+            .iter()
+            .filter_map(|job| match job {
+                Job::Push(q) => Some((q.pending.account.clone(), q.pending.ids.clone())),
+                Job::Run(_) => None,
+            })
+            .collect();
+        let in_flight = self
+            .in_flight
+            .as_ref()
+            .map(|q| (q.pending.account.clone(), q.pending.ids.clone()));
+
+        if let Ok(mut live) = self.live.lock() {
+            live.conn_rev = self.backend.conn_rev;
+            live.queued = queued;
+            live.in_flight = in_flight;
+        }
+    }
+
+    /// Drops every cached provider connection, increments `conn_rev`, and mirrors
+    /// the new revision into `self.live`.
+    pub fn reset_clients(&mut self, cx: &mut Context<Self>) {
+        self.backend.reset_client();
+        self.sync_live();
+        cx.notify();
+    }
+
+    /// Runs what an accepted [`Confirm`] asked for.
+    pub fn accept(&mut self, what: Accept, cx: &mut Context<Self>) {
+        match what {
+            Accept::Action(a) => self.dispatch(a, false, cx),
+            Accept::Empty(folder) => self.empty_folder(folder, cx).detach(),
+        }
+    }
+
+    /// Opens the right-click menu for a Trash or Spam row.
+    pub fn open_empty_menu(
+        &mut self,
+        folder: Folder,
+        name: String,
+        x: f64,
+        y: f64,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu = Some(Menu {
+            x,
+            y,
+            kind: MenuKind::Empty { folder, name },
+        });
+        cx.notify();
+    }
+
+    /// Opens the message menu for a right-click on row `key`: a row outside the
+    /// selection becomes the selection first, a row inside it keeps it.
+    pub fn open_message_menu(&mut self, key: &str, x: f64, y: f64, cx: &mut Context<Self>) {
+        if !self.selection.is_selected(key) {
+            self.click_email(key, Click::Plain, cx);
+        }
+
+        self.menu = Some(Menu {
+            x,
+            y,
+            kind: MenuKind::Messages,
+        });
+        cx.notify();
+    }
+
+    /// Closes the menu and runs `action` on the selection.
+    pub fn menu_action(&mut self, action: Action, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.focus_root(cx);
+        self.dispatch(action, false, cx);
+    }
+
+    /// The `(account, mailbox)` pairs a folder stands for; none for Unsure and Triage.
+    fn folder_members(&self, folder: &Folder) -> Vec<(String, String)> {
+        match folder {
+            Folder::Merged { key } => self
+                .group_by_key(key)
+                .map(|g| g.members)
+                .unwrap_or_default(),
+            Folder::Mailbox { account_id, id } => vec![(account_id.clone(), id.clone())],
+            Folder::Unsure | Folder::Triage => Vec::new(),
+        }
+    }
+
+    /// Closes the menu and asks before emptying its folder.
+    pub fn confirm_empty(&mut self, cx: &mut Context<Self>) {
+        let taken = self.menu.take();
+
+        if taken.is_some() {
+            cx.notify();
+        }
+
+        let Some(Menu {
+            kind: MenuKind::Empty { folder, name },
+            ..
+        }) = taken
+        else {
+            return;
+        };
+        let members = self.folder_members(&folder);
+        let total = self
+            .mailboxes
+            .iter()
+            .filter(|m| {
+                members
+                    .iter()
+                    .any(|(a, id)| *a == m.account_id && *id == m.id)
+            })
+            .map(|m| m.total)
+            .sum();
+
+        self.confirm = Some(empty_prompt(folder, &name, total));
+        cx.notify();
+    }
+
+    /// Permanently deletes everything `folder` holds now, account by account;
+    /// every account is attempted even when one fails. The ids are captured now
+    /// and destroyed in turn, so a message deleted after the question was
+    /// confirmed is not taken along.
+    pub(crate) fn empty_folder(&mut self, folder: Folder, cx: &mut Context<Self>) -> Task<()> {
+        if self.busy {
+            return Task::ready(());
+        }
+
+        self.busy = true;
+
+        let store = self.backend.store.clone();
+        let tokio = self.tokio.clone();
+        let (mut deleted, mut failures) = (0, Vec::new());
+        let mut targets = Vec::new();
+
+        for (account, mailbox) in self.folder_members(&folder) {
+            match store.email_ids_in_mailbox(&account, &mailbox) {
+                Ok(ids) => targets.push((account, ids)),
+                Err(e) => failures.push(format!("{account}: {e}")),
+            }
+        }
+
+        let accounts: Vec<String> = targets.iter().map(|(a, _)| a.clone()).collect();
+        let turn = self.in_turn(
+            move |rev, this, mut cx| async move {
+                let (mut deleted, mut failures) = (0, Vec::new());
+
+                for (account, ids) in targets {
+                    let client_res = match this.update(&mut cx, |s, cx| s.get_client(&account, cx))
+                    {
+                        Ok(task) => task.await,
+                        Err(_) => Err(cancelled()),
+                    };
+                    let result = match client_res {
+                        Ok(client) => {
+                            let rev_ok = this
+                                .read_with(&cx, |s, _| s.same_rev(rev))
+                                .unwrap_or_else(|_| Err(cancelled()));
+
+                            match rev_ok {
+                                Ok(()) => {
+                                    let store = store.clone();
+                                    let account = account.clone();
+
+                                    match tokio
+                                        .run(async move {
+                                            actions::apply(
+                                                &store,
+                                                client.as_deref(),
+                                                &account,
+                                                &ids,
+                                                actions::Action::Destroy,
+                                            )
+                                            .await
+                                        })
+                                        .await
+                                    {
+                                        Ok(res) => res,
+                                        Err(e) => Err(e.into()),
+                                    }
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                        Err(e) => Err(e),
+                    };
+
+                    match result {
+                        Ok(n) => deleted += n,
+                        Err(e) => failures.push(format!("{account}: {e}")),
+                    }
+                }
+
+                (deleted, failures)
+            },
+            cx,
+        );
+
+        cx.spawn(async move |this, cx| {
+            let outcome = async {
+                let destroyed = turn.await;
+
+                match destroyed {
+                    Ok((n, failed)) => {
+                        deleted += n;
+                        failures.extend(failed);
+                    }
+                    Err(e) => failures.extend(accounts.iter().map(|a| format!("{a}: {e}"))),
+                }
+
+                let Ok(reload) = this.update(cx, |s, cx| {
+                    s.reload_mailboxes(cx);
+                    s.change_selection(|sel| *sel = Selection::default(), cx);
+                    s.reload_list(cx)
+                }) else {
+                    return None;
+                };
+
+                reload.await;
+
+                let done = format!(
+                    "Permanently deleted {deleted} message{}",
+                    if deleted == 1 { "" } else { "s" }
+                );
+                let msg = if failures.is_empty() {
+                    done
+                } else {
+                    format!("{done}; failed in {}", failures.join("; "))
+                };
+
+                Some(msg)
+            }
+            .await;
+
+            let _ = this.update(cx, |s, cx| {
+                s.busy = false;
+
+                if let Some(msg) = outcome {
+                    s.set_status(msg, cx);
+                }
+            });
+        })
+    }
+
+    /// The focused message: the one the reader shows and replies go to.
+    pub fn selected_ref(&self) -> Option<MsgRef> {
+        self.selection.focus.as_deref().and_then(MsgRef::parse)
+    }
+
+    /// Returns the focused message reference without side effects.
+    fn focus_ref(&self) -> Option<MsgRef> {
+        self.selection.focus.as_deref().and_then(MsgRef::parse)
+    }
+
+    /// Every selected message, in list order.
+    pub fn selected_refs(&self) -> Vec<MsgRef> {
+        self.selection
+            .ids
+            .iter()
+            .filter_map(|k| MsgRef::parse(k))
+            .collect()
+    }
+
+    /// Shows or hides the sidebar by hand.
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_open = !self.sidebar_open;
+        self.sidebar_folded = false;
+        cx.notify();
+    }
+
+    /// Shows the sidebar if needed and focuses its search box.
+    fn open_search(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar_open {
+            self.focus("search", cx);
+        } else {
+            self.focus_search = true;
+            self.sidebar_open = true;
+            self.sidebar_folded = false;
+            cx.notify();
+        }
+    }
+
+    /// Opens Settings in the main pane.
+    pub fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.show_settings = true;
+        cx.notify();
+    }
+
+    /// Takes the window width in pixels. Becoming narrower than sidebar, list and
+    /// [`READER_MIN`] hides the sidebar; widening past that again shows it, unless
+    /// it was shown or hidden by hand in between.
+    pub fn set_window_width(&mut self, width: f64, cx: &mut Context<Self>) {
+        let need = self.sidebar_width + self.list_width + 12 + READER_MIN;
+        let narrow = width < f64::from(need);
+
+        if narrow == self.narrow {
+            return;
+        }
+
+        self.narrow = narrow;
+
+        if narrow && self.sidebar_open {
+            self.sidebar_open = false;
+            self.sidebar_folded = true;
+        } else if !narrow && self.sidebar_folded {
+            self.sidebar_open = true;
+            self.sidebar_folded = false;
+        }
+
+        cx.notify();
+    }
+
+    /// Writes the current config to disk, reporting a failure in the toast.
+    /// Does nothing in UI test mode.
+    pub fn save_config(&mut self, cx: &mut Context<Self>) {
+        self.save_config_with(Config::save, cx);
+    }
+
+    /// Writes the current config through `write`, reporting a failure in the
+    /// toast. Does nothing in UI test mode or while a load error is recorded.
+    pub(crate) fn save_config_with(
+        &mut self,
+        write: impl FnOnce(&Config) -> Result<()>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.backend.ui_test {
+            return;
+        }
+
+        let result = match self.backend.config_for_save() {
+            Ok(cfg) => write(cfg).map_err(|e| e.to_string()),
+            Err(_) => return,
+        };
+
+        if let Err(e) = result {
+            self.set_status(format!("Could not save settings: {e}"), cx);
+        }
+    }
+
+    /// Runs a keyboard or toolbar action.
+    pub fn dispatch(&mut self, action: Action, from_text_field: bool, cx: &mut Context<Self>) {
+        let modal = self.composer.is_some()
+            || self.show_settings
+            || self.show_move_picker
+            || self.show_label_picker
+            || self.show_classify_picker
+            || self.confirm.is_some()
+            || self.menu.is_some();
+
+        if !modal && action == Action::Delete {
+            let (destroy, trash) = self.split_trash(self.selected_refs());
+
+            if let Some(prompt) = delete_prompt(destroy.len() + trash.len(), destroy.len()) {
+                self.confirm = Some(prompt);
+                cx.notify();
+
+                return;
+            }
+        }
+
+        match action {
+            Action::Escape if !modal && !from_text_field && self.selection.len() > 1 => {
+                self.change_selection(Selection::collapse, cx);
+            }
+            Action::Back | Action::Escape => self.close_top(cx),
+            Action::Send if self.composer.is_some() => self.send(false, cx),
+            Action::ToggleSidebar => self.toggle_sidebar(cx),
+            _ if modal => {}
+            Action::Next => self.move_focus(1, false, cx),
+            Action::Prev => self.move_focus(-1, false, cx),
+            Action::ExtendNext => self.move_focus(1, true, cx),
+            Action::ExtendPrev => self.move_focus(-1, true, cx),
+            Action::SelectAll => {
+                let order = self.list_order();
+
+                self.change_selection(|s| s.all(&order), cx);
+            }
+            Action::Open => self.focus("reader-body", cx),
+            Action::Archive => self.act_on_selected(actions::Action::Archive, cx).detach(),
+            Action::Delete | Action::DeleteConfirmed => self.delete_selected(cx).detach(),
+            Action::Junk => self.act_on_selected(actions::Action::Junk, cx).detach(),
+            Action::Reply => self.start_reply(false, cx).detach(),
+            Action::ReplyAll => self.start_reply(true, cx).detach(),
+            Action::Compose => self.open_composer(compose::Draft::default(), cx),
+            Action::ToggleRead => self.toggle(true, cx),
+            Action::ToggleFlag => self.toggle(false, cx),
+            Action::Move => {
+                if !self.selected_refs().is_empty() {
+                    self.show_move_picker = true;
+                    cx.notify();
+                }
+            }
+            Action::Label => {
+                if !self.selected_refs().is_empty() {
+                    self.show_label_picker = true;
+                    cx.notify();
+                }
+            }
+            Action::Classify => {
+                if !self.selected_refs().is_empty() {
+                    self.show_classify_picker = true;
+                    cx.notify();
+                }
+            }
+            Action::Search => self.open_search(cx),
+            Action::Sync => self.run_sync(true, cx).detach(),
+            Action::Send => {}
+        }
+    }
+
+    /// Shows `msg` in the toast for a few seconds.
+    pub fn set_status(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        let msg = msg.into();
+
+        self.status = msg.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TOAST).await;
+
+            let _ = this.update(cx, |s, cx| {
+                if s.status == msg {
+                    s.status.clear();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Reports a failed operation; rejected credentials drop the connection.
+    fn fail(&mut self, what: &str, e: Error, cx: &mut Context<Self>) {
+        match e {
+            Error::NotConfigured(_) => self.set_status("Not signed in — open Settings", cx),
+            Error::Auth => {
+                self.backend.reset_client();
+                self.sync_live();
+                self.set_status(format!("{what}: the server rejected the credentials"), cx);
+            }
+            e => self.set_status(format!("{what}: {e}"), cx),
+        }
+    }
+
+    /// Requests keyboard focus on the element with `id`.
+    pub fn focus(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.focus_request = Some(id.to_string());
+        cx.notify();
+    }
+
+    /// Requests keyboard focus back on the root shell element.
+    pub fn focus_root(&mut self, cx: &mut Context<Self>) {
+        self.focus_request = Some("app".into());
+        cx.notify();
+    }
+
+    /// Requests the message list to scroll the row with `key` into view.
+    fn scroll_to_row(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.scroll_request = Some(key.to_string());
+        cx.notify();
+    }
+
+    /// Closes the topmost of composer, settings, pickers, then leaves the search box.
+    fn close_top(&mut self, cx: &mut Context<Self>) {
+        if self.from_menu && self.composer.is_some() {
+            self.from_menu = false;
+            self.focus_root(cx);
+
+            return;
+        }
+
+        if self.composer.is_some() {
+            self.composer = None;
+        } else if self.show_settings {
+            self.show_settings = false;
+        } else if self.show_move_picker {
+            self.show_move_picker = false;
+        } else if self.show_label_picker {
+            self.show_label_picker = false;
+        } else if self.show_classify_picker {
+            self.show_classify_picker = false;
+        } else if self.confirm.is_some() {
+            self.confirm = None;
+        } else if self.menu.is_some() {
+            self.menu = None;
+        }
+
+        self.focus_root(cx);
+    }
+
+    /// Moves the focus `delta` rows; `extend` grows the selection instead of replacing it.
+    fn move_focus(&mut self, delta: i32, extend: bool, cx: &mut Context<Self>) {
+        let order = self.list_order();
+
+        self.change_selection(
+            |s| {
+                if extend {
+                    s.extend(&order, delta);
+                } else {
+                    s.step(&order, delta);
+                }
+            },
+            cx,
+        );
+
+        if let Some(id) = self.selection.focus.clone() {
+            self.scroll_to_row(&id, cx);
+        }
+    }
+
+    /// Selects a folder, leaving search.
+    pub fn select_mailbox(&mut self, folder: Folder, cx: &mut Context<Self>) {
+        self.selected_mailbox = Some(folder);
+        self.search_query.clear();
+        self.list_limit = PAGE;
+        self.change_selection(|s| *s = Selection::default(), cx);
+        self.reload_list(cx).detach();
+    }
+
+    /// Shows the next page of the current list.
+    pub fn load_more(&mut self, cx: &mut Context<Self>) {
+        self.list_limit += PAGE;
+        self.reload_list(cx).detach();
+    }
+
+    /// Search box input, applied after a 250 ms pause.
+    pub fn search_input(&mut self, query: String, cx: &mut Context<Self>) {
+        self.search_query = query.clone();
+        self.list_limit = PAGE;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+
+            let reload = this.update(cx, |s, cx| {
+                (s.search_query == query).then(|| s.reload_list(cx))
+            });
+
+            if let Ok(Some(task)) = reload {
+                task.await;
+            }
+        })
+        .detach();
+    }
+
+    /// The keys of the rows on screen, in order.
+    pub(crate) fn list_order(&self) -> Vec<String> {
+        self.emails.iter().map(row_key).collect()
+    }
+
+    /// A click on the row with this key.
+    pub fn click_email(&mut self, key: &str, kind: Click, cx: &mut Context<Self>) {
+        let order = self.list_order();
+
+        self.change_selection(|s| s.click(&order, key, kind), cx);
+    }
+
+    /// Applies `edit` to the selection. When the focused message changes, loads its
+    /// body and marks it read after a second.
+    fn change_selection(&mut self, edit: impl FnOnce(&mut Selection), cx: &mut Context<Self>) {
+        let before = self.selection.focus.clone();
+
+        edit(&mut self.selection);
+        cx.notify();
+
+        let after = self.selection.focus.clone();
+
+        if before == after {
+            return;
+        }
+
+        let focus = after.as_deref().and_then(MsgRef::parse);
+
+        self.allow_remote = focus.as_ref().is_some_and(|r| self.remote_trusted(r));
+        self.body = None;
+        self.body_error = None;
+
+        if let Some(r) = focus {
+            self.load_body(r.clone(), cx).detach();
+            self.mark_read_later(r, cx).detach();
+        }
+    }
+
+    /// True when the policy lets the sender of the message load remote content.
+    fn remote_trusted(&self, r: &MsgRef) -> bool {
+        let from = self
+            .backend
+            .store
+            .email(&r.account_id, &r.id)
+            .ok()
+            .flatten()
+            .and_then(|e| e.from.first().map(|a| a.email.clone()))
+            .unwrap_or_default();
+
+        state::remote_allowed(&self.backend.cfg, &from)
+    }
+
+    /// Adds `domain` to the trusted senders, saves, and loads remote content now.
+    pub fn trust_domain(&mut self, domain: &str, cx: &mut Context<Self>) {
+        let domain = domain.to_lowercase();
+
+        if !self.backend.cfg.trusted_senders.contains(&domain) {
+            self.backend.cfg.trusted_senders.push(domain);
+        }
+
+        self.save_config(cx);
+        self.allow_remote = true;
+        cx.notify();
+    }
+
+    /// The body of a message, connecting to its account's server when it is not cached.
+    fn body_for(&mut self, r: MsgRef, cx: &mut Context<Self>) -> Task<Result<EmailBody>> {
+        match self.backend.store.body(&r.account_id, &r.id) {
+            Ok(Some(body)) => return Task::ready(Ok(body)),
+            Ok(None) if self.backend.ui_test => return Task::ready(Err(Error::NotFound(r.id))),
+            Err(e) => return Task::ready(Err(e)),
+            Ok(None) => {}
+        }
+
+        let tokio = self.tokio.clone();
+        let store = self.backend.store.clone();
+        let cached = self.backend.clients.get(&r.account_id).cloned();
+
+        cx.spawn(async move |this, cx| {
+            let first = {
+                let store = store.clone();
+                let r = r.clone();
+
+                tokio
+                    .run(async move {
+                        body::fetch_body(&store, cached.as_deref(), &r.account_id, &r.id).await
+                    })
+                    .await?
+            };
+
+            match first {
+                Err(Error::NotFound(_)) => {
+                    let client_task = this
+                        .update(cx, |s, cx| s.get_client(&r.account_id, cx))
+                        .map_err(|_| Error::Other("window closed".into()))?;
+                    let client = client_task.await?;
+
+                    tokio
+                        .run(async move {
+                            body::fetch_body(&store, client.as_deref(), &r.account_id, &r.id).await
+                        })
+                        .await?
+                }
+                other => other,
+            }
+        })
+    }
+
+    /// Loads the body of `r` into the reader if `r` is still the focused message.
+    pub(crate) fn load_body(&mut self, r: MsgRef, cx: &mut Context<Self>) -> Task<()> {
+        let fetch = self.body_for(r.clone(), cx);
+
+        cx.spawn(async move |this, cx| {
+            let result = fetch.await;
+
+            let _ = this.update(cx, |s, cx| {
+                if s.focus_ref().as_ref() != Some(&r) {
+                    return;
+                }
+
+                match result {
+                    Ok(body) => s.body = Some((r, body)),
+                    Err(Error::NotFound(_)) => {
+                        s.body_error = Some("This message body is not available offline.".into());
+                    }
+                    Err(e) => s.body_error = Some(format!("Could not load message: {e}")),
+                }
+
+                cx.notify();
+            });
+        })
+    }
+
+    /// Marks `r` as read after one second if it is still focused and unread.
+    fn mark_read_later(&mut self, r: MsgRef, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+
+            let mark = this.update(cx, |s, cx| {
+                if s.focus_ref().as_ref() != Some(&r) {
+                    return None;
+                }
+
+                let unread = s
+                    .backend
+                    .store
+                    .email(&r.account_id, &r.id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|e| e.is_unread());
+
+                unread
+                    .then(|| s.apply_local(std::slice::from_ref(&r), actions::Action::MarkRead, cx))
+            });
+
+            if let Ok(Some(task)) = mark
+                && task.await.is_ok()
+            {
+                let _ = this.update(cx, |s, cx| s.refresh_row(&r, cx));
+            }
+        })
+    }
+
+    /// The server connection of `account_id`; sets the "not signed in" banner as a side
+    /// effect when it has no credentials.
+    pub fn get_client(
+        &mut self,
+        account_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Option<Arc<Connection>>>> {
+        let task = self.client(account_id, cx);
+
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+
+            if matches!(result, Err(Error::NotConfigured(_))) {
+                let _ = this.update(cx, |s, cx| {
+                    if !s.needs_token {
+                        s.needs_token = true;
+                        cx.notify();
+                    }
+                });
+            }
+
+            result
+        })
+    }
+
+    /// Applies `action` to the server and store, account by account, and re-reads
+    /// the mailbox badges.
+    pub(crate) fn apply_local(
+        &mut self,
+        refs: &[MsgRef],
+        action: actions::Action,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<usize>> {
+        let groups = group_by_account(refs);
+
+        if action != actions::Action::Destroy {
+            let mut applied = 0;
+
+            for (account, ids) in groups {
+                match self.apply_one_account_local(&account, &ids, action.clone(), cx) {
+                    Ok(n) => applied += n,
+                    Err(e) => return Task::ready(Err(e)),
+                }
+            }
+
+            return Task::ready(Ok(applied));
+        }
+
+        cx.spawn(async move |this, cx| {
+            let mut applied = 0;
+
+            for (account, ids) in groups {
+                let task = this
+                    .update(cx, |s, cx| {
+                        s.apply_one_account(&account, &ids, action.clone(), cx)
+                    })
+                    .map_err(|_| Error::Other("window closed".into()))?;
+
+                applied += task.await?;
+            }
+
+            Ok(applied)
+        })
+    }
+
+    /// Synchronous optimistic path of [`Self::apply_one_account`]: holds the
+    /// reconcile gate across `actions::apply_local`, badge reload, and queue
+    /// insertion with `sync_live`.
+    fn apply_one_account_local(
+        &mut self,
+        account: &str,
+        ids: &[String],
+        action: actions::Action,
+        cx: &mut Context<Self>,
+    ) -> Result<usize> {
+        let gate = self.gate.clone();
+        let _guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = actions::apply_local(&self.backend.store, account, ids, action)?;
+
+        self.reload_mailboxes(cx);
+
+        if !pending.ids.is_empty() {
+            let rev = self.backend.conn_rev;
+
+            self.enqueue(
+                Job::Push(Queued {
+                    rev,
+                    pending: pending.clone(),
+                }),
+                cx,
+            );
+        }
+
+        Ok(pending.mirrored)
+    }
+
+    /// Applies `action` to `ids` of one `account` and returns how many emails the
+    /// core reports as changed. Everything but [`actions::Action::Destroy`] changes
+    /// the store and the badges at once ([`actions::apply_local`]) and queues the
+    /// push for the worker: this path makes no connection and awaits nothing.
+    /// `Destroy` goes to the server first, as before; its callers put it in turn
+    /// with [`Self::in_turn`].
+    fn apply_one_account(
+        &mut self,
+        account: &str,
+        ids: &[String],
+        action: actions::Action,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<usize>> {
+        if action != actions::Action::Destroy {
+            return Task::ready(self.apply_one_account_local(account, ids, action, cx));
+        }
+
+        let store = self.backend.store.clone();
+        let tokio = self.tokio.clone();
+        let account = account.to_string();
+        let ids = ids.to_vec();
+
+        cx.spawn(async move |this, cx| {
+            let client_task = this
+                .update(cx, |s, cx| s.get_client(&account, cx))
+                .map_err(|_| Error::Other("window closed".into()))?;
+            let client = client_task.await?;
+            let applied = tokio
+                .run(async move {
+                    actions::apply(&store, client.as_deref(), &account, &ids, action).await
+                })
+                .await?;
+
+            let _ = this.update(cx, |s, cx| s.reload_mailboxes(cx));
+
+            applied
+        })
+    }
+
+    /// True when a push still waiting in the queue holds `id` of `account`.
+    pub fn queued(&self, account: &str, id: &str) -> bool {
+        self.jobs.iter().any(|job| {
+            matches!(job, Job::Push(q)
+                if q.pending.account == account && q.pending.ids.iter().any(|i| i == id))
+        })
+    }
+
+    /// True when `id` of `account` is owed to the server: [`Self::queued`], or
+    /// being sent now.
+    pub fn owed(&self, account: &str, id: &str) -> bool {
+        self.queued(account, id)
+            || self.in_flight.as_ref().is_some_and(|q| {
+                q.pending.account == account && q.pending.ids.iter().any(|i| i == id)
+            })
+    }
+
+    /// True when a push for `account` is waiting in the queue.
+    fn account_queued(&self, account: &str) -> bool {
+        self.jobs
+            .iter()
+            .any(|job| matches!(job, Job::Push(q) if q.pending.account == account))
+    }
+
+    /// Puts `job` at the back of the queue and starts the worker unless it runs.
+    pub(crate) fn enqueue(&mut self, job: Job, cx: &mut Context<Self>) {
+        self.jobs.push_back(job);
+        self.sync_live();
+
+        if !self.draining {
+            self.draining = true;
+            self.drain_jobs(cx).detach();
+        }
+    }
+
+    /// `Err` when the settings changed (`conn_rev`) since `rev`. A job holds
+    /// targets captured under `rev`, and must never send them through a
+    /// connection made for newer settings (an account replaced under the same
+    /// slug): call this right after every `get_client(..).await`, before any
+    /// server write.
+    fn same_rev(&self, rev: u64) -> Result<()> {
+        if self.backend.conn_rev == rev {
+            Ok(())
+        } else {
+            Err(cancelled())
+        }
+    }
+
+    /// Queues `work` behind everything queued so far and waits for its result.
+    /// The targets it acts on are captured by the caller now, with the
+    /// connection revision `rev` that `work` receives; if the settings changed
+    /// by the time the job runs, `work` does not run and this returns
+    /// [`cancelled`].
+    ///
+    /// Code that runs inside a job never awaits `in_turn`: a job that awaits a job
+    /// queued after it waits forever.
+    fn in_turn<T, F, Fut>(&mut self, work: F, cx: &mut Context<Self>) -> Task<Result<T>>
+    where
+        T: 'static,
+        F: FnOnce(u64, WeakEntity<Self>, AsyncApp) -> Fut + 'static,
+        Fut: Future<Output = T> + 'static,
+    {
+        let rev = self.backend.conn_rev;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let weak = cx.weak_entity();
+        let async_cx = cx.to_async();
+
+        self.enqueue(
+            Job::Run(Box::pin(async move {
+                let check = weak
+                    .read_with(&async_cx, |s, _| s.same_rev(rev))
+                    .unwrap_or_else(|_| Err(cancelled()));
+                let outcome = match check {
+                    Ok(()) => Ok(work(rev, weak, async_cx).await),
+                    Err(e) => Err(e),
+                };
+
+                let _ = tx.send(outcome);
+            })),
+            cx,
+        );
+
+        cx.spawn(async move |_, _| rx.await.unwrap_or_else(|_| Err(cancelled())))
+    }
+
+    /// Polls until no action holds `busy`. Only a spawned task calls it, never
+    /// the worker.
+    fn busy_settled(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            while this.read_with(cx, |s, _| s.busy).unwrap_or(false) {
+                cx.background_executor()
+                    .timer(Duration::from_millis(20))
+                    .await;
+            }
+        })
+    }
+
+    /// Runs the queued jobs one at a time, oldest first, until none is left.
+    fn drain_jobs(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let next = this.update(cx, |s, _| {
+                    let job = s.jobs.pop_front();
+
+                    match &job {
+                        Some(Job::Push(q)) => {
+                            s.in_flight = Some(q.clone());
+                            s.sync_live();
+                        }
+                        Some(Job::Run(_)) => {
+                            s.sync_live();
+                        }
+                        None => {
+                            s.draining = false;
+                        }
+                    }
+
+                    job
+                });
+                let Ok(Some(job)) = next else {
+                    break;
+                };
+
+                match job {
+                    Job::Push(q) => {
+                        let outcome = match this.update(cx, |s, cx| s.send_queued(q, cx)) {
+                            Ok(task) => task.await,
+                            Err(_) => break,
+                        };
+                        let report_task = this.update(cx, |s, cx| {
+                            s.in_flight = None;
+                            s.sync_live();
+
+                            // Spawned: the worker moves on at once.
+                            outcome.map(|o| s.report(o, cx))
+                        });
+
+                        if let Ok(Some(task)) = report_task {
+                            task.detach();
+                        }
+                    }
+                    Job::Run(work) => work.await,
+                }
+            }
+
+            let _ = this.update(cx, |s, _| {
+                s.draining = false;
+            });
+        })
+    }
+
+    /// Sends one queued push and, when it is the account's last one queued,
+    /// settles the account's stale rows and counts from the server. `None`: nothing
+    /// to report.
+    fn send_queued(
+        &mut self,
+        q: Queued,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<Result<Vec<String>>>> {
+        let tokio = self.tokio.clone();
+        let gate = self.gate.clone();
+        let live = self.live.clone();
+
+        cx.spawn(async move |this, cx| {
+            let p = q.pending;
+            let rev = q.rev;
+            let not_sent = || {
+                Some(Err(Error::Other(
+                    "not sent: the account settings changed".into(),
+                )))
+            };
+            let stale_rev = |this: &WeakEntity<Self>, cx: &AsyncApp| {
+                this.read_with(cx, |s, _| s.backend.conn_rev != rev)
+                    .unwrap_or(true)
+            };
+
+            if stale_rev(&this, cx) {
+                return not_sent();
+            }
+
+            let client_task = match this.update(cx, |s, cx| s.get_client(&p.account, cx)) {
+                Ok(task) => task,
+                Err(_) => return None,
+            };
+            let client = match client_task.await {
+                Ok(Some(c)) => c,
+                // UI test mode: the local change stays.
+                Ok(None) => return None,
+                // The marks stay; the next sync reconciles.
+                Err(e) => return Some(Err(e)),
+            };
+
+            // The settings changed while connecting.
+            if stale_rev(&this, cx) {
+                return not_sent();
+            }
+
+            let pushed = {
+                let client = client.clone();
+                let pending = p.clone();
+
+                match tokio
+                    .run(async move { actions::push(&client, &pending).await })
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(e) => Err(e.into()),
+                }
+            };
+
+            // A burst is settled once, by its last push. `queued` (not `owed`) lets
+            // this push's own ids, already popped, be settled.
+            let should_reconcile = this
+                .read_with(cx, |s, _| !s.account_queued(&p.account))
+                .unwrap_or(false);
+
+            if should_reconcile {
+                let Ok(store) = this.read_with(cx, |s, _| s.backend.store.clone()) else {
+                    return Some(pushed);
+                };
+                let account = p.account.clone();
+                let account_check = account.clone();
+                let left_alone = move |id: &str| {
+                    let Ok(l) = live.lock() else {
+                        return true;
+                    };
+
+                    l.conn_rev != rev || l.queued(&account_check, id)
+                };
+                let reconciled = tokio
+                    .run(Gated::new(gate, async move {
+                        actions::reconcile(&store, &client, &account, left_alone).await
+                    }))
+                    .await;
+
+                if !matches!(reconciled, Ok(Ok(_))) {
+                    tracing::warn!("reconcile after a push failed");
+                }
+            }
+
+            Some(pushed)
+        })
+    }
+
+    /// Shows what a push came to, once the action that queued it has finished its
+    /// own reload and toast.
+    fn report(&mut self, outcome: Result<Vec<String>>, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            let Ok(settled) = this.update(cx, |s, cx| s.busy_settled(cx)) else {
+                return;
+            };
+
+            settled.await;
+
+            let Ok(reload) = this.update(cx, |s, cx| {
+                s.reload_mailboxes(cx);
+                s.reload_list(cx)
+            }) else {
+                return;
+            };
+
+            reload.await;
+
+            let _ = this.update(cx, |s, cx| match outcome {
+                Ok(refused) if refused.is_empty() => {}
+                Ok(refused) => {
+                    let n = refused.len();
+
+                    s.set_status(
+                        format!(
+                            "The server refused {n} message{}",
+                            if n == 1 { "" } else { "s" }
+                        ),
+                        cx,
+                    );
+                }
+                Err(e) => s.fail("Action failed", e, cx),
+            });
+        })
+    }
+
+    /// Replaces the visible row of a message with its current state.
+    fn refresh_row(&mut self, r: &MsgRef, cx: &mut Context<Self>) {
+        let Ok(Some(fresh)) = self.backend.store.email(&r.account_id, &r.id) else {
+            return;
+        };
+
+        if let Some(row) = self.emails.iter_mut().find(|e| e.msg_ref() == *r) {
+            *row = fresh;
+            cx.notify();
+        }
+    }
+
+    /// Re-reads every account's cached sending identities and masked emails.
+    pub fn reload_identities(&mut self, cx: &mut Context<Self>) {
+        let mut all = BTreeMap::new();
+        let mut masked = BTreeMap::new();
+        let accounts: Vec<String> = self
+            .backend
+            .cfg
+            .accounts
+            .iter()
+            .map(|a| a.id.clone())
+            .collect();
+
+        for id in accounts {
+            match self.backend.store.identities(&id) {
+                Ok(list) => {
+                    all.insert(id.clone(), list);
+                }
+                Err(e) => return self.fail("Could not read identities", e, cx),
+            }
+
+            match self.backend.store.masked_emails(&id) {
+                Ok(list) => {
+                    masked.insert(id, list);
+                }
+                Err(e) => return self.fail("Could not read masked emails", e, cx),
+            }
+        }
+
+        self.identities = all;
+        self.masked = masked;
+        cx.notify();
+    }
+
+    /// The mailbox group with `key` among the enabled accounts' current mailboxes.
+    fn group_by_key(&self, key: &str) -> Option<MailboxGroup> {
+        let accounts = enabled_ids(&self.backend.cfg);
+
+        mailbox_groups(&self.mailboxes, &accounts)
+            .into_iter()
+            .find(|g| g.key == key)
+    }
+
+    /// Shows or hides the per-account members of the group with `key`.
+    pub fn toggle_expanded(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.expanded.remove(key) {
+            self.expanded.insert(key.to_string());
+        }
+
+        cx.notify();
+    }
+
+    /// Re-reads the mailbox list (and server counts) of every enabled account;
+    /// selects a default folder when none is selected or the selection is gone.
+    pub fn reload_mailboxes(&mut self, cx: &mut Context<Self>) {
+        let accounts = enabled_ids(&self.backend.cfg);
+        let mut all = Vec::new();
+
+        for id in &accounts {
+            match self.backend.store.mailboxes(id) {
+                Ok(list) => all.extend(list),
+                Err(e) => return self.set_status(format!("Could not read mailboxes: {e}"), cx),
+            }
+        }
+
+        if !self
+            .selected_mailbox
+            .as_ref()
+            .is_some_and(|f| folder_exists(f, &all, &accounts))
+        {
+            let next = default_folder(&all, &accounts);
+
+            if next != self.selected_mailbox {
+                self.selected_mailbox = next;
+            }
+        }
+
+        self.mailboxes = all;
+        self.reload_unsure_counts(cx);
+        self.reload_triage_counts(cx);
+        cx.notify();
+    }
+
+    /// Re-counts each enabled account's unsure, uncorrected messages.
+    fn reload_unsure_counts(&mut self, cx: &mut Context<Self>) {
+        let accounts = enabled_ids(&self.backend.cfg);
+        let unsure_mailbox = self.backend.cfg.classify.unsure_mailbox.clone();
+        let mut counts = BTreeMap::new();
+
+        for id in accounts {
+            match self.backend.store.unsure_email_ids(&id, &unsure_mailbox) {
+                Ok(ids) => {
+                    counts.insert(id, ids.len());
+                }
+                Err(e) => {
+                    return self.set_status(format!("Could not read classifications: {e}"), cx);
+                }
+            }
+        }
+
+        if self.unsure != counts {
+            self.unsure = counts;
+            cx.notify();
+        }
+    }
+
+    /// Re-counts the owed emails of the enabled accounts.
+    fn reload_triage_counts(&mut self, cx: &mut Context<Self>) {
+        let accounts = enabled_ids(&self.backend.cfg);
+        let mut total = 0;
+
+        for id in accounts {
+            match self.backend.store.triage_email_ids(&id) {
+                Ok(ids) => total += ids.len(),
+                Err(e) => return self.set_status(format!("Could not read triage: {e}"), cx),
+            }
+        }
+
+        if self.triage != total {
+            self.triage = total;
+            cx.notify();
+        }
+    }
+
+    /// Re-reads the unapplied classification of every listed message. An applied
+    /// one is left out: the user may have edited its labels since.
+    fn reload_classified(&mut self, cx: &mut Context<Self>) {
+        let refs: Vec<MsgRef> = self.emails.iter().map(EmailSummary::msg_ref).collect();
+
+        match self.backend.store.classifications_for(&refs) {
+            Ok(rows) => {
+                self.classified = rows
+                    .into_iter()
+                    .filter(|c| !c.applied)
+                    .map(|c| {
+                        let key = MsgRef::new(&c.account_id, &c.email_id).to_string();
+
+                        (key, (c.effective_tray().to_string(), c.unsure))
+                    })
+                    .collect();
+                cx.notify();
+            }
+            Err(e) => self.set_status(format!("Could not read classifications: {e}"), cx),
+        }
+    }
+
+    /// Reloads the active query (search, else the selected folder) from the store.
+    pub fn reload_list(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        let generation = self.list_gen + 1;
+
+        self.list_gen = generation;
+
+        let query = self.search_query.trim().to_string();
+        let folder = self.selected_mailbox.clone();
+        let limit = self.list_limit;
+        let members = match &folder {
+            Some(Folder::Merged { key }) => self
+                .group_by_key(key)
+                .map(|g| g.members)
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let accounts = enabled_ids(&self.backend.cfg);
+        let unsure_mailbox = self.backend.cfg.classify.unsure_mailbox.clone();
+        let loaded = query_list(
+            &self.backend.store,
+            &query,
+            folder.as_ref(),
+            &members,
+            &accounts,
+            &unsure_mailbox,
+            limit,
+        );
+
+        // A newer query or mailbox choice made this result stale, and so did a
+        // newer load.
+        if self.search_query.trim() != query
+            || self.selected_mailbox != folder
+            || self.list_gen != generation
+        {
+            return Task::ready(());
+        }
+
+        match loaded {
+            Ok(list) => {
+                // Before blocked senders are removed: a full page may still have more behind it.
+                self.has_more = list.len() >= limit as usize;
+                self.emails = list
+                    .into_iter()
+                    .filter(|e| !self.backend.is_blocked(e))
+                    .filter(|e| {
+                        self.backend
+                            .cfg
+                            .account(&e.account_id)
+                            .is_some_and(|a| a.enabled)
+                    })
+                    .collect();
+
+                self.reload_classified(cx);
+                self.drop_disabled_accounts_from_selection(cx);
+                cx.notify();
+            }
+            Err(e) => self.set_status(format!("Could not load messages: {e}"), cx),
+        }
+
+        Task::ready(())
+    }
+
+    /// Forgets selected messages whose account is disabled or gone, so the reader,
+    /// reply and bulk actions never act on mail that is no longer shown.
+    fn drop_disabled_accounts_from_selection(&mut self, cx: &mut Context<Self>) {
+        let shown: Vec<String> = self
+            .selection
+            .ids
+            .iter()
+            .filter(|k| {
+                MsgRef::parse(k).is_some_and(|r| {
+                    self.backend
+                        .cfg
+                        .account(&r.account_id)
+                        .is_some_and(|a| a.enabled)
+                })
+            })
+            .cloned()
+            .collect();
+
+        self.change_selection(|s| s.retain(&shown), cx);
+    }
+
+    /// Splits `refs` into those already in Trash (to delete permanently) and the
+    /// rest (to move to Trash). A lookup error counts as "not in Trash".
+    fn split_trash(&self, refs: Vec<MsgRef>) -> (Vec<MsgRef>, Vec<MsgRef>) {
+        refs.into_iter().partition(|r| {
+            actions::in_trash(&self.backend.store, &r.account_id, &r.id).unwrap_or(false)
+        })
+    }
+
+    /// Deletes the selection: messages in Trash permanently, the rest into Trash.
+    fn delete_selected(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        if self.busy {
+            return Task::ready(());
+        }
+
+        self.busy = true;
+
+        let (destroy, trash) = self.split_trash(self.selected_refs());
+        let (d, t) = (destroy.len(), trash.len());
+
+        if d + t == 0 {
+            self.busy = false;
+
+            return Task::ready(());
+        }
+
+        let store = self.backend.store.clone();
+        let tokio = self.tokio.clone();
+        let trash_task = self.apply_local(&trash, actions::Action::Delete, cx);
+        let weak = cx.weak_entity();
+        let mut async_cx = cx.to_async();
+        let settled = self.settle_selection(
+            async move {
+                trash_task.await?;
+
+                if destroy.is_empty() {
+                    return Ok(());
+                }
+
+                let turn = weak
+                    .update(&mut async_cx, |s, cx| {
+                        s.in_turn(
+                            move |rev, this, mut cx| async move {
+                                for (account, ids) in group_by_account(&destroy) {
+                                    let client_task = this
+                                        .update(&mut cx, |s, cx| s.get_client(&account, cx))
+                                        .map_err(|_| cancelled())?;
+                                    let client = client_task.await?;
+
+                                    this.read_with(&cx, |s, _| s.same_rev(rev))
+                                        .unwrap_or_else(|_| Err(cancelled()))?;
+
+                                    let store = store.clone();
+                                    let account = account.clone();
+
+                                    tokio
+                                        .run(async move {
+                                            actions::apply(
+                                                &store,
+                                                client.as_deref(),
+                                                &account,
+                                                &ids,
+                                                actions::Action::Destroy,
+                                            )
+                                            .await
+                                        })
+                                        .await??;
+
+                                    let _ = this.update(&mut cx, |s, cx| s.reload_mailboxes(cx));
+                                }
+
+                                Ok::<(), Error>(())
+                            },
+                            cx,
+                        )
+                    })
+                    .map_err(|_| cancelled())?;
+
+                turn.await??;
+
+                Ok(())
+            },
+            cx,
+        );
+        let done = match (d, t) {
+            (d, 0) => format!("Permanently deleted {d}"),
+            (0, t) => format!(
+                "Moved {t} message{} to Trash",
+                if t == 1 { "" } else { "s" }
+            ),
+            (d, t) => format!("Permanently deleted {d}, moved {t} to Trash"),
+        };
+
+        cx.spawn(async move |this, cx| {
+            let result = settled.await;
+
+            let _ = this.update(cx, |s, cx| {
+                s.busy = false;
+
+                match result {
+                    Ok(()) => s.set_status(done, cx),
+                    Err(e) => s.fail("Action failed", e, cx),
+                }
+            });
+        })
+    }
+
+    /// Applies `action` to every selected email.
+    fn act_on_selected(&mut self, action: actions::Action, cx: &mut Context<Self>) -> Task<()> {
+        if self.busy {
+            return Task::ready(());
+        }
+
+        self.busy = true;
+
+        let refs = self.selected_refs();
+
+        if refs.is_empty() {
+            self.busy = false;
+
+            return Task::ready(());
+        }
+
+        let n = refs.len();
+        let s = if n == 1 { "" } else { "s" };
+        let done = match &action {
+            actions::Action::Archive => format!("Archived {n} message{s}"),
+            actions::Action::Junk => format!("Marked {n} message{s} as junk"),
+            _ => format!("Moved {n} message{s}"),
+        };
+        let task = self.act_on_emails(&refs, action, cx);
+
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+
+            let _ = this.update(cx, |s, cx| {
+                s.busy = false;
+
+                match result {
+                    Ok(()) => s.set_status(done, cx),
+                    Err(e) => s.fail("Action failed", e, cx),
+                }
+            });
+        })
+    }
+
+    /// Applies `action` to `refs`, reloads the list, and drops the ones that left it from the
+    /// selection. If that empties the selection, the row at the old focus's position takes over.
+    pub(crate) fn act_on_emails(
+        &mut self,
+        refs: &[MsgRef],
+        action: actions::Action,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let change = self.apply_local(refs, action, cx);
+        let mut settled = Box::pin(self.settle_selection(change, cx));
+        let mut poll_cx = TaskContext::from_waker(Waker::noop());
+
+        if let Poll::Ready(res) = settled.as_mut().poll(&mut poll_cx) {
+            return Task::ready(res.map(|_| ()));
+        }
+
+        cx.spawn(async move |_, _| settled.await.map(|_| ()))
+    }
+
+    /// Restores the selection after a list reload, falling back to `old_index`.
+    fn restore_selection(
+        &mut self,
+        old_index: Option<usize>,
+        had_selection: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let order = self.list_order();
+
+        self.change_selection(|s| s.retain(&order), cx);
+
+        if had_selection && self.selection.is_empty() {
+            let next = old_index
+                .and_then(|i| order.get(i).or(order.last()))
+                .cloned();
+
+            if let Some(next) = next {
+                self.scroll_to_row(&next, cx);
+                self.click_email(&next, Click::Plain, cx);
+            }
+        }
+    }
+
+    /// Runs `change`, then reloads the list and fixes the selection as described
+    /// at [`Self::act_on_emails`]; hands back what `change` returned.
+    fn settle_selection<T: 'static>(
+        &mut self,
+        change: impl Future<Output = Result<T>> + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<T>> {
+        let old_index = self
+            .selection
+            .focus
+            .as_ref()
+            .and_then(|f| self.emails.iter().position(|e| row_key(e) == *f));
+        let had_selection = !self.selection.is_empty();
+        let mut change = Box::pin(change);
+        let mut poll_cx = TaskContext::from_waker(Waker::noop());
+
+        if let Poll::Ready(res) = change.as_mut().poll(&mut poll_cx) {
+            let done = match res {
+                Ok(done) => done,
+                Err(e) => return Task::ready(Err(e)),
+            };
+
+            self.reload_unsure_counts(cx);
+            self.reload_triage_counts(cx);
+            self.reload_list(cx).detach();
+            self.restore_selection(old_index, had_selection, cx);
+
+            return Task::ready(Ok(done));
+        }
+
+        cx.spawn(async move |this, cx| {
+            let done = change.await?;
+
+            if let Ok(reload) = this.update(cx, |s, cx| {
+                s.reload_unsure_counts(cx);
+                s.reload_triage_counts(cx);
+                s.reload_list(cx)
+            }) {
+                reload.await;
+
+                let _ = this.update(cx, |s, cx| {
+                    s.restore_selection(old_index, had_selection, cx);
+                });
+            }
+
+            Ok(done)
+        })
+    }
+
+    /// The display name of account `id`.
+    fn account_name(&self, id: &str) -> String {
+        self.backend
+            .cfg
+            .account(id)
+            .map_or(id, Account::display_name)
+            .to_string()
+    }
+
+    /// Display names of account ids, in order.
+    fn account_names(&self, ids: &[String]) -> Vec<String> {
+        ids.iter().map(|id| self.account_name(id)).collect()
+    }
+
+    /// Applies each `(account, email ids, action)` on its own: a failing account
+    /// does not stop the others and is recorded in the outcome.
+    fn apply_to_accounts(
+        &mut self,
+        jobs: Vec<(String, Vec<String>, actions::Action)>,
+        cx: &mut Context<Self>,
+    ) -> Task<GroupOutcome> {
+        if jobs
+            .iter()
+            .all(|(_, _, action)| *action != actions::Action::Destroy)
+        {
+            let mut outcome = GroupOutcome::default();
+
+            for (account, ids, action) in jobs {
+                outcome.attempted += ids.len();
+
+                match self.apply_one_account_local(&account, &ids, action, cx) {
+                    Ok(n) => outcome.applied += n,
+                    Err(e) => {
+                        if matches!(e, Error::Auth) {
+                            self.backend.reset_client();
+                            self.sync_live();
+                        }
+
+                        outcome
+                            .failures
+                            .push((self.account_name(&account), e.to_string()));
+                    }
+                }
+            }
+
+            return Task::ready(outcome);
+        }
+
+        cx.spawn(async move |this, cx| {
+            let mut outcome = GroupOutcome::default();
+
+            for (account, ids, action) in jobs {
+                outcome.attempted += ids.len();
+
+                let Ok(task) =
+                    this.update(cx, |s, cx| s.apply_one_account(&account, &ids, action, cx))
+                else {
+                    break;
+                };
+
+                match task.await {
+                    Ok(n) => outcome.applied += n,
+                    Err(e) => {
+                        let name = this
+                            .update(cx, |s, _| {
+                                if matches!(e, Error::Auth) {
+                                    s.backend.reset_client();
+                                    s.sync_live();
+                                }
+
+                                s.account_name(&account)
+                            })
+                            .unwrap_or(account);
+
+                        outcome.failures.push((name, e.to_string()));
+                    }
+                }
+            }
+
+            outcome
+        })
+    }
+
+    /// The group `key` and the selected messages, unless nothing is selected or
+    /// the group is gone.
+    fn group_selection(&self, key: &str) -> Option<(MailboxGroup, Vec<MsgRef>)> {
+        let refs = self.selected_refs();
+
+        if refs.is_empty() {
+            return None;
+        }
+
+        Some((self.group_by_key(key)?, refs))
+    }
+
+    /// Toggles the group `key` on every selected message and keeps the picker
+    /// open (see [`Self::label_group`]).
+    pub fn toggle_label(&mut self, key: String, cx: &mut Context<Self>) {
+        self.label_group(key, cx).detach();
+    }
+
+    /// Adds the group `key` to the selected messages unless every message that can
+    /// take it has it, in which case it is removed from them; ignored while
+    /// another action is pending. Each account is handled on its own, through its
+    /// first member (add) or all its members (remove). The picker closes only when
+    /// the selection ends up empty.
+    pub fn label_group(&mut self, key: String, cx: &mut Context<Self>) -> Task<()> {
+        if self.busy {
+            return Task::ready(());
+        }
+
+        self.busy = true;
+
+        let Some((group, refs)) = self.group_selection(&key) else {
+            self.busy = false;
+
+            return Task::ready(());
+        };
+        let picked = selected_emails(&self.emails, &self.selection);
+        let intent = label_intent(&picked, &group.members);
+        let removable = label_removable(&picked, &group.members);
+
+        if intent == Some(false) && !removable {
+            self.busy = false;
+            self.set_status("A message must keep at least one label.", cx);
+
+            return Task::ready(());
+        }
+
+        let add = intent.unwrap_or(true);
+        let (targets, missing) =
+            member_targets(&group.members, &refs, &enabled_ids(&self.backend.cfg));
+        let jobs = targets
+            .into_iter()
+            .map(|(account, first, ids)| {
+                let patch = if add {
+                    (vec![first], vec![])
+                } else {
+                    let all = account_members(&group.members, &account);
+
+                    (vec![], all.map(String::from).collect())
+                };
+
+                (
+                    account,
+                    ids,
+                    actions::Action::PatchMailboxes {
+                        add: patch.0,
+                        remove: patch.1,
+                    },
+                )
+            })
+            .collect();
+        let verb = if add {
+            "Labelled"
+        } else {
+            "Removed label from"
+        };
+        let apply_task = self.apply_to_accounts(jobs, cx);
+        let settled = self.settle_selection(async move { Ok(apply_task.await) }, cx);
+        let total = refs.len();
+        let group_name = group.name;
+
+        cx.spawn(async move |this, cx| {
+            let result = settled.await;
+
+            let _ = this.update(cx, |s, cx| {
+                s.busy = false;
+
+                match result {
+                    Ok(o) => {
+                        let missing_names = s.account_names(&missing);
+
+                        s.set_status(
+                            action_toast(
+                                verb,
+                                o.applied,
+                                total,
+                                o.attempted,
+                                &missing_names,
+                                &o.failures,
+                                &group_name,
+                            ),
+                            cx,
+                        );
+                    }
+                    Err(e) => s.fail("Action failed", e, cx),
+                }
+
+                if s.selected_refs().is_empty() {
+                    s.show_label_picker = false;
+                    s.focus_root(cx);
+                }
+            });
+        })
+    }
+
+    /// Moves the selected emails to the group `key` and closes the picker.
+    pub fn move_selected(&mut self, key: String, cx: &mut Context<Self>) {
+        self.show_move_picker = false;
+        self.focus_root(cx);
+        self.move_to_group(key, cx).detach();
+    }
+
+    /// Moves each selected email to the first member of the group `key` in its own
+    /// account. Accounts without a member are named in the toast, never given one;
+    /// a refusing account does not stop the others.
+    pub fn move_to_group(&mut self, key: String, cx: &mut Context<Self>) -> Task<()> {
+        if self.busy {
+            return Task::ready(());
+        }
+
+        self.busy = true;
+
+        let Some((group, refs)) = self.group_selection(&key) else {
+            self.busy = false;
+
+            return Task::ready(());
+        };
+        let (targets, missing) =
+            member_targets(&group.members, &refs, &enabled_ids(&self.backend.cfg));
+        let jobs = targets
+            .into_iter()
+            .map(|(account, mailbox_id, ids)| (account, ids, actions::Action::Move { mailbox_id }))
+            .collect();
+        let apply_task = self.apply_to_accounts(jobs, cx);
+        let settled = self.settle_selection(async move { Ok(apply_task.await) }, cx);
+        let total = refs.len();
+        let group_name = group.name;
+
+        cx.spawn(async move |this, cx| {
+            let result = settled.await;
+
+            let _ = this.update(cx, |s, cx| {
+                s.busy = false;
+
+                match result {
+                    Ok(o) => {
+                        let missing_names = s.account_names(&missing);
+
+                        s.set_status(
+                            action_toast(
+                                "Moved",
+                                o.applied,
+                                total,
+                                o.attempted,
+                                &missing_names,
+                                &o.failures,
+                                &group_name,
+                            ),
+                            cx,
+                        );
+                    }
+                    Err(e) => s.fail("Action failed", e, cx),
+                }
+            });
+        })
+    }
+
+    /// Files every selected email under `tray` by the user's decision and closes
+    /// the picker. Without a connection for an account, its messages change on
+    /// this device only.
+    pub fn classify_selected(&mut self, tray: Tray, cx: &mut Context<Self>) {
+        self.show_classify_picker = false;
+        self.focus_root(cx);
+
+        if self.busy {
+            return;
+        }
+
+        self.busy = true;
+
+        let refs = self.selected_refs();
+
+        if refs.is_empty() {
+            self.busy = false;
+
+            return;
+        }
+
+        let b = self.backend.clone();
+        let (refs_for_turn, b_for_turn, tray_for_turn) = (refs.clone(), b.clone(), tray.clone());
+        let turn = self.in_turn(
+            move |rev, this, mut cx| async move {
+                let mut clients: HashMap<String, Arc<Connection>> = HashMap::new();
+
+                for (account, _) in group_by_account(&refs_for_turn) {
+                    if let Ok(task) = this.update(&mut cx, |s, cx| s.get_client(&account, cx))
+                        && let Ok(Ok(Some(client))) = Ok::<_, ()>(task.await)
+                    {
+                        clients.insert(account, client);
+                    }
+                }
+
+                let rev_ok = this
+                    .read_with(&cx, |s, _| s.same_rev(rev))
+                    .unwrap_or_else(|_| Err(cancelled()));
+
+                if rev_ok.is_err() {
+                    return ((0, Some(cancelled())), clients);
+                }
+
+                let done = match this.update(&mut cx, |s, cx| {
+                    s.correct_refs(
+                        b_for_turn,
+                        clients.clone(),
+                        refs_for_turn,
+                        tray_for_turn,
+                        cx,
+                    )
+                }) {
+                    Ok(task) => task.await,
+                    Err(_) => (0, Some(cancelled())),
+                };
+
+                (done, clients)
+            },
+            cx,
+        );
+        let settled = self.settle_selection(async move { Ok(turn.await) }, cx);
+
+        cx.spawn(async move |this, cx| {
+            let outcome = settled.await;
+
+            let _ = this.update(cx, |s, cx| {
+                s.busy = false;
+
+                let turn = match outcome {
+                    Ok(turn) => turn,
+                    Err(e) => return s.fail("Action failed", e, cx),
+                };
+                let (filed, first_error, clients) = match turn {
+                    Ok(((filed, first_error), clients)) => (filed, first_error, clients),
+                    Err(e) => (0, Some(e), HashMap::new()),
+                };
+
+                if let Some(e) = first_error {
+                    return s.fail("Classify failed", e, cx);
+                }
+
+                let plural = if filed == 1 { "" } else { "s" };
+                let offline =
+                    !b.ui_test && refs.iter().any(|r| !clients.contains_key(&r.account_id));
+
+                s.set_status(
+                    format!(
+                        "Filed {filed} message{plural} under {}{}",
+                        tray_label(&b.cfg, &tray),
+                        if offline {
+                            " (no connection: not yet sent to the server)"
+                        } else {
+                            ""
+                        }
+                    ),
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    /// Files each of `refs` under `tray` with [`classify::correct`] and keeps the
+    /// sidebar in step: the badges follow the moves and a tray folder the
+    /// correction created shows up, even when a later step failed. Returns how
+    /// many were filed and the first error.
+    pub(crate) fn correct_refs(
+        &mut self,
+        b: Backend,
+        clients: HashMap<String, Arc<Connection>>,
+        refs: Vec<MsgRef>,
+        tray: Tray,
+        cx: &mut Context<Self>,
+    ) -> Task<(usize, Option<Error>)> {
+        let tokio = self.tokio.clone();
+
+        cx.spawn(async move |this, cx| {
+            let (mut filed, mut first_error) = (0, None);
+
+            for r in refs {
+                let cfg = b.cfg.clone();
+                let store = b.store.clone();
+                let clients = clients.clone();
+                let tray = tray.clone();
+                let step = tokio
+                    .run(async move { classify::correct(&cfg, &store, &clients, &r, tray).await })
+                    .await;
+
+                match step {
+                    Ok(Ok(())) => filed += 1,
+                    Ok(Err(e)) => {
+                        first_error.get_or_insert(e);
+                    }
+                    Err(e) => {
+                        first_error.get_or_insert(e.into());
+                    }
+                }
+            }
+
+            // Moves already made count even when a later step failed.
+            let _ = this.update(cx, |s, cx| s.reload_mailboxes(cx));
+
+            (filed, first_error)
+        })
+    }
+
+    /// Marks every selected email read or unread, flagged or unflagged (`action`).
+    pub fn mark_selected(&mut self, action: actions::Action, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+
+        self.busy = true;
+
+        let refs = self.selected_refs();
+        let task = self.apply_local(&refs, action, cx);
+
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+
+            let _ = this.update(cx, |s, cx| {
+                s.busy = false;
+
+                match result {
+                    Ok(_) => {
+                        for r in &refs {
+                            s.refresh_row(r, cx);
+                        }
+                    }
+                    Err(e) => s.fail("Action failed", e, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Toggles the selected emails' read (`read`) or flagged state: if any is unread
+    /// (unflagged) they all become read (flagged), else all become unread (unflagged).
+    fn toggle(&mut self, read: bool, cx: &mut Context<Self>) {
+        let emails: Vec<EmailSummary> = self
+            .selected_refs()
+            .iter()
+            .filter_map(|r| {
+                self.backend
+                    .store
+                    .email(&r.account_id, &r.id)
+                    .ok()
+                    .flatten()
+            })
+            .collect();
+
+        if emails.is_empty() {
+            return;
+        }
+
+        self.mark_selected(
+            match read {
+                true if emails.iter().any(|e| e.is_unread()) => actions::Action::MarkRead,
+                true => actions::Action::MarkUnread,
+                false if emails.iter().any(|e| !e.is_flagged()) => actions::Action::Flag,
+                false => actions::Action::Unflag,
+            },
+            cx,
+        );
+    }
+
+    /// Opens the composer on a reply to the selected email.
+    fn start_reply(&mut self, all: bool, cx: &mut Context<Self>) -> Task<()> {
+        let Some(r) = self.focus_ref() else {
+            return Task::ready(());
+        };
+        let Ok(Some(summary)) = self.backend.store.email(&r.account_id, &r.id) else {
+            return Task::ready(());
+        };
+        let cached = self
+            .body
+            .clone()
+            .filter(|(key, _)| *key == r)
+            .map(|(_, body)| body);
+        let fetch = cached.is_none().then(|| self.body_for(r.clone(), cx));
+
+        cx.spawn(async move |this, cx| {
+            let body = match cached {
+                Some(body) => body,
+                None => {
+                    let Some(fetch) = fetch else {
+                        return;
+                    };
+
+                    match fetch.await {
+                        Ok(body) => body,
+                        Err(e) => {
+                            let _ = this.update(cx, |s, cx| {
+                                s.fail("Could not load the message to reply to", e, cx);
+                            });
+
+                            return;
+                        }
+                    }
+                }
+            };
+
+            let _ = this.update(cx, |s, cx| {
+                let (me, identities, masked) = s.own_addresses(&r.account_id);
+
+                s.open_composer(
+                    compose::reply(&summary, &body, &me, all, &identities, &masked),
+                    cx,
+                );
+            });
+        })
+    }
+
+    /// `account`'s configured address, sending identities and masked emails.
+    fn own_addresses(&self, account: &str) -> (String, Vec<Identity>, Vec<MaskedEmail>) {
+        let me = self
+            .backend
+            .cfg
+            .account(account)
+            .map(|a| a.email.clone())
+            .unwrap_or_default();
+        let identities = self.identities.get(account).cloned().unwrap_or_default();
+        let masked = self.masked.get(account).cloned().unwrap_or_default();
+
+        (me, identities, masked)
+    }
+
+    /// Unsubscribes from the focused email's list (see [`unsubscribe::method`]):
+    /// the one-click POST, else a composer on the mailto link, else the page in
+    /// the browser. UI test mode sends and opens nothing.
+    pub fn unsubscribe_focused(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        let Some(r) = self.focus_ref() else {
+            return Task::ready(());
+        };
+        let Ok(Some(summary)) = self.backend.store.email(&r.account_id, &r.id) else {
+            return Task::ready(());
+        };
+        let Some(offer) = self
+            .body
+            .as_ref()
+            .filter(|(key, _)| *key == r)
+            .and_then(|(_, body)| body.unsubscribe.clone())
+        else {
+            return Task::ready(());
+        };
+        let (me, identities, masked) = self.own_addresses(&r.account_id);
+        let sender = summary
+            .from
+            .first()
+            .map_or_else(String::new, |a| format::who(a).to_string());
+        let ui_test = self.backend.ui_test;
+        let tokio = self.tokio.clone();
+
+        match unsubscribe::method(&offer, &summary, &me, &identities, &masked) {
+            Some(Method::OneClick(url)) => {
+                self.set_status(format!("Unsubscribing from {sender}…"), cx);
+
+                cx.spawn(async move |this, cx| {
+                    let done = if ui_test {
+                        Ok(())
+                    } else {
+                        match tokio
+                            .run(async move { unsubscribe::one_click(&url).await })
+                            .await
+                        {
+                            Ok(res) => res,
+                            Err(e) => Err(e.into()),
+                        }
+                    };
+
+                    let _ = this.update(cx, |s, cx| match done {
+                        Ok(()) => s.set_status(format!("Unsubscribed from {sender}"), cx),
+                        Err(e) => s.fail("Could not unsubscribe", e, cx),
+                    });
+                })
+            }
+            Some(Method::Mail(draft)) => {
+                self.open_composer(*draft, cx);
+
+                Task::ready(())
+            }
+            Some(Method::Web(url)) => {
+                if !ui_test {
+                    cx.open_url(&url);
+                }
+
+                self.set_status("Opened the unsubscribe page in the browser", cx);
+
+                Task::ready(())
+            }
+            None => Task::ready(()),
+        }
+    }
+
+    /// The account a new message is written from: the selected mailbox's, else the
+    /// focused message's, else the default account.
+    fn compose_account(&self) -> String {
+        let from_folder = match self.selected_mailbox.as_ref() {
+            Some(Folder::Mailbox { account_id, .. }) => Some(account_id.clone()),
+            _ => None,
+        };
+
+        from_folder
+            .or_else(|| self.focus_ref().map(|r| r.account_id))
+            .or_else(|| {
+                self.backend
+                    .cfg
+                    .default_account()
+                    .or(self.backend.cfg.accounts.first())
+                    .map(|a| a.id.clone())
+            })
+            .unwrap_or_default()
+    }
+
+    /// Opens the composer on `draft`; a draft without an account gets [`Self::compose_account`].
+    pub fn open_composer(&mut self, mut draft: compose::Draft, cx: &mut Context<Self>) {
+        if draft.account_id.is_empty() {
+            draft.account_id = self.compose_account();
+        }
+
+        self.composer_to = format::addresses_text(&draft.to);
+        self.composer_cc = format::addresses_text(&draft.cc);
+
+        if self.from_menu {
+            self.from_menu = false;
+            self.focus_root(cx);
+        }
+
+        self.composer = Some(draft);
+        cx.notify();
+    }
+
+    /// Discards the open draft.
+    pub fn close_composer(&mut self, cx: &mut Context<Self>) {
+        self.from_menu = false;
+        self.composer = None;
+        self.focus_root(cx);
+    }
+
+    /// Sends the open draft; `archive` also archives the email it replies to.
+    pub fn send(&mut self, archive: bool, cx: &mut Context<Self>) {
+        if self.from_menu {
+            self.from_menu = false;
+            self.focus_root(cx);
+        }
+
+        self.send_draft(archive, cx).detach();
+    }
+
+    /// Submits the open draft and runs post-send reply/archive follow-ups.
+    pub(crate) fn send_draft(&mut self, archive: bool, cx: &mut Context<Self>) -> Task<()> {
+        if self.busy {
+            return Task::ready(());
+        }
+
+        self.busy = true;
+
+        let Some(mut draft) = self.composer.clone() else {
+            self.busy = false;
+
+            return Task::ready(());
+        };
+
+        draft.to = compose::parse_addresses(&self.composer_to);
+        draft.cc = compose::parse_addresses(&self.composer_cc);
+
+        if draft.to.is_empty() {
+            self.busy = false;
+            self.set_status("Add at least one recipient.", cx);
+
+            return Task::ready(());
+        }
+
+        let ui_test = self.backend.ui_test;
+        let send_turn = (!ui_test).then(|| {
+            let cfg = self.backend.cfg.clone();
+            let store = self.backend.store.clone();
+            let tokio = self.tokio.clone();
+            let sending = draft.clone();
+
+            self.in_turn(
+                move |rev, this, mut cx| async move {
+                    let client_task = this
+                        .update(&mut cx, |s, cx| s.get_client(&sending.account_id, cx))
+                        .map_err(|_| cancelled())?;
+                    let client = client_task
+                        .await?
+                        .ok_or_else(|| Error::Other("no connection".into()))?;
+
+                    this.read_with(&cx, |s, _| s.same_rev(rev))
+                        .unwrap_or_else(|_| Err(cancelled()))?;
+
+                    tokio
+                        .run(async move {
+                            compose::send(&cfg, &store, &client, &sending.account_id, &sending)
+                                .await
+                        })
+                        .await?
+                },
+                cx,
+            )
+        });
+
+        cx.spawn(async move |this, cx| {
+            let result = async {
+                if let Some(turn) = send_turn {
+                    let sent = turn.await.and_then(|r| r);
+
+                    if let Err(e) = sent {
+                        let _ = this.update(cx, |s, cx| s.fail("Send failed", e, cx));
+
+                        return;
+                    }
+                }
+
+                let _ = this.update(cx, |s, cx| {
+                    s.composer = None;
+                    s.focus_root(cx);
+                    s.set_status(
+                        if ui_test {
+                            "Sent (UI test mode)"
+                        } else {
+                            "Sent"
+                        },
+                        cx,
+                    );
+                });
+
+                let replied = replied_to(&draft);
+                let cross_account = draft
+                    .reply_to_account_id
+                    .as_deref()
+                    .is_some_and(|a| a != draft.account_id);
+                let this_cb = this.clone();
+                let cx_cb = cx.clone();
+                let toast = finish_send(
+                    replied.clone(),
+                    cross_account,
+                    archive,
+                    async move |r: &MsgRef, action| {
+                        let mut async_cx = cx_cb.clone();
+                        let task = this_cb
+                            .update(&mut async_cx, |s, cx| {
+                                s.act_on_emails(std::slice::from_ref(r), action, cx)
+                            })
+                            .map_err(|_| Error::Other("window closed".into()))?;
+                        let res = task.await;
+
+                        if matches!(&res, Err(Error::Auth)) {
+                            let _ = this_cb.update(&mut async_cx, |s, _| {
+                                s.backend.reset_client();
+                                s.sync_live();
+                            });
+                        }
+
+                        res
+                    },
+                )
+                .await;
+
+                if !archive && let Some(r) = &replied {
+                    let settle = this.update(cx, |s, cx| {
+                        s.refresh_row(r, cx);
+                        s.settle_selection(Task::ready(Ok(())), cx)
+                    });
+
+                    if let Ok(task) = settle {
+                        let _ = task.await;
+                    }
+                }
+
+                if toast != "Sent" {
+                    let _ = this.update(cx, |s, cx| s.set_status(toast, cx));
+                }
+            }
+            .await;
+
+            let () = result;
+            let _ = this.update(cx, |s, _| {
+                s.busy = false;
+            });
+        })
+    }
+
+    /// Downloads an attachment of a message of `account_id` into the downloads folder.
+    pub fn save_attachment(
+        &mut self,
+        account_id: String,
+        email_id: String,
+        att: Attachment,
+        cx: &mut Context<Self>,
+    ) {
+        if self.backend.ui_test {
+            self.set_status("Preview attachments are not available.", cx);
+
+            return;
+        }
+
+        let tokio = self.tokio.clone();
+
+        cx.spawn(async move |this, cx| {
+            let Ok(client_task) = this.update(cx, |s, cx| s.get_client(&account_id, cx)) else {
+                return;
+            };
+            let client = match client_task.await {
+                Ok(Some(client)) => client,
+                Ok(None) => return,
+                Err(e) => {
+                    let _ = this.update(cx, |s, cx| s.fail("Download failed", e, cx));
+
+                    return;
+                }
+            };
+            let dir = dirs::download_dir().unwrap_or_else(posto_core::config::data_dir);
+            let saved = tokio
+                .run(async move { body::save_attachment(&client, &email_id, &att, &dir).await })
+                .await;
+
+            let _ = this.update(cx, |s, cx| match saved {
+                Ok(Ok(path)) => s.set_status(format!("Saved to {}", path.display()), cx),
+                Ok(Err(e)) => s.fail("Download failed", e, cx),
+                Err(e) => s.fail("Download failed", e.into(), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Syncs every enabled account. Manual runs report progress; background runs
+    /// only new mail and errors.
+    pub fn run_sync(&mut self, manual: bool, cx: &mut Context<Self>) -> Task<()> {
+        if self.backend.ui_test {
+            if manual {
+                self.set_status("Nothing to sync in UI test mode.", cx);
+
+                return self.classify_pass(HashMap::new(), manual, cx);
+            }
+
+            return Task::ready(());
+        }
+
+        if self.syncing {
+            return Task::ready(());
+        }
+
+        self.syncing = true;
+
+        // A cancelled pass returns quietly: a settings change calls `sync_soon`.
+        let turn = self.in_turn(
+            move |_, this, mut cx| async move {
+                if let Ok(task) = this.update(&mut cx, |s, cx| s.sync_pass(manual, cx)) {
+                    task.await;
+                }
+            },
+            cx,
+        );
+
+        cx.spawn(async move |this, cx| {
+            let _ = turn.await;
+
+            let _ = this.update(cx, |s, _| {
+                s.syncing = false;
+            });
+        })
+    }
+
+    /// The sync pass `run_sync` queues: sync, settle the accounts' stale rows from
+    /// the server, then classify. Runs as a job.
+    fn sync_pass(&mut self, manual: bool, cx: &mut Context<Self>) -> Task<()> {
+        // Set up front so a failing server is retried once per interval, not per tick.
+        self.last_sync = Some(Instant::now());
+
+        if manual {
+            self.set_status("Syncing…", cx);
+        }
+
+        // Before the clients are collected: they belong to these settings.
+        let rev = self.backend.conn_rev;
+        let b = self.backend.clone();
+        let tokio = self.tokio.clone();
+        let gate = self.gate.clone();
+        let live = self.live.clone();
+
+        cx.spawn(async move |this, cx| {
+            let mut clients: HashMap<String, Arc<Connection>> = HashMap::new();
+            let mut unreachable: HashMap<String, String> = HashMap::new();
+
+            for a in b.cfg.accounts_enabled() {
+                let Ok(client_task) = this.update(cx, |s, cx| s.get_client(&a.id, cx)) else {
+                    return;
+                };
+                let looked_up = client_task.await;
+
+                // Whatever the lookup gave: the settings it ran under are gone, and so
+                // are the clients collected so far. Nothing is sent through them.
+                if this
+                    .read_with(cx, |s, _| s.same_rev(rev).is_err())
+                    .unwrap_or(true)
+                {
+                    return;
+                }
+
+                match looked_up {
+                    Ok(Some(client)) => {
+                        clients.insert(a.id.clone(), client);
+                    }
+                    // No credentials: the pass reports it for this account.
+                    Ok(None) | Err(Error::NotConfigured(_)) => {}
+                    Err(e) => {
+                        unreachable.insert(a.id.clone(), e.to_string());
+                    }
+                }
+            }
+
+            let cfg = b.cfg.clone();
+            let store = b.store.clone();
+            let connected = clients.clone();
+            let result = match tokio
+                .run(async move { sync::sync_all(&cfg, &store, &clients).await })
+                .await
+            {
+                Ok(res) => res,
+                Err(e) => Err(e.into()),
+            };
+            let mut reports = match result {
+                Ok(reports) => reports,
+                Err(Error::Locked(_)) => {
+                    if manual {
+                        let _ = this.update(cx, |s, cx| s.set_status("Sync already running", cx));
+                    }
+
+                    return;
+                }
+                Err(e) => {
+                    let _ = this.update(cx, |s, cx| s.fail("Sync failed", e, cx));
+
+                    return;
+                }
+            };
+
+            for r in &mut reports {
+                if let Some(e) = unreachable.remove(&r.account_id) {
+                    r.error = Some(e);
+                }
+            }
+
+            let missing_token = reports.iter().any(|r| r.error.as_deref() == Some(NO_TOKEN));
+            let auth_failed = reports
+                .iter()
+                .any(|r| r.error.as_deref() == Some(&Error::Auth.to_string()));
+
+            let _ = this.update(cx, |s, cx| {
+                if s.needs_token != missing_token {
+                    s.needs_token = missing_token;
+                    cx.notify();
+                }
+
+                if auth_failed {
+                    s.backend.reset_client();
+                    s.sync_live();
+                }
+            });
+
+            for (account, client) in &connected {
+                let queued = this
+                    .read_with(cx, |s, _| s.account_queued(account))
+                    .unwrap_or(true);
+
+                if queued {
+                    continue;
+                }
+
+                let store = b.store.clone();
+                let client = client.clone();
+                let account_name = account.clone();
+                let account_check = account.clone();
+                let live = live.clone();
+                let left_alone = move |id: &str| {
+                    let Ok(l) = live.lock() else {
+                        return true;
+                    };
+
+                    l.conn_rev != rev || l.owed(&account_check, id)
+                };
+                let reconciled = tokio
+                    .run(Gated::new(gate.clone(), async move {
+                        actions::reconcile(&store, &client, &account_name, left_alone).await
+                    }))
+                    .await;
+
+                if !matches!(reconciled, Ok(Ok(_))) {
+                    tracing::warn!("reconcile after sync failed");
+                }
+            }
+
+            let Ok(reload) = this.update(cx, |s, cx| {
+                s.reload_mailboxes(cx);
+                s.reload_identities(cx);
+                s.reload_list(cx)
+            }) else {
+                return;
+            };
+
+            reload.await;
+
+            let added: usize = reports.iter().map(|r| r.emails_added).sum();
+            let failed = reports
+                .iter()
+                .any(|r| r.error.as_deref().is_some_and(|e| e != NO_TOKEN));
+
+            if manual || added > 0 || failed {
+                let summary = sync_summary(&b.cfg, &reports);
+                let _ = this.update(cx, |s, cx| s.set_status(summary, cx));
+            }
+
+            // The awaits above may have outlasted a settings change: `connected`
+            // belongs to the old settings, and the classifier writes through it.
+            if this
+                .read_with(cx, |s, _| s.same_rev(rev).is_err())
+                .unwrap_or(true)
+            {
+                return;
+            }
+
+            // The sync lock is released: new inbox mail is queued and can be classified.
+            if let Ok(task) = this.update(cx, |s, cx| s.classify_pass(connected, manual, cx)) {
+                task.await;
+            }
+        })
+    }
+
+    /// Classifies what the sync queued, when any account has classification on
+    /// and a TypeSafe key exists (UI test mode: always, with [`state::FakeJev`]). A
+    /// failure becomes a toast; background passes stay quiet unless something was
+    /// classified or went wrong.
+    fn classify_pass(
+        &mut self,
+        clients: HashMap<String, Arc<Connection>>,
+        manual: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        let b = self.backend.clone();
+
+        if !b.ui_test
+            && !b
+                .cfg
+                .accounts_enabled()
+                .any(|a| b.cfg.classify_enabled_for(a))
+        {
+            return Task::ready(());
+        }
+
+        let tokio = self.tokio.clone();
+
+        cx.spawn(async move |this, cx| {
+            let report = if b.ui_test {
+                let (cfg, store) = (b.cfg.clone(), b.store.clone());
+
+                match tokio
+                    .run(async move { state::fake_classify_pass(&cfg, &store).await })
+                    .await
+                {
+                    Ok(Ok(report)) => report,
+                    Ok(Err(e)) => {
+                        let _ = this.update(cx, |s, cx| s.fail("Classification", e, cx));
+
+                        return;
+                    }
+                    Err(e) => {
+                        let _ = this.update(cx, |s, cx| s.fail("Classification", e.into(), cx));
+
+                        return;
+                    }
+                }
+            } else {
+                match Secrets::typesafe_key() {
+                    Ok(Some(key)) => match JevClient::new(JEV_BASE_URL, &key, &b.cfg.classify) {
+                        Ok(jev) => {
+                            let Ok(task) =
+                                this.update(cx, |s, cx| s.run_classifier(&b, clients, jev, cx))
+                            else {
+                                return;
+                            };
+
+                            task.await
+                        }
+                        Err(e) => {
+                            let _ = this.update(cx, |s, cx| s.fail("Classification", e, cx));
+
+                            return;
+                        }
+                    },
+                    Ok(None) => {
+                        if manual {
+                            let _ = this.update(cx, |s, cx| {
+                                s.set_status(
+                                    "Classification is on but no TypeSafe key is set — open Settings",
+                                    cx,
+                                );
+                            });
+                        }
+
+                        return;
+                    }
+                    Err(e) => {
+                        let _ = this.update(cx, |s, cx| s.fail("Classification", e, cx));
+
+                        return;
+                    }
+                }
+            };
+
+            if (report.classified > 0 || report.moved > 0)
+                && let Ok(reload) = this.update(cx, |s, cx| {
+                    s.reload_mailboxes(cx);
+                    s.reload_list(cx)
+                })
+            {
+                reload.await;
+            }
+
+            let errors: Vec<&String> = report
+                .errors
+                .iter()
+                .filter(|e| manual || *e != ALREADY_RUNNING)
+                .collect();
+
+            let msg = match (report.classified, errors.first()) {
+                (0, None) => None,
+                (0, Some(e)) => Some(format!("Classification failed: {e}")),
+                (n, None) => Some(format!("Classified {n} ({} unsure)", report.unsure)),
+                (n, Some(e)) => Some(format!(
+                    "Classified {n} ({} unsure); {} failed, first: {e}",
+                    report.unsure,
+                    errors.len()
+                )),
+            };
+
+            if let Some(msg) = msg {
+                let _ = this.update(cx, |s, cx| s.set_status(msg, cx));
+            }
+        })
+    }
+
+    /// Runs the classifier over the queue on a worker, so a panic or a slow
+    /// network never blocks the UI.
+    fn run_classifier<C: Classifier + std::marker::Send + std::marker::Sync + 'static>(
+        &mut self,
+        b: &Backend,
+        clients: HashMap<String, Arc<Connection>>,
+        classifier: C,
+        cx: &mut Context<Self>,
+    ) -> Task<ClassifyReport> {
+        let (cfg, store) = (b.cfg.clone(), b.store.clone());
+        let tokio = self.tokio.clone();
+
+        cx.spawn(async move |_, _| {
+            tokio
+                .run(async move { classify::run(&cfg, &store, &clients, &classifier, None).await })
+                .await
+                .unwrap_or_else(|e| ClassifyReport {
+                    errors: vec![format!("classifier: {e}")],
+                    ..ClassifyReport::default()
+                })
+        })
+    }
+
+    /// Syncs whenever `refresh_minutes` (re-read each tick) have passed since the last sync.
+    fn refresh_loop(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let next = this.update(cx, |s, cx| {
+                    let minutes = s.backend.cfg.sync.refresh_minutes;
+                    let ui_test = s.backend.ui_test;
+                    let interval = Duration::from_secs(u64::from(minutes) * 60);
+                    let due = s.last_sync.is_none_or(|last| last.elapsed() >= interval);
+
+                    if !ui_test && minutes > 0 && due {
+                        Some(s.run_sync(false, cx))
+                    } else {
+                        None
+                    }
+                });
+
+                match next {
+                    Ok(Some(task)) => task.await,
+                    Ok(None) => {}
+                    Err(_) => break,
+                }
+
+                cx.background_executor().timer(TICK).await;
+            }
+        })
+    }
+
+    /// Makes the refresh loop sync on its next tick (after settings or token changes).
+    pub fn sync_soon(&mut self, cx: &mut Context<Self>) {
+        self.last_sync = None;
+        cx.notify();
     }
 }
 
@@ -118,10 +3713,18 @@ pub struct Shell {
 }
 
 impl Shell {
-    /// Builds the root shell view and gives it initial keyboard focus.
-    pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// Builds the root shell view, starts initial loading, and gives it initial
+    /// keyboard focus.
+    pub fn new(
+        state: Entity<AppState>,
+        refresh: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
 
+        cx.observe(&state, |_, _, cx| cx.notify()).detach();
+        state.update(cx, |s, cx| s.start(refresh, cx).detach());
         window.focus(&focus, cx);
 
         Self {
@@ -153,5 +3756,436 @@ impl Render for Shell {
             .key_context("Shell")
             .size_full()
             .bg(cx.theme().background)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    /// A mailbox of `account` for folder tests.
+    fn mailbox_of(account: &str, id: &str, role: Option<&str>) -> Mailbox {
+        Mailbox {
+            account_id: account.into(),
+            id: id.into(),
+            name: id.into(),
+            role: role.map(String::from),
+            parent_id: None,
+            sort_order: 0,
+            total: 0,
+            unread: 0,
+        }
+    }
+
+    /// Account ids for tests.
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// An email of account `default` in `mailboxes`.
+    fn labelled(id: &str, mailboxes: &[&str]) -> EmailSummary {
+        labelled_in("default", id, mailboxes)
+    }
+
+    /// An email of `account` in `mailboxes`.
+    fn labelled_in(account: &str, id: &str, mailboxes: &[&str]) -> EmailSummary {
+        EmailSummary {
+            account_id: account.into(),
+            id: id.into(),
+            thread_id: format!("t-{id}"),
+            received_at: "2026-10-12T10:00:00Z".into(),
+            from: vec![],
+            to: vec![],
+            cc: vec![],
+            subject: String::new(),
+            preview: String::new(),
+            size: 0,
+            has_attachment: false,
+            mailbox_ids: mailboxes.iter().map(|m| m.to_string()).collect(),
+            keywords: vec![],
+        }
+    }
+
+    /// Group members `(account, mailbox)` for tests.
+    fn members(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(a, m)| (a.to_string(), m.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn delete_prompt_rules() {
+        assert_eq!(delete_prompt(1, 0), None);
+
+        let trash = delete_prompt(3, 0).unwrap();
+
+        assert_eq!(trash.title, "Delete 3 messages?");
+        assert_eq!(trash.body, "They will be moved to Trash.");
+
+        let permanent = delete_prompt(1, 1).unwrap();
+
+        assert_eq!(permanent.title, "Permanently delete 1 message?");
+        assert_eq!(permanent.body, "This cannot be undone.");
+        assert_eq!(permanent.accept_label, "Delete permanently");
+        assert_eq!(permanent.on_accept, Accept::Action(Action::DeleteConfirmed));
+
+        let mixed = delete_prompt(3, 2).unwrap();
+
+        assert_eq!(mixed.title, "Permanently delete 2 messages?");
+        assert_eq!(
+            mixed.body,
+            "2 will be deleted permanently and 1 moved to Trash."
+        );
+    }
+
+    #[test]
+    fn clamp_widths() {
+        assert_eq!(clamp_sidebar(179), 180);
+        assert_eq!(clamp_sidebar(481), 480);
+        assert_eq!(clamp_sidebar(300), 300);
+        assert_eq!(clamp_list(239), 240);
+        assert_eq!(clamp_list(801), 800);
+        assert_eq!(clamp_list(300), 300);
+    }
+
+    #[test]
+    fn default_folder_is_merged_inbox_with_several_accounts() {
+        let boxes = [
+            mailbox_of("a", "a-arch", Some("archive")),
+            mailbox_of("a", "a-in", Some("inbox")),
+            mailbox_of("b", "b-in", Some("inbox")),
+        ];
+        let inbox = Folder::Merged {
+            key: "role:inbox".into(),
+        };
+
+        assert_eq!(
+            default_folder(&boxes, &ids(&["a", "b"])),
+            Some(inbox.clone())
+        );
+        assert_eq!(
+            default_folder(&boxes, &ids(&["a"])),
+            Some(Folder::Mailbox {
+                account_id: "a".into(),
+                id: "a-in".into()
+            })
+        );
+        assert_eq!(default_folder(&[], &ids(&["a"])), None);
+        assert!(folder_exists(&inbox, &boxes, &ids(&["a", "b"])));
+        assert!(folder_exists(&inbox, &boxes, &ids(&["a"])));
+        assert!(!folder_exists(
+            &Folder::Merged {
+                key: "name:nope".into()
+            },
+            &boxes,
+            &ids(&["a", "b"])
+        ));
+        assert!(!folder_exists(
+            &Folder::Mailbox {
+                account_id: "b".into(),
+                id: "a-in".into()
+            },
+            &boxes,
+            &ids(&["a", "b"])
+        ));
+    }
+
+    #[test]
+    fn sync_summary_names_each_account() {
+        let mut cfg = Config::default();
+
+        cfg.accounts[0].name = "Home".into();
+        cfg.add_account(Account::new("work", "w@x.io")).unwrap();
+
+        let report = |id: &str, added: usize, error: Option<&str>| sync::SyncReport {
+            account_id: id.into(),
+            emails_added: added,
+            error: error.map(String::from),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            sync_summary(&cfg, &[report("default", 3, None)]),
+            "Synced: 3 new, 0 updated, 0 removed"
+        );
+        assert_eq!(
+            sync_summary(&cfg, &[report("default", 0, Some(NO_TOKEN))]),
+            "Not signed in — open Settings"
+        );
+        assert_eq!(
+            sync_summary(
+                &cfg,
+                &[
+                    report("default", 2, None),
+                    report("work", 0, Some("auth rejected"))
+                ]
+            ),
+            "Synced — Home: 2 new, 0 updated, 0 removed; w@x.io: failed: auth rejected"
+        );
+    }
+
+    #[test]
+    fn replied_to_names_the_original_account() {
+        let mut draft = compose::Draft {
+            account_id: "work".into(),
+            reply_to_email_id: Some("e1".into()),
+            reply_to_account_id: Some("default".into()),
+            ..Default::default()
+        };
+
+        assert_eq!(replied_to(&draft), Some(MsgRef::new("default", "e1")));
+
+        draft.reply_to_account_id = None;
+
+        assert_eq!(replied_to(&draft), Some(MsgRef::new("work", "e1")));
+
+        draft.reply_to_email_id = None;
+
+        assert_eq!(replied_to(&draft), None);
+    }
+
+    #[tokio::test]
+    async fn finish_send_archives_after_a_failed_mark_and_reports_it() {
+        let calls = RefCell::new(Vec::new());
+        let act = async |r: &MsgRef, action: actions::Action| {
+            calls.borrow_mut().push((r.clone(), action.clone()));
+
+            match action {
+                actions::Action::MarkAnswered => Err(Error::Other("x".into())),
+                _ => Ok(()),
+            }
+        };
+        let original = MsgRef::new("default", "e1");
+
+        let toast = finish_send(Some(original.clone()), true, true, act).await;
+
+        assert_eq!(toast, "Sent, but marking the original answered failed");
+        assert_eq!(
+            *calls.borrow(),
+            [
+                (original.clone(), actions::Action::MarkAnswered),
+                (original.clone(), actions::Action::Archive),
+            ]
+        );
+
+        calls.borrow_mut().clear();
+
+        let toast = finish_send(Some(original.clone()), false, false, act).await;
+
+        assert_eq!(toast, "Sent");
+        assert!(calls.borrow().is_empty());
+
+        let ok = async |r: &MsgRef, action: actions::Action| {
+            calls.borrow_mut().push((r.clone(), action));
+            Ok(())
+        };
+        let toast = finish_send(Some(original.clone()), true, false, ok).await;
+
+        assert_eq!(toast, "Sent");
+        assert_eq!(
+            *calls.borrow(),
+            [(original.clone(), actions::Action::MarkAnswered)]
+        );
+    }
+
+    #[test]
+    fn label_state_and_removable() {
+        let (e1, e2, e3) = (
+            labelled("e1", &["inbox", "promos"]),
+            labelled("e2", &["promos"]),
+            labelled("e3", &["inbox"]),
+        );
+        let promos = members(&[("default", "promos")]);
+        let inbox = members(&[("default", "inbox")]);
+
+        assert_eq!(label_state(&[&e1, &e2], &promos), LabelState::All);
+        assert_eq!(label_state(&[&e1, &e3], &promos), LabelState::Some);
+        assert_eq!(label_state(&[&e3], &promos), LabelState::None);
+        assert_eq!(label_state(&[], &promos), LabelState::None);
+        assert!(!label_removable(&[&e1, &e2], &promos));
+        assert!(!label_removable(&[&e1, &e3], &inbox));
+        assert!(label_removable(&[&e1], &promos));
+    }
+
+    #[test]
+    fn label_state_intent_and_removable_use_each_accounts_members() {
+        let group = members(&[("a", "a-l1"), ("a", "a-l2"), ("b", "b-l")]);
+        let a1 = labelled_in("a", "1", &["a-l2", "a-in"]);
+        let b2 = labelled_in("b", "2", &["b-l"]);
+        let b3 = labelled_in("b", "3", &["b-in"]);
+        let c4 = labelled_in("c", "4", &["b-l"]);
+
+        assert_eq!(label_state(&[&a1, &b2], &group), LabelState::All);
+        assert_eq!(label_state(&[&a1, &b2, &b3], &group), LabelState::Some);
+        assert_eq!(label_state(&[&c4], &group), LabelState::None);
+        assert_eq!(label_intent(&[&a1, &b2, &b3], &group), Some(true));
+        assert_eq!(label_intent(&[&a1, &b2], &group), Some(false));
+        assert_eq!(label_intent(&[&a1, &c4], &group), Some(false));
+        assert_eq!(label_intent(&[&c4], &group), None);
+        assert!(!label_removable(&[&a1, &b2], &group));
+        assert!(label_removable(&[&a1], &group));
+        assert!(label_removable(&[&b3], &group));
+    }
+
+    #[test]
+    fn member_targets_split_by_account() {
+        let group = members(&[("a", "a-r1"), ("a", "a-r2"), ("b", "b-r")]);
+        let refs = [
+            MsgRef::new("c", "1"),
+            MsgRef::new("b", "2"),
+            MsgRef::new("a", "3"),
+            MsgRef::new("a", "4"),
+            MsgRef::new("d", "5"),
+        ];
+        let (targets, missing) = member_targets(&group, &refs, &ids(&["a", "b", "d", "c"]));
+
+        assert_eq!(
+            targets,
+            [
+                ("b".to_string(), "b-r".to_string(), ids(&["2"])),
+                ("a".to_string(), "a-r1".to_string(), ids(&["3", "4"])),
+            ]
+        );
+        assert_eq!(missing, ids(&["d", "c"]));
+    }
+
+    #[test]
+    fn action_toast_covers_partial_missing_and_failed() {
+        let refused = "not available for this account: moving to a label on Proton accounts";
+        let names = |list: &[&str]| ids(list);
+        let fail = |account: &str, text: &str| vec![(account.to_string(), text.to_string())];
+
+        assert_eq!(
+            action_toast("Moved", 5, 5, 5, &[], &[], "Receipts"),
+            "Moved 5 messages"
+        );
+        assert_eq!(
+            action_toast("Moved", 1, 1, 1, &[], &[], "X"),
+            "Moved 1 message"
+        );
+        assert_eq!(
+            action_toast("Moved", 3, 5, 5, &[], &[], "R"),
+            "Moved 3 of 5 messages"
+        );
+        assert_eq!(
+            action_toast("Moved", 0, 5, 5, &[], &[], "R"),
+            "Moved 0 of 5 messages"
+        );
+        assert_eq!(
+            action_toast("Moved", 3, 5, 3, &names(&["Work"]), &[], "Receipts"),
+            "Moved 3 of 5 messages; no \"Receipts\" in Work"
+        );
+        assert_eq!(
+            action_toast(
+                "Labelled",
+                0,
+                2,
+                0,
+                &names(&["Work", "Proton"]),
+                &[],
+                "Receipts"
+            ),
+            "No \"Receipts\" in Work, Proton"
+        );
+        assert_eq!(
+            action_toast("Moved", 0, 2, 0, &names(&["Work"]), &[], "Receipts"),
+            "No \"Receipts\" in Work"
+        );
+        assert_eq!(
+            action_toast("Moved", 0, 2, 1, &names(&["Work"]), &[], "Receipts"),
+            "Moved 0 of 2 messages; no \"Receipts\" in Work"
+        );
+        assert_eq!(
+            action_toast("Moved", 1, 2, 2, &[], &fail("Proton", refused), "Receipts"),
+            format!("Moved 1 of 2 messages; Proton: {refused}")
+        );
+        assert_eq!(
+            action_toast(
+                "Moved",
+                0,
+                3,
+                2,
+                &names(&["Home"]),
+                &fail("Proton", "boom"),
+                "R"
+            ),
+            "Moved 0 of 3 messages; no \"R\" in Home; Proton: boom"
+        );
+    }
+
+    #[test]
+    fn sidebar_rows_list_groups_then_expanded_members() {
+        let boxed = |account: &str,
+                     id: &str,
+                     name: &str,
+                     role: Option<&str>,
+                     parent: Option<&str>,
+                     order,
+                     unread| Mailbox {
+            name: name.into(),
+            parent_id: parent.map(String::from),
+            sort_order: order,
+            unread,
+            ..mailbox_of(account, id, role)
+        };
+        let boxes = [
+            boxed("a", "a-in", "Inbox", Some("inbox"), None, 0, 2),
+            boxed("b", "b-in", "Inbox", Some("inbox"), None, 0, 3),
+            boxed("a", "a-r1", "Receipts", None, None, 0, 0),
+            boxed("a", "a-r2", "Receipts", None, Some("a-in"), 1, 0),
+            boxed("b", "b-r", "Receipts", None, None, 0, 0),
+        ];
+        let accounts = [
+            ("a".to_string(), "Home".to_string()),
+            ("b".to_string(), "Work".to_string()),
+        ];
+        let groups = mailbox_groups(&boxes, &ids(&["a", "b"]));
+        let rows = sidebar_rows(&groups, &BTreeSet::new(), &accounts, &boxes);
+
+        assert_eq!(
+            rows,
+            [
+                SidebarRow::Group {
+                    key: "role:inbox".into(),
+                    name: "Inbox".into(),
+                    role: Some("inbox".into()),
+                    unread: 5,
+                    expanded: false,
+                },
+                SidebarRow::Group {
+                    key: "name:receipts".into(),
+                    name: "Receipts".into(),
+                    role: None,
+                    unread: 0,
+                    expanded: false,
+                },
+            ]
+        );
+
+        let open = BTreeSet::from(["name:receipts".to_string()]);
+        let rows = sidebar_rows(&groups, &open, &accounts, &boxes);
+        let member = |account: &str, id: &str, label: &str| SidebarRow::Member {
+            folder: Folder::Mailbox {
+                account_id: account.into(),
+                id: id.into(),
+            },
+            label: label.into(),
+            unread: 0,
+        };
+
+        assert_eq!(rows.len(), 5);
+        assert!(
+            matches!(&rows[1], SidebarRow::Group { key, expanded: true, .. } if key == "name:receipts")
+        );
+        assert_eq!(
+            rows[2..],
+            [
+                member("a", "a-r1", "Home › Receipts"),
+                member("a", "a-r2", "Home › Inbox / Receipts"),
+                member("b", "b-r", "Work"),
+            ]
+        );
     }
 }

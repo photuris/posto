@@ -8155,6 +8155,7 @@ name = "posto-gpui"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "dirs 7.0.0",
  "gpui-kit",
  "posto-core",
  "reqwest",

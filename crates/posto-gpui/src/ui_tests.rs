@@ -1,5 +1,7 @@
 //! Headless GPUI UI test harness and scaffold verification tests.
 
+mod state;
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -96,7 +98,7 @@ pub(crate) fn setup(
                 let state = cx
                     .new(|_| AppState::new(backend, Tokio::new(runtime().handle().clone()), None));
                 state_slot = Some(state.clone());
-                cx.new(|cx| Shell::new(state, window, cx))
+                cx.new(|cx| Shell::new(state, false, window, cx))
             },
         )
         .expect("open test window");
@@ -192,7 +194,6 @@ pub(crate) fn value_of(
 }
 
 /// Runs `f` against `state` on the GPUI app context.
-#[allow(dead_code)]
 pub(crate) fn in_app<R>(
     cx: &mut TestAppContext,
     state: &Entity<AppState>,
@@ -203,7 +204,6 @@ pub(crate) fn in_app<R>(
 
 /// Runs queued tasks and renders frames until `done` returns `true` or [`WAIT`]
 /// elapses in real time, then asserts `done`.
-#[allow(dead_code)]
 pub(crate) fn drive(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
@@ -226,6 +226,7 @@ pub(crate) fn drive(
         }
 
         std::thread::sleep(Duration::from_millis(5));
+        cx.executor().advance_clock(Duration::from_millis(5));
     }
 
     assert!(

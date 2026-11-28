@@ -1,15 +1,19 @@
 //! Everything the UI needs from `posto_core`, built once at startup.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 
+use gpui_kit::{Context, Task};
 use posto_core::actions::{self, Action};
 use posto_core::classify::state::state_for;
 use posto_core::classify::{Classification, Classifier, ClassifyReport, Tray};
-use posto_core::config::Config;
-use posto_core::provider::Connection;
+use posto_core::config::{Config, Secrets};
+use posto_core::provider::{self, Connection};
 use posto_core::store::{Classified, EmailBody, EmailSummary, MsgRef, Store};
 use posto_core::{Error, Result, fixtures};
+
+use crate::app::AppState;
 
 /// What the message list shows when no search is active.
 #[derive(Clone, Debug, PartialEq)]
@@ -302,6 +306,145 @@ pub fn sender_blocked(blocked: &[String], address: &str) -> bool {
 pub fn remote_allowed(cfg: &Config, from: &str) -> bool {
     cfg.remote_content == "always"
         || (!from.trim().is_empty() && sender_blocked(&cfg.trusted_senders, from))
+}
+
+impl AppState {
+    /// The connected client of `account_id`, connecting with its stored credentials when needed.
+    ///
+    /// `Ok(None)` in UI test mode. `Error::NotConfigured` when the account has no
+    /// token (JMAP) or Proton login.
+    pub fn client(
+        &mut self,
+        account_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Option<Arc<Connection>>>> {
+        if self.backend.ui_test {
+            return Task::ready(Ok(None));
+        }
+
+        if let Some(client) = self.backend.clients.get(account_id) {
+            return Task::ready(Ok(Some(client.clone())));
+        }
+
+        let Some(account) = self.backend.cfg.account(account_id) else {
+            return Task::ready(Err(Error::NotFound(format!("account {account_id}"))));
+        };
+
+        match Secrets::has_credentials(&self.backend.cfg, account) {
+            Ok(true) => {}
+            Ok(false) => return Task::ready(Err(provider::credential_error(account))),
+            Err(e) => return Task::ready(Err(e)),
+        }
+
+        let task = self.connect(account_id, cx);
+
+        cx.spawn(async move |_, _| task.await.map(Some))
+    }
+
+    /// Connects `account_id` through [`provider::connect`] and caches the client.
+    ///
+    /// # Errors
+    ///
+    /// Besides connection errors, fails when the settings or credentials were
+    /// saved while connecting: the client would belong to the old endpoint.
+    fn connect(
+        &mut self,
+        account_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Arc<Connection>>> {
+        let (cfg, account, rev) = {
+            let Some(account) = self.backend.cfg.account(account_id) else {
+                return Task::ready(Err(Error::NotFound(format!("account {account_id}"))));
+            };
+
+            (
+                self.backend.cfg.clone(),
+                account.clone(),
+                self.backend.conn_rev,
+            )
+        };
+
+        self.connect_with(
+            account_id,
+            rev,
+            async move {
+                provider::connect(&cfg, &account)
+                    .await?
+                    .ok_or_else(|| provider::credential_error(&account))
+            },
+            cx,
+        )
+    }
+
+    /// Awaits `make` and caches its connection, unless the settings changed
+    /// (`conn_rev`) since `rev`, the revision `make` was built from: not while
+    /// this call waited for the lock, nor while `make` ran. One connect at a time:
+    /// a caller that waited gets the connection the first one cached, so an
+    /// account never has two Proton sessions spending the same single-use refresh
+    /// token.
+    pub(crate) fn connect_with<F>(
+        &mut self,
+        account_id: &str,
+        rev: u64,
+        make: F,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Arc<Connection>>>
+    where
+        F: Future<Output = Result<Connection>> + Send + 'static,
+    {
+        let account_id = account_id.to_string();
+        let connecting = self.connecting.clone();
+        let tokio = self.tokio.clone();
+
+        cx.spawn(async move |this, cx| {
+            let _one = connecting.lock().await;
+            let pre = this.read_with(cx, |s, _| {
+                if let Some(client) = s.backend.clients.get(&account_id) {
+                    return Ok(Some(client.clone()));
+                }
+
+                if s.backend.conn_rev != rev {
+                    return Err(Error::Other(
+                        "settings changed while connecting; try again".into(),
+                    ));
+                }
+
+                Ok(None)
+            });
+
+            match pre {
+                Ok(Ok(Some(client))) => return Ok(client),
+                Ok(Ok(None)) => {}
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    return Err(Error::Other(
+                        "settings changed while connecting; try again".into(),
+                    ));
+                }
+            }
+
+            let client = Arc::new(tokio.run(make).await??);
+            let stored = this.update(cx, |s, cx| {
+                if s.backend.conn_rev != rev {
+                    return Err(Error::Other(
+                        "settings changed while connecting; try again".into(),
+                    ));
+                }
+
+                s.backend.clients.insert(account_id, client.clone());
+                cx.notify();
+
+                Ok(client)
+            });
+
+            match stored {
+                Ok(result) => result,
+                Err(_) => Err(Error::Other(
+                    "settings changed while connecting; try again".into(),
+                )),
+            }
+        })
+    }
 }
 
 #[cfg(test)]
