@@ -10,7 +10,7 @@ use crate::app;
 
 /// Context predicate for bindings that stay active inside text inputs (escape
 /// and ctrl+enter), while staying blocked by confirmations and context menus.
-pub const SPECIAL: &str = "(Shell || Shell > Input) && !Confirm && !ContextMenu";
+pub const SPECIAL: &str = "(Shell || (Shell > Input)) && !Confirm && !ContextMenu";
 
 /// Context predicate for regular shell shortcuts outside text inputs and modal
 /// layers.

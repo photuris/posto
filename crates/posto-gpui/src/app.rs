@@ -96,13 +96,7 @@ pub fn gpui_action(action: Action) -> Box<dyn GpuiAction> {
     }
 }
 
-/// Context predicate for chords that stay active inside text inputs (escape
-/// and ctrl+enter) as well as directly under the shell, while staying blocked
-/// by confirmations and context menus.
-const SHELL_OR_INPUT_PREDICATE: &str = "(Shell || (Shell > Input)) && !Confirm && !ContextMenu";
-
-/// Loads `keymap` into GPUI [`KeyBinding`]s for the host OS of `cx`, ensuring
-/// text-field chords match both directly in `Shell` and inside `Shell > Input`.
+/// Loads `keymap` into GPUI [`KeyBinding`]s for the host OS of `cx`.
 pub fn keymap_bindings(keymap: &Keymap, cx: &App) -> Vec<KeyBinding> {
     let os = if cx.platform_info().is_mac() {
         crate::keymap::Os::Mac
@@ -112,11 +106,7 @@ pub fn keymap_bindings(keymap: &Keymap, cx: &App) -> Vec<KeyBinding> {
     let mut out = Vec::new();
 
     for planned in crate::keymap::plan(keymap, os) {
-        let predicate_src = if planned.predicate == crate::keymap::SPECIAL {
-            SHELL_OR_INPUT_PREDICATE
-        } else {
-            planned.predicate
-        };
+        let predicate_src = planned.predicate;
         let predicate = match KeyBindingContextPredicate::parse(predicate_src) {
             Ok(predicate) => Rc::new(predicate),
             Err(e) => {
