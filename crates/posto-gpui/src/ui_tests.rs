@@ -1,5 +1,6 @@
 //! Headless GPUI UI test harness and scaffold verification tests.
 
+mod composer;
 mod reader;
 mod shell;
 mod state;

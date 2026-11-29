@@ -1,5 +1,6 @@
 //! Shared UI views, sizing constants, and colour helpers.
 
+pub mod composer;
 pub mod confirm;
 pub mod context_menu;
 pub mod input;
@@ -18,6 +19,7 @@ pub fn layer_bindings() -> Vec<KeyBinding> {
 
     bindings.extend(context_menu::bindings());
     bindings.extend(pickers::bindings());
+    bindings.extend(composer::bindings());
     bindings
 }
 

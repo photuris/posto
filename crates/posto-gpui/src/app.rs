@@ -742,6 +742,9 @@ pub struct AppState {
     pub has_more: bool,
     /// Active composer draft, if the composer is open.
     pub composer: Option<compose::Draft>,
+    /// Counter incremented on every [`Self::open_composer`] call so each
+    /// opening mounts a fresh composer view entity.
+    pub composer_openings: u64,
     /// Raw To field text in the open composer.
     pub composer_to: String,
     /// Raw Cc field text in the open composer.
@@ -845,6 +848,7 @@ impl AppState {
             list_limit: PAGE,
             has_more: false,
             composer: None,
+            composer_openings: 0,
             composer_to: String::new(),
             composer_cc: String::new(),
             from_menu: false,
@@ -3180,6 +3184,7 @@ impl AppState {
             self.focus_root(cx);
         }
 
+        self.composer_openings += 1;
         self.composer = Some(draft);
         cx.notify();
     }
@@ -3823,6 +3828,10 @@ pub struct Shell {
     sidebar: Option<Entity<crate::views::sidebar::SidebarView>>,
     /// Message reader pane entity.
     reader: Entity<crate::views::reader::ReaderView>,
+    /// Modal composer entity, present while `composer` is `Some`.
+    composer: Option<Entity<crate::views::composer::Composer>>,
+    /// Opening counter value that `composer` was built for.
+    composer_opening: Option<u64>,
     /// Move picker modal entity, present while `show_move_picker` is true.
     move_picker: Option<Entity<crate::views::pickers::ListPicker>>,
     /// Label picker modal entity, present while `show_label_picker` is true.
@@ -3928,6 +3937,8 @@ impl Shell {
             focus,
             sidebar,
             reader,
+            composer: None,
+            composer_opening: None,
             move_picker: None,
             label_picker: None,
             classify_picker: None,
@@ -4003,7 +4014,36 @@ impl Shell {
             return Some((p.card_focus_handle().clone(), p.filter_focus_handle(cx)));
         }
 
+        if let Some(composer) = &self.composer {
+            let c = composer.read(cx);
+
+            return Some((c.card_focus_handle().clone(), c.focus_target(cx)));
+        }
+
         None
+    }
+
+    /// True when the composer is open and no higher overlay sits above it.
+    fn composer_is_topmost(&self) -> bool {
+        self.composer.is_some()
+            && self.move_picker.is_none()
+            && self.label_picker.is_none()
+            && self.classify_picker.is_none()
+            && self.confirm.is_none()
+            && self.context_menu.is_none()
+    }
+
+    /// Reports whether keyboard focus currently lies inside the topmost open
+    /// overlay layer, or `None` when no layer is open.
+    fn topmost_layer_contains_focus(&self, window: &Window, cx: &App) -> Option<bool> {
+        if self.composer_is_topmost()
+            && let Some(composer) = &self.composer
+        {
+            return Some(composer.read(cx).contains_focus(window, cx));
+        }
+
+        self.topmost_layer_handles(cx)
+            .map(|(container, _)| container.contains_focused(window, cx))
     }
 
     /// Focuses the topmost open layer in stacking order, or the shell root
@@ -4054,6 +4094,8 @@ impl Render for Shell {
             config_error,
             needs_token,
             status,
+            has_composer,
+            composer_openings,
             show_move_picker,
             show_label_picker,
             show_classify_picker,
@@ -4070,6 +4112,8 @@ impl Render for Shell {
                 s.backend.config_error.clone(),
                 s.needs_token,
                 s.status.clone(),
+                s.composer.is_some(),
+                s.composer_openings,
                 s.show_move_picker,
                 s.show_label_picker,
                 s.show_classify_picker,
@@ -4087,6 +4131,19 @@ impl Render for Shell {
             }
         } else {
             self.sidebar = None;
+        }
+
+        if has_composer {
+            if self.composer.is_none() || self.composer_opening != Some(composer_openings) {
+                let state = self.state.clone();
+
+                self.composer =
+                    Some(cx.new(|cx| crate::views::composer::Composer::new(state, window, cx)));
+                self.composer_opening = Some(composer_openings);
+            }
+        } else {
+            self.composer = None;
+            self.composer_opening = None;
         }
 
         if show_move_picker {
@@ -4195,15 +4252,25 @@ impl Render for Shell {
                         self.focus_top(window, cx);
                     }
                 }
+                "composer-to" | "composer-cc" | "composer-subject" | "composer-body"
+                | "from-filter" => {
+                    if self.composer_is_topmost()
+                        && let Some(composer) = &self.composer
+                        && let Some(handle) =
+                            composer.read(cx).focus_handle_for(target.as_str(), cx)
+                    {
+                        window.focus(&handle, cx);
+                    } else {
+                        self.focus_top(window, cx);
+                    }
+                }
                 other => {
                     tracing::debug!(target = other, "unknown focus target");
                 }
             }
         }
 
-        let outside_top_layer = self
-            .topmost_layer_handles(cx)
-            .is_some_and(|(container, _)| !container.contains_focused(window, cx));
+        let outside_top_layer = self.topmost_layer_contains_focus(window, cx) == Some(false);
 
         if window.focused(cx).is_none() || outside_top_layer {
             self.focus_top(window, cx);
@@ -4426,6 +4493,7 @@ impl Render for Shell {
                 )
             })
             .child(div().flex_1().min_h_0().w_full().child(panes))
+            .when_some(self.composer.clone(), |this, composer| this.child(composer))
             .when_some(self.move_picker.clone(), |this, picker| this.child(picker))
             .when_some(self.label_picker.clone(), |this, picker| this.child(picker))
             .when_some(self.classify_picker.clone(), |this, picker| {
