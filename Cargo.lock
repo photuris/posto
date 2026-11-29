@@ -8160,6 +8160,7 @@ dependencies = [
  "dirs 7.0.0",
  "futures-util",
  "gpui-kit",
+ "libc",
  "percent-encoding",
  "posto-core",
  "reqwest",

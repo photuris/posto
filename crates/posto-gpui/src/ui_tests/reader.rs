@@ -3,6 +3,7 @@
 
 use std::fs::OpenOptions;
 use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -626,20 +627,25 @@ fn an_svg_mail_image_opens_no_local_file(cx: &mut TestAppContext) {
     let watcher_path = sentinel.clone();
     let watcher_opened = Arc::clone(&opened);
     let watcher_teardown = Arc::clone(&teardown);
-    // Opening a POSIX FIFO for writing blocks until a reader opens it, so any
-    // local read of `sentinel` flips `opened` immediately on every filesystem.
+    // Opening a POSIX FIFO for writing with O_NONBLOCK returns ENXIO while no
+    // reader is present and succeeds as soon as a reader opens `sentinel`, so
+    // any local read flips `opened` immediately and teardown never blocks.
     let watcher = std::thread::spawn(move || {
         while !watcher_teardown.load(Ordering::SeqCst) {
-            let Ok(mut writer) = OpenOptions::new().write(true).open(&watcher_path) else {
-                break;
-            };
-
-            if watcher_teardown.load(Ordering::SeqCst) {
-                break;
+            match OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&watcher_path)
+            {
+                Ok(mut writer) => {
+                    watcher_opened.store(true, Ordering::SeqCst);
+                    let _ = writer.write_all(PNG_1X1);
+                }
+                Err(err) if err.raw_os_error() == Some(libc::ENXIO) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
             }
-
-            watcher_opened.store(true, Ordering::SeqCst);
-            let _ = writer.write_all(PNG_1X1);
         }
     });
 
@@ -678,9 +684,7 @@ fn an_svg_mail_image_opens_no_local_file(cx: &mut TestAppContext) {
     }
 
     teardown.store(true, Ordering::SeqCst);
-    let _unblock = OpenOptions::new().read(true).write(true).open(&sentinel);
     watcher.join().unwrap();
-    drop(_unblock);
 
     assert!(
         !opened.load(Ordering::SeqCst),

@@ -30,5 +30,6 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 futures-util.workspace = true
 gpui-kit = { workspace = true, features = ["test-support"] }
+libc = "0.2"
 tempfile.workspace = true
 wiremock.workspace = true
