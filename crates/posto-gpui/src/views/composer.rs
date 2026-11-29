@@ -1360,10 +1360,12 @@ impl Render for Composer {
                     .gap(px(8.0))
                     .child(field_label("To:", cx))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.to).id("composer-to").small()),
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.to)
+                                .id("composer-to")
+                                .aria_label("To")
+                                .small(),
+                        ),
                     ),
             )
             .child(
@@ -1374,10 +1376,12 @@ impl Render for Composer {
                     .gap(px(8.0))
                     .child(field_label("Cc:", cx))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.cc).id("composer-cc").small()),
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.cc)
+                                .id("composer-cc")
+                                .aria_label("Cc")
+                                .small(),
+                        ),
                     ),
             )
             .child(
@@ -1388,10 +1392,12 @@ impl Render for Composer {
                     .gap(px(8.0))
                     .child(field_label("Subject:", cx))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.subject).id("composer-subject").small()),
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.subject)
+                                .id("composer-subject")
+                                .aria_label("Subject")
+                                .small(),
+                        ),
                     ),
             )
             .child(body_area)

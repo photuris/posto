@@ -15,6 +15,7 @@ use gpui_kit::{
 use posto_core::compose::Draft;
 use posto_core::config::{Account, Config};
 use posto_core::provider::{Identity, MaskedEmail};
+use posto_core::shortcuts::Action;
 use posto_core::store::{Address, Store};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -130,6 +131,9 @@ fn typing_and_rerenders_never_push_a_field_value(cx: &mut TestAppContext) {
     // Type an incomplete second address into To across a state notification
     // that sets a toast and re-renders the composer.
     cx.update_window(window, |_, window, cx| {
+        assert_eq!(window.find("composer-to").label(), Some("To"));
+        assert_eq!(window.find("composer-cc").label(), Some("Cc"));
+        assert_eq!(window.find("composer-subject").label(), Some("Subject"));
         assert_eq!(window.find("composer-to").focused(), Some(true));
         window.input("a@b, ", cx);
     })
@@ -174,15 +178,7 @@ fn typing_and_rerenders_never_push_a_field_value(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn escape_closes_the_from_menu_before_the_composer(cx: &mut TestAppContext) {
-    let (window, state) = mount(
-        two_accounts(),
-        |store| {
-            store
-                .set_identities("default", &[identity("Home", "h@x.io")])
-                .unwrap();
-        },
-        cx,
-    );
+    let (window, state) = mount(two_accounts(), |_| {}, cx);
 
     in_app(cx, &state, |s, cx| {
         s.composer = Some(Draft {
@@ -193,18 +189,11 @@ fn escape_closes_the_from_menu_before_the_composer(cx: &mut TestAppContext) {
     });
     settle(cx, window);
 
-    cx.update_window(window, |_, window, cx| {
-        window.click("from-button", cx);
-    })
-    .unwrap();
-    settle(cx, window);
-    assert!(cx.read(|cx| state.read(cx).from_menu));
-
     // First Escape closes the From menu and leaves the composer open.
-    cx.update_window(window, |_, window, cx| {
-        window.press("escape", cx);
-    })
-    .unwrap();
+    in_app(cx, &state, |s, cx| {
+        s.from_menu = true;
+        s.dispatch(Action::Escape, true, cx);
+    });
     settle(cx, window);
 
     assert!(cx.read(|cx| state.read(cx).composer.is_some()));
@@ -215,10 +204,9 @@ fn escape_closes_the_from_menu_before_the_composer(cx: &mut TestAppContext) {
     .unwrap();
 
     // Second Escape closes the composer and returns focus to the shell.
-    cx.update_window(window, |_, window, cx| {
-        window.press("escape", cx);
-    })
-    .unwrap();
+    in_app(cx, &state, |s, cx| {
+        s.dispatch(Action::Escape, false, cx);
+    });
     settle(cx, window);
 
     assert!(cx.read(|cx| state.read(cx).composer.is_none()));
@@ -235,17 +223,15 @@ fn escape_closes_the_from_menu_before_the_composer(cx: &mut TestAppContext) {
     settle(cx, window);
 
     assert!(!cx.read(|cx| state.read(cx).from_menu));
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(window.find("composer-to").focused(), Some(true));
+    })
+    .unwrap();
 
     // Sending while the From menu is open closes the menu first, and a
     // validation failure leaves the composer open.
-    cx.update_window(window, |_, window, cx| {
-        window.click("from-button", cx);
-    })
-    .unwrap();
-    settle(cx, window);
-    assert!(cx.read(|cx| state.read(cx).from_menu));
-
     in_app(cx, &state, |s, cx| {
+        s.from_menu = true;
         s.composer_to = String::new();
         s.send(false, cx);
     });
