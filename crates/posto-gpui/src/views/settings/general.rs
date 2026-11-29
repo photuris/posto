@@ -467,6 +467,10 @@ pub struct GeneralPage {
     confirm_remove: bool,
     /// Proton sign-in panel state.
     sign_in: SignIn,
+    /// Generation bumped whenever the Proton sign-in panel is opened, reset, or closed.
+    proton_panel_gen: u64,
+    /// Generation bumped whenever the Proton mailbox-password input is created or dropped.
+    proton_mailbox_gen: u64,
     /// Transient masked password input for Proton sign-in.
     proton_password_input: Option<OwnedInput>,
     /// Transient TOTP input for Proton sign-in.
@@ -563,6 +567,8 @@ impl GeneralPage {
             token_error: None,
             confirm_remove: false,
             sign_in: SignIn::new(),
+            proton_panel_gen: 0,
+            proton_mailbox_gen: 0,
             proton_password_input: None,
             proton_totp_input: None,
             proton_mailbox_input: None,
@@ -876,6 +882,8 @@ impl GeneralPage {
     /// Resets the Proton sign-in panel and drops its input entities.
     fn reset_proton_panel(&mut self) {
         self.sign_in.reset();
+        self.proton_panel_gen += 1;
+        self.proton_mailbox_gen += 1;
         self.proton_password_input = None;
         self.proton_totp_input = None;
         self.proton_mailbox_input = None;
@@ -884,12 +892,14 @@ impl GeneralPage {
     /// Toggles the Proton sign-in panel and builds or drops its fields.
     fn toggle_proton_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sign_in.toggle();
+        self.proton_panel_gen += 1;
+        self.proton_mailbox_gen += 1;
         self.proton_password_input = None;
         self.proton_totp_input = None;
         self.proton_mailbox_input = None;
 
         if self.sign_in.open {
-            let attempt = self.sign_in.attempt;
+            let panel_gen = self.proton_panel_gen;
             let password = cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("Password")
@@ -900,7 +910,7 @@ impl GeneralPage {
                 window,
                 cx,
                 move |this: &mut Self, _| {
-                    if !this.sign_in.open || this.sign_in.attempt != attempt {
+                    if !this.sign_in.open || this.proton_panel_gen != panel_gen {
                         Ownership::Stale
                     } else {
                         Ownership::Current
@@ -922,7 +932,7 @@ impl GeneralPage {
                 window,
                 cx,
                 move |this: &mut Self, _| {
-                    if !this.sign_in.open || this.sign_in.attempt != attempt {
+                    if !this.sign_in.open || this.proton_panel_gen != panel_gen {
                         Ownership::Stale
                     } else {
                         Ownership::Current
@@ -945,7 +955,8 @@ impl GeneralPage {
 
         if separate && self.sign_in.open {
             if self.proton_mailbox_input.is_none() {
-                let attempt = self.sign_in.attempt;
+                self.proton_mailbox_gen += 1;
+                let mailbox_gen = self.proton_mailbox_gen;
                 let mailbox = cx.new(|cx| {
                     InputState::new(window, cx)
                         .placeholder("Mailbox password")
@@ -959,7 +970,7 @@ impl GeneralPage {
                     move |this: &mut Self, _| {
                         if !this.sign_in.open
                             || !this.sign_in.separate
-                            || this.sign_in.attempt != attempt
+                            || this.proton_mailbox_gen != mailbox_gen
                         {
                             Ownership::Stale
                         } else {
@@ -975,6 +986,7 @@ impl GeneralPage {
                 self.proton_mailbox_input = Some((mailbox, sync, subs));
             }
         } else {
+            self.proton_mailbox_gen += 1;
             self.proton_mailbox_input = None;
         }
 
@@ -996,10 +1008,13 @@ impl GeneralPage {
         }
 
         if !self.sign_in.open {
+            self.proton_panel_gen += 1;
+            self.proton_mailbox_gen += 1;
             self.proton_password_input = None;
             self.proton_totp_input = None;
             self.proton_mailbox_input = None;
         } else if !self.sign_in.separate {
+            self.proton_mailbox_gen += 1;
             self.proton_mailbox_input = None;
         }
     }
@@ -1019,6 +1034,35 @@ impl GeneralPage {
 
         cx.notify();
         job
+    }
+
+    /// Applies a completed Proton login result to the panel and mirrors cleared
+    /// fields into any mounted inputs.
+    pub(crate) fn finish_proton(
+        &mut self,
+        account_id: &str,
+        attempt: u32,
+        result: posto_core::Result<Login>,
+        store: impl FnOnce(&str, &ProtonSecret) -> posto_core::Result<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self.state.clone();
+        let draft = self.draft.clone();
+
+        self.sign_in.finish(
+            SignInTarget {
+                state: &state,
+                draft: &draft,
+                id: account_id,
+            },
+            attempt,
+            result,
+            store,
+            cx,
+        );
+        self.sync_proton_inputs(window, cx);
+        cx.notify();
     }
 
     /// Starts a Proton sign-in for `account` over the Tokio bridge.
@@ -1064,22 +1108,14 @@ impl GeneralPage {
             };
 
             let _ = this.update_in(cx, |page, window, cx| {
-                let state = page.state.clone();
-                let draft = page.draft.clone();
-
-                page.sign_in.finish(
-                    SignInTarget {
-                        state: &state,
-                        draft: &draft,
-                        id: &account_id,
-                    },
+                page.finish_proton(
+                    &account_id,
                     attempt,
                     result,
                     Secrets::set_proton,
+                    window,
                     cx,
                 );
-                page.sync_proton_inputs(window, cx);
-                cx.notify();
             });
         });
 

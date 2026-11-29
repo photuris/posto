@@ -93,7 +93,7 @@ fn rendered_with(
         store: Arc::new(Store::open_memory().unwrap()),
         clients: HashMap::new(),
         cfg: cfg.clone(),
-        ui_test: false,
+        ui_test: true,
         conn_rev: 0,
         config_error: Some("test: never write config.toml".into()),
     };
@@ -420,7 +420,7 @@ fn cancel_discards_a_running_google_sign_in(cx: &mut TestAppContext) {
         store: Arc::new(Store::open_memory().unwrap()),
         clients: HashMap::new(),
         cfg,
-        ui_test: false,
+        ui_test: true,
         conn_rev: 0,
         config_error: None,
     };
@@ -875,6 +875,14 @@ fn a_password_field_is_masked_and_cleared_after_a_refused_sign_in(cx: &mut TestA
         )
     });
 
+    assert!(
+        cx.read(|cx| pw_state.read(cx).presentation().is_masked()),
+        "password InputState must be visually masked"
+    );
+    assert!(
+        cx.read(|cx| mb_state.read(cx).presentation().is_masked()),
+        "mailbox password InputState must be visually masked"
+    );
     assert_eq!(cx.read(|cx| pw_state.read(cx).value().to_string()), "pw");
     assert_eq!(cx.read(|cx| mb_state.read(cx).value().to_string()), "mb");
 
@@ -941,6 +949,64 @@ fn a_password_field_is_masked_and_cleared_after_a_refused_sign_in(cx: &mut TestA
             Some("Enter the password".into()),
         )
     );
+
+    // Failure-then-retry: a failed login attempt keeps the mounted password and
+    // TOTP inputs connected so the user can type a fresh pair and retry.
+    cx.update_window(window, |_, window, cx| {
+        window.click("proton-password", cx);
+        window.input("pw2", cx);
+    })
+    .unwrap();
+    settle(cx, window);
+
+    let attempt = cx
+        .update_window(window, |_, window, cx| {
+            general
+                .update(cx, |page, cx| {
+                    page.prepare_proton(Some("v".into()), window, cx)
+                })
+                .expect("valid password and version must produce a login job")
+                .attempt
+        })
+        .unwrap();
+
+    cx.update_window(window, |_, window, cx| {
+        general.update(cx, |page, cx| {
+            page.finish_proton(
+                "pm",
+                attempt,
+                Err(Error::Auth),
+                |_, _| unreachable!("failed login must not store"),
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    settle(cx, window);
+
+    assert!(cx.read(|cx| general.read(cx).sign_in().open));
+    assert_eq!(cx.read(|cx| pw_state.read(cx).value().to_string()), "");
+
+    cx.update_window(window, |_, window, cx| {
+        window.click("proton-password", cx);
+        window.input("pw3", cx);
+        window.click("proton-totp", cx);
+        window.input("654321", cx);
+    })
+    .unwrap();
+    settle(cx, window);
+
+    assert_eq!(cx.read(|cx| pw_state.read(cx).value().to_string()), "pw3");
+    assert_eq!(value_of(cx, window, "proton-totp"), "654321");
+    assert_eq!(
+        cx.read(|cx| {
+            let s = general.read(cx).sign_in();
+
+            (s.password.clone(), s.totp.clone())
+        }),
+        ("pw3".to_string(), "654321".to_string())
+    );
 }
 
 #[gpui_kit::test]
@@ -956,7 +1022,7 @@ fn a_sign_in_browser_request_reaches_only_the_recorder(cx: &mut TestAppContext) 
         store: Arc::new(Store::open_memory().unwrap()),
         clients: HashMap::new(),
         cfg,
-        ui_test: false,
+        ui_test: true,
         conn_rev: 0,
         config_error: None,
     };
