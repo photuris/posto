@@ -48,9 +48,11 @@ Read `README.md` first. This file holds what the code does not say.
   view over every account. A group row has no disclosure control on purpose:
   a double click toggles its members (`AppState.expanded`), a click selects
   the merged view. Right-clicking a Trash or Spam row (group or single) offers
-  "Empty …", which runs `actions::empty_mailbox` per account (destroys what
-  the store lists there; `Confirm.on_accept` is an `Accept`, not only a key
-  action).
+  "Empty …": `AppState::empty_folder` captures the ids the store lists there
+  at confirmation and queues one job that runs `actions::apply` with
+  `Action::Destroy` on exactly those ids per account (`actions::empty_mailbox`
+  is the CLI's path; it lists at call time). `Confirm.on_accept` is an
+  `Accept`, not only a key action.
 - GUI shell follows the `gpui-desktop-apps` skill: one `Entity<AppState>`
   holds window state (`Shell` is the root view and observes it), search and
   the panel toggle sit in the sidebar's 44px head, Settings sits in its footer
