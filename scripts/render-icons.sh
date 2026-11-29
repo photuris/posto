@@ -32,9 +32,6 @@ done
 mkdir -p "$hicolor/scalable/apps"
 cp "$src/posto.svg" "$hicolor/scalable/apps/posto.svg"
 
-# Runtime window icon.
-render "$src/posto.svg" 256 crates/posto-gui/assets/icon-256.png
-
 # Contact sheet on white then on a dark panel. Not committed.
 if [[ -n "$preview" ]]; then
     tmp=$(mktemp -d)

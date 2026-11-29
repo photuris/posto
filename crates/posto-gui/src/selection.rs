@@ -6,25 +6,32 @@
 /// Which rows are selected, plus the range anchor and the focused row.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Selection {
+    /// Start row key of the current range selection.
     pub anchor: Option<String>,
+    /// Currently focused row key.
     pub focus: Option<String>,
-    /// In list order, no duplicates.
+    /// Selected row keys in list order, with no duplicates.
     pub ids: Vec<String>,
 }
 
 /// How a row click changes the selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Click {
+    /// Replaces the selection with the clicked row.
     Plain,
+    /// Adds or removes the clicked row without clearing the rest.
     Toggle,
+    /// Selects every row between the anchor and the clicked row.
     Range,
 }
 
+/// Index of `id` in `order`, if present.
 fn position(order: &[String], id: &str) -> Option<usize> {
     order.iter().position(|o| o == id)
 }
 
 impl Selection {
+    /// Collapses the selection, anchor and focus to `id`.
     fn only(&mut self, id: &str) {
         self.ids = vec![id.to_string()];
         self.anchor = Some(id.to_string());
@@ -146,14 +153,17 @@ impl Selection {
         }
     }
 
+    /// True when `id` is part of the selection.
     pub fn is_selected(&self, id: &str) -> bool {
         self.ids.iter().any(|s| s == id)
     }
 
+    /// Number of selected rows.
     pub fn len(&self) -> usize {
         self.ids.len()
     }
 
+    /// True when no row is selected.
     pub fn is_empty(&self) -> bool {
         self.ids.is_empty()
     }

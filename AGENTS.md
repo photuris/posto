@@ -38,24 +38,31 @@ Read `README.md` first. This file holds what the code does not say.
   (key `role:<role>` for the six roles, else `name:<lower-cased name>`;
   nesting ignored) and `Store::list_emails_in` lists a set of
   `(account, mailbox)` members as one page. The GUI's `Folder::Merged { key }`
-  resolves its members from `MAILBOXES` at query time. A group action targets
-  each account's *first* member, "has the label" means any member, removal
-  removes every member of that account; accounts without a member are
+  resolves its members from `AppState.mailboxes` at query time. A group action
+  targets each account's *first* member, "has the label" means any member,
+  removal removes every member of that account; accounts without a member are
   reported, never auto-created (`action_toast`). A reply records
   `Draft.reply_to_account_id`; `compose::send` marks the original answered
   only in that account, and the GUI's `finish_send` does it through the
   original account's connection when the sender differs. The Unsure row is one
   view over every account. A group row has no disclosure control on purpose:
-  a double click toggles its members (`EXPANDED`), a click selects the merged
-  view. Right-clicking a Trash or Spam row (group or single) offers
+  a double click toggles its members (`AppState.expanded`), a click selects
+  the merged view. Right-clicking a Trash or Spam row (group or single) offers
   "Empty …", which runs `actions::empty_mailbox` per account (destroys what
   the store lists there; `Confirm.on_accept` is an `Accept`, not only a key
   action).
-- GUI shell follows the `dioxus-desktop-apps` skill: search and the panel
-  toggle in the sidebar's 44px head, Settings in its footer and shown in the
-  main pane (not a modal), `Ctrl+B` (`Action::ToggleSidebar`), the sidebar
-  folds below sidebar + list + 360px. GUI state is still `GlobalSignal`
-  statics, which the skill lists as the rejected option.
+- GUI shell follows the `gpui-desktop-apps` skill: one `Entity<AppState>`
+  holds window state (`Shell` is the root view and observes it), search and
+  the panel toggle sit in the sidebar's 44px head, Settings sits in its footer
+  and renders in the main pane (not a modal), `Ctrl+B`
+  (`Action::ToggleSidebar`), and the sidebar folds below sidebar + list +
+  360px. Because the close chord is remappable, the shell draws every layer
+  (composer, pickers, confirmation, context menu) inside its own element tree
+  from `AppState` fields instead of `Root` dialogs. Async core and network
+  work runs through `bridge::Tokio` on a multi-thread Tokio runtime owned by
+  `run()`. Core `Keymap` chords translate into GPUI key bindings scoped by
+  contexts `Shell`, `Input`, `Modal` (`Confirm`, `ContextMenu`, `Picker`), and
+  `Composer`.
 
 - Classifier trays are config, not code: `classify::Tray` is a key of
   `[classify.trays]` or `spam`, validated with `Tray::parse_in`; Jev's
@@ -72,7 +79,7 @@ Read `README.md` first. This file holds what the code does not say.
   `list_triage` (one SQL rule: inbox, not trash/junk/draft, and flagged or
   classifier-owed and not answered; answered = `$answered` or a later
   same-thread email in that account's Sent, thread id non-empty). The GUI's
-  `Folder::Triage` and the `TRIAGE` count are recomputed wherever the
+  `Folder::Triage` and `AppState.triage` are recomputed wherever the
   Unsure counts are, plus after a reply without archive (`send_draft` ends
   in `settle_selection`). The list title shows the total, not the loaded
   page. The CLI's `--triage` covers enabled accounts unless `--account`
@@ -84,28 +91,29 @@ Read `README.md` first. This file holds what the code does not say.
   It then marks the ids stale (`sync_state` `<account>/stale/<id>`, so no
   schema change) **before** it mirrors rows and badge counts, and the
   GUI queues the `Pending`. Every server write in the GUI is a job on
-  one FIFO queue (`JOBS`, `drain_jobs`, `in_turn`): pushes, the sync
-  pass (sync, the reconcile after it, the classifier), send, permanent
-  delete, Empty Trash and the classify picker. A push job runs
-  `actions::push`. When no later push of that account is queued, it
-  then runs `actions::reconcile`, which refetches the stale ids
+  one FIFO queue (`AppState.jobs`, `AppState.draining`, `AppState.in_flight`,
+  `drain_jobs`, `in_turn`): pushes, the sync pass (sync, the reconcile after
+  it, the classifier), send, permanent delete, Empty Trash and the classify
+  picker. A push job runs `actions::push`. When no later push of that account
+  is queued, it then runs `actions::reconcile`, which refetches the stale ids
   (`Connection::fetch_emails`), writes the server's rows and counts
   (JMAP: the mailbox cursor is emptied to force a full `Mailbox/get`;
   Proton and Gmail recount locally; a local `$answered` is kept on
   Proton and Gmail, which ignore it), and clears the marks. The
   server's state undoes a refusal, not a local snapshot. `pending(id)`
-  is rechecked after every await; never clear a mark across an await
-  without that check. Rules:
+  is rechecked after every await (via `AppState.live`, with reconcile polls
+  serialised against foreground optimistic writes by `AppState.gate`); never
+  clear a mark across an await without that check. Rules:
   - code inside a job never awaits `in_turn` (it would wait for a job
     behind it);
-  - the worker never waits for `BUSY` (the report after a push is a
+  - the worker never waits for `AppState.busy` (the report after a push is a
     spawned task);
   - a server-first job captures its targets when it is queued (Empty
     Trash destroys the ids listed at confirmation, not the folder);
   - every job carries `conn_rev` and calls `same_rev` after each
     `get_client`;
   - `connect_with` takes the revision captured with its config snapshot;
-  - `reload_list` keeps only the newest load (`LIST_GEN`).
+  - `reload_list` keeps only the newest load (`AppState.list_gen`).
 
   Not covered: a push that has not run before quit is lost; the next
   reconcile shows the server's state.
@@ -201,10 +209,14 @@ Read `README.md` first. This file holds what the code does not say.
 - Never put the bearer token in an error, log, or debug output. The client
   redacts it from server-controlled text; keep it that way and never format
   deserialisation errors that can embed response bodies.
-- Email HTML reaches the GUI only through `html::sanitize` and a sandboxed
-  `iframe` `srcdoc`. Never `dangerous_inner_html` mail content. With
-  `allow_remote == false` every resource that is not `cid:` or `data:image/` is
-  dropped and `had_remote` is set.
+- Mail HTML reaches the GUI only through `html::sanitize` and
+  `TextView::html`. With `allow_remote == false`, `html::sanitize` drops every
+  resource that is not `cid:` or `data:image/` and sets `had_remote`. Every
+  mail `TextView` resolves images through `views::reader::mail_image_source`,
+  and both it and the remote image client (`bridge::MailImages`) pass only
+  bytes that `image::guess_format` recognises as png, jpeg, gif, webp, bmp or
+  ico: GPUI decodes anything else as SVG, and usvg, which also accepts
+  gzip-compressed SVG, reads local files named in an SVG `<image>`.
 - Tests never reach the network. A Proton test builds a `Session` against
   wiremock (`Session::for_tests`, resumed blob) and generates its own PGP
   keys; CLI tests validate `account login` inputs with an account that is
@@ -228,28 +240,25 @@ Read `README.md` first. This file holds what the code does not say.
 - The theme watcher's notify callback only sends on a channel; a worker thread
   owns the watcher and does the re-watching (calling `watch`/`unwatch` inside
   the callback deadlocks).
-- Mail links target the top frame (`html::sanitize` sets `target="_top"`,
-  the reader iframes allow `allow-top-navigation-by-user-activation`). The
-  webview's navigation handler (`main.rs`) then opens http(s)/mailto in the
-  browser and refuses every other top navigation except `about:`. A
-  `_blank` link inside the sandbox is silently dropped: Dioxus has no
-  new-window hook.
-- Dioxus 0.7: `iframe` has no typed `sandbox` attribute (use `"sandbox": ""`);
-  `document::Style` inserts once, so dynamic CSS goes in a plain `style {}`
-  element; create signals in the scope that uses them or the runtime logs
-  `copy_value_hoisted` warnings.
+- Mail links go through the `TextView` link handler: `http`, `https` and
+  `mailto` open with `cx.open_url` (in UI test mode, nothing opens and a toast
+  shows the URL), and every other scheme is refused. Composer Markdown preview
+  links do nothing.
+- GPUI key predicates: `>` binds looser than `||`, so bracket child
+  expressions (`(Shell || (Shell > Input))`).
 - Badges come from the stored mailbox counts. A local change moves them in
   the store (`set_mailbox_ids`, `set_keywords`, `delete_emails` call
   `count_email`) until the next sync replaces them; the GUI re-reads them
-  with `reload_mailboxes` and never patches `MAILBOXES` counts itself (a
-  later reload threw such patches away, and the classifier's moves were
+  with `reload_mailboxes` and never patches `AppState.mailboxes` counts itself
+  (a later reload threw such patches away, and the classifier's moves were
   never counted).
 - Unsure is unsure, uncorrected and, once applied, still labelled with
   `classify.unsure_mailbox` (`Store::unsure_email_ids`): taking the label
   off, in Posto or another client, settles a message without a correction.
-- A GUI test that applies an action needs `ui_test = true`: otherwise
-  `get_client` reads the real `secrets.toml` and connects the real account
-  behind the slug (`default` has one on this machine).
+- A GUI test that applies an action or opens Settings needs `ui_test = true`:
+  otherwise `get_client` or Settings reads the real `secrets.toml` (and
+  `get_client` connects the real account behind the slug; `default` has one
+  on this machine).
 - Unsubscribe is read once, at body fetch: each provider hands the raw
   `List-Unsubscribe`/`-Post` values to `unsubscribe::parse` (http links
   dropped), stored as `EmailBody.unsubscribe`. `unsubscribe::one_click` is
@@ -265,12 +274,12 @@ Read `README.md` first. This file holds what the code does not say.
   `asText` request broke every uncached Fastmail body and silently zeroed the
   classifier's `has_unsubscribe`; jmap_fake's
   `reject_text_list_unsubscribe` answers like Fastmail.
-- Dioxus `value` is volatile: every re-render of the component re-sends it,
-  and a value the input has not reported yet (a keystroke in flight) resets
-  it and moves the caret to the end. The composer's fields are uncontrolled
-  (`initial_value` from a `use_hook` snapshot; `oninput` still writes the
-  draft); never bind `value` on a field the user types into while other
-  signals re-render it.
+- GPUI Kit text fields: a one-line field is an `InputState` + `Input`
+  (forwarded via `views::input::observe_value`), and a multi-line field is a
+  `TextareaState` + `Textarea` (subscribed and observed so IME composing text
+  is kept). Never write a field from `AppState` on every notification; write
+  only for a replacement (clear, open, refused commit) or an unfocused refresh
+  via `ValueSync::set_value`.
 
 ## Checks before claiming done
 

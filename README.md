@@ -1,8 +1,6 @@
 # Posto
 
-A bespoke personal email client. Proof of concept: one or more Fastmail
-(JMAP), Proton Mail and Gmail accounts, with a Dioxus desktop GUI and a
-scriptable CLI over the same Rust core.
+A bespoke personal email client. Proof of concept: one or more Fastmail (JMAP), Proton Mail, and Gmail accounts, with a GPUI Kit desktop GUI and a scriptable CLI over the same Rust core.
 
 ## Layout
 
@@ -10,7 +8,7 @@ scriptable CLI over the same Rust core.
 |---|---|
 | `crates/posto-core` | All logic: config, secrets, SQLite store (WAL + FTS5), the provider seam (`provider::Connection`) with a JMAP client, a Proton back end (`proton-mail-api`) and a Gmail REST API back end, sync, actions, body fetch, compose/send, HTML sanitising, Markdown, Omarchy theme hints, keyboard shortcut map, UI fixtures. |
 | `crates/posto-cli` | `posto`, a noun-verb CLI. JSON on stdout, JSON errors on stderr, typed exit codes, no prompts. |
-| `crates/posto-gui` | `posto-gui`, a three-pane Dioxus 0.7 desktop app. |
+| `crates/posto-gui` | `posto-gui`, a three-pane GPUI Kit desktop app. |
 | `assets/icon` | The SVG icon masters. |
 | `packaging/` | Generated Linux icons, the launcher entry, and the Arch `PKGBUILD`. |
 | `scripts/render-icons.sh` | Renders the icons in `packaging/` from `assets/icon`. |
@@ -24,8 +22,7 @@ cargo run -p posto-gui            # the app
 cargo run -p posto-cli -- --help  # the CLI
 ```
 
-No `dx` CLI is needed. On Linux the GUI needs WebKitGTK 4.1 and a
-Wayland or X11 session.
+On Linux, the GUI needs a Vulkan or OpenGL driver and a Wayland or X11 session.
 
 ## First run
 
@@ -415,25 +412,23 @@ test).
 cd packaging/arch && makepkg -si
 ```
 
-This builds the latest commit on GitHub, not your local changes. It
-installs `posto-gui`, the `posto` CLI, the launcher entry, and the icons.
-Remove it with `sudo pacman -R posto-git`.
+This builds the latest commit on GitHub, not your local changes. It installs `posto-gui`, the `posto` CLI, the launcher entry, and the icons. The GUI needs a Vulkan or OpenGL driver and a Wayland or X11 session. The package pulls in the graphics, font, and windowing libraries it uses. Remove it with `sudo pacman -R posto-git`.
 
 ## Window decorations
 
-`[ui] decorations` in `config.toml` is `"auto"` (default), `"on"`, or
-`"off"`. Auto keeps the native title bar on macOS and Windows; on Linux
-it turns decorations off when the session looks like a tiling window
-manager (Hyprland, sway, i3, river, niri and friends, detected from
-`XDG_CURRENT_DESKTOP` or their sockets) and keeps them on for desktops
-like GNOME, KDE, and COSMIC.
+`[ui] decorations` in `config.toml` is `"auto"` (default), `"on"`, or `"off"`. Auto asks for server-side title bar decorations on macOS and Windows. On Linux, auto turns decorations off under tiling window managers such as Hyprland, sway, i3, river, and niri, detected from `XDG_CURRENT_DESKTOP` or their sockets. On desktops like GNOME, KDE, and COSMIC, auto asks for server-side decorations. Posto draws no title bar of its own, so compositors without server-side decorations show no title bar. The window sets its `app_id` to `posto` to match `posto.desktop`.
 
 ## Theming
 
-The GUI uses `color-scheme: light dark`, `light-dark()`, system colours
-and `system-ui`. On Omarchy it reads and watches
-`~/.local/state/omarchy/current/theme/colors.toml` and pushes the palette
-as CSS variables; elsewhere it falls back to the system scheme.
+The GUI applies a GPUI Kit theme built from Omarchy's `~/.local/state/omarchy/current/theme/colors.toml` and watches that file for live theme switches. Elsewhere, it follows the system light or dark appearance using the kit's default theme and system fonts.
+
+## Mail rendering
+
+The reader draws HTML structure (paragraphs, headings, lists, tables, links, emphasis, images, blockquotes, and code) with GPUI Kit. It ignores sender CSS, colors, fonts, and backgrounds, so message text follows the app theme in both normal mode and serif reader mode.
+
+Remote images load only after you allow them ("Load Remote Content", a trusted sender, or the `always` policy). The reader decodes raster images only and never decodes SVG from mail. The reader does not show inline `cid:` images.
+
+Link clicks open `http`, `https`, and `mailto` URLs in your browser and refuse every other scheme.
 
 ## Not in this proof of concept
 

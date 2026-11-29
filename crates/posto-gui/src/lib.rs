@@ -1,4 +1,4 @@
-//! `posto-gpui`: GPUI Kit desktop client over `posto_core`.
+//! `posto-gui`: GPUI Kit desktop client over `posto_core`.
 
 pub mod app;
 pub mod bridge;

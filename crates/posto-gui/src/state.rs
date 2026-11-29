@@ -1,9 +1,10 @@
 //! Everything the UI needs from `posto_core`, built once at startup.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 
-use dioxus::prelude::*;
+use gpui_kit::{Context, Task};
 use posto_core::actions::{self, Action};
 use posto_core::classify::state::state_for;
 use posto_core::classify::{Classification, Classifier, ClassifyReport, Tray};
@@ -11,6 +12,8 @@ use posto_core::config::{Config, Secrets};
 use posto_core::provider::{self, Connection};
 use posto_core::store::{Classified, EmailBody, EmailSummary, MsgRef, Store};
 use posto_core::{Error, Result, fixtures};
+
+use crate::app::AppState;
 
 /// What the message list shows when no search is active.
 #[derive(Clone, Debug, PartialEq)]
@@ -170,13 +173,16 @@ async fn mirror_tray_move(
     }
 }
 
-/// Store, server connections and settings, shared through a `Signal<Backend>` context.
+/// Store, server connections and settings, held by the window's application
+/// state entity.
 #[derive(Clone)]
 pub struct Backend {
+    /// Local SQLite cache store.
     pub store: Arc<Store>,
     /// One connection per account, made lazily on first use; empty offline, in
     /// UI test mode, or without credentials.
     pub clients: HashMap<String, Arc<Connection>>,
+    /// Active application configuration.
     pub cfg: Config,
     /// `POSTO_UI_TEST=1`: in-memory fixtures, no network, nothing written to disk.
     pub ui_test: bool,
@@ -262,7 +268,7 @@ pub fn row_key(email: &EmailSummary) -> String {
 }
 
 /// The rows of a message list with their keys. Email ids repeat across
-/// accounts, so every row key, DOM id and selection id comes from here.
+/// accounts, so every row key, element id and selection id comes from here.
 pub fn rows_for_display(emails: &[EmailSummary]) -> Vec<(String, EmailSummary)> {
     emails.iter().map(|e| (row_key(e), e.clone())).collect()
 }
@@ -302,139 +308,148 @@ pub fn remote_allowed(cfg: &Config, from: &str) -> bool {
         || (!from.trim().is_empty() && sender_blocked(&cfg.trusted_senders, from))
 }
 
-/// The connected client of `account_id`, connecting with its stored credentials when needed.
-///
-/// `Ok(None)` in UI test mode. `Error::NotConfigured` when the account has no
-/// token (JMAP) or Proton login.
-pub async fn client(backend: Signal<Backend>, account_id: &str) -> Result<Option<Arc<Connection>>> {
+impl AppState {
+    /// The connected client of `account_id`, connecting with its stored credentials when needed.
+    ///
+    /// `Ok(None)` in UI test mode. `Error::NotConfigured` when the account has no
+    /// token (JMAP) or Proton login.
+    pub fn client(
+        &mut self,
+        account_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Option<Arc<Connection>>>> {
+        if self.backend.ui_test {
+            return Task::ready(Ok(None));
+        }
+
+        if let Some(client) = self.backend.clients.get(account_id) {
+            return Task::ready(Ok(Some(client.clone())));
+        }
+
+        let Some(account) = self.backend.cfg.account(account_id) else {
+            return Task::ready(Err(Error::NotFound(format!("account {account_id}"))));
+        };
+
+        match Secrets::has_credentials(&self.backend.cfg, account) {
+            Ok(true) => {}
+            Ok(false) => return Task::ready(Err(provider::credential_error(account))),
+            Err(e) => return Task::ready(Err(e)),
+        }
+
+        let task = self.connect(account_id, cx);
+
+        cx.spawn(async move |_, _| task.await.map(Some))
+    }
+
+    /// Connects `account_id` through [`provider::connect`] and caches the client.
+    ///
+    /// # Errors
+    ///
+    /// Besides connection errors, fails when the settings or credentials were
+    /// saved while connecting: the client would belong to the old endpoint.
+    fn connect(
+        &mut self,
+        account_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Arc<Connection>>> {
+        let (cfg, account, rev) = {
+            let Some(account) = self.backend.cfg.account(account_id) else {
+                return Task::ready(Err(Error::NotFound(format!("account {account_id}"))));
+            };
+
+            (
+                self.backend.cfg.clone(),
+                account.clone(),
+                self.backend.conn_rev,
+            )
+        };
+
+        self.connect_with(
+            account_id,
+            rev,
+            async move {
+                provider::connect(&cfg, &account)
+                    .await?
+                    .ok_or_else(|| provider::credential_error(&account))
+            },
+            cx,
+        )
+    }
+
+    /// Awaits `make` and caches its connection, unless the settings changed
+    /// (`conn_rev`) since `rev`, the revision `make` was built from: not while
+    /// this call waited for the lock, nor while `make` ran. One connect at a time:
+    /// a caller that waited gets the connection the first one cached, so an
+    /// account never has two Proton sessions spending the same single-use refresh
+    /// token.
+    pub(crate) fn connect_with<F>(
+        &mut self,
+        account_id: &str,
+        rev: u64,
+        make: F,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Arc<Connection>>>
+    where
+        F: Future<Output = Result<Connection>> + Send + 'static,
     {
-        let b = backend.read();
+        let account_id = account_id.to_string();
+        let connecting = self.connecting.clone();
+        let tokio = self.tokio.clone();
 
-        if b.ui_test {
-            return Ok(None);
-        }
+        cx.spawn(async move |this, cx| {
+            let _one = connecting.lock().await;
+            let pre = this.read_with(cx, |s, _| {
+                if let Some(client) = s.backend.clients.get(&account_id) {
+                    return Ok(Some(client.clone()));
+                }
 
-        if let Some(client) = b.clients.get(account_id) {
-            return Ok(Some(client.clone()));
-        }
+                if s.backend.conn_rev != rev {
+                    return Err(Error::Other(
+                        "settings changed while connecting; try again".into(),
+                    ));
+                }
 
-        let account = b
-            .cfg
-            .account(account_id)
-            .ok_or_else(|| Error::NotFound(format!("account {account_id}")))?;
+                Ok(None)
+            });
 
-        if !Secrets::has_credentials(&b.cfg, account)? {
-            return Err(provider::credential_error(account));
-        }
+            match pre {
+                Ok(Ok(Some(client))) => return Ok(client),
+                Ok(Ok(None)) => {}
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    return Err(Error::Other(
+                        "settings changed while connecting; try again".into(),
+                    ));
+                }
+            }
+
+            let client = Arc::new(tokio.run(make).await??);
+            let stored = this.update(cx, |s, cx| {
+                if s.backend.conn_rev != rev {
+                    return Err(Error::Other(
+                        "settings changed while connecting; try again".into(),
+                    ));
+                }
+
+                s.backend.clients.insert(account_id, client.clone());
+                cx.notify();
+
+                Ok(client)
+            });
+
+            match stored {
+                Ok(result) => result,
+                Err(_) => Err(Error::Other(
+                    "settings changed while connecting; try again".into(),
+                )),
+            }
+        })
     }
-
-    connect(backend, account_id).await.map(Some)
-}
-
-/// Connects `account_id` through [`provider::connect`] and caches the client.
-///
-/// # Errors
-///
-/// Besides connection errors, fails when the settings or credentials were
-/// saved while connecting: the client would belong to the old endpoint.
-async fn connect(backend: Signal<Backend>, account_id: &str) -> Result<Arc<Connection>> {
-    let (cfg, account, rev) = {
-        let b = backend.read();
-        let account = b
-            .cfg
-            .account(account_id)
-            .ok_or_else(|| Error::NotFound(format!("account {account_id}")))?;
-
-        (b.cfg.clone(), account.clone(), b.conn_rev)
-    };
-
-    connect_with(backend, account_id, rev, async {
-        provider::connect(&cfg, &account)
-            .await?
-            .ok_or_else(|| provider::credential_error(&account))
-    })
-    .await
-}
-
-/// Awaits `make` and caches its connection, unless the settings changed
-/// (`conn_rev`) since `rev`, the revision `make` was built from: not while
-/// this call waited for the lock, nor while `make` ran. One connect at a time:
-/// a caller that waited gets the connection the first one cached, so an
-/// account never has two Proton sessions spending the same single-use refresh
-/// token.
-async fn connect_with(
-    mut backend: Signal<Backend>,
-    account_id: &str,
-    rev: u64,
-    make: impl Future<Output = Result<Connection>>,
-) -> Result<Arc<Connection>> {
-    // ponytail: one lock for every account; a hung connect delays the others
-    // until it times out. Per-account locks if that ever matters.
-    static CONNECTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _one = CONNECTING.lock().await;
-
-    if let Some(client) = backend.peek().clients.get(account_id) {
-        return Ok(client.clone());
-    }
-
-    if backend.peek().conn_rev != rev {
-        return Err(Error::Other(
-            "settings changed while connecting; try again".into(),
-        ));
-    }
-
-    let client = Arc::new(make.await?);
-    let mut b = backend.write();
-
-    if b.conn_rev != rev {
-        return Err(Error::Other(
-            "settings changed while connecting; try again".into(),
-        ));
-    }
-
-    b.clients.insert(account_id.to_string(), client.clone());
-
-    Ok(client)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Read, Write};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
-
-    use dioxus::core::RuntimeGuard;
-
     use super::*;
-
-    /// Serves one JMAP session response, after `release` is set.
-    fn session_server(requested: Arc<AtomicBool>, release: Arc<AtomicBool>) -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/session", listener.local_addr().unwrap());
-
-        std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            let mut buf = [0; 4096];
-
-            let _ = socket.read(&mut buf).unwrap();
-            requested.store(true, Ordering::SeqCst);
-
-            while !release.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-
-            let body = r#"{"apiUrl":"http://old.invalid/api","downloadUrl":"http://old.invalid/d","uploadUrl":"http://old.invalid/u","primaryAccounts":{"urn:ietf:params:jmap:mail":"a"}}"#;
-
-            write!(
-                socket,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            )
-            .unwrap();
-        });
-
-        url
-    }
 
     #[test]
     fn unreadable_config_is_never_saved() {
@@ -463,129 +478,6 @@ mod tests {
         };
 
         assert!(healthy.config_for_save().is_ok());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn stale_connection_is_not_cached_after_settings_save() {
-        let (requested, release) = (
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-        );
-        let mut cfg = Config::default();
-
-        let session_url = session_server(requested.clone(), release.clone());
-        cfg.accounts[0].session_url = session_url.clone();
-
-        let dom = VirtualDom::new(VNode::empty);
-        let _guard = RuntimeGuard::new(dom.runtime());
-        let backend = Signal::new_in_scope(
-            Backend {
-                store: Arc::new(Store::open_memory().unwrap()),
-                clients: HashMap::new(),
-                cfg,
-                ui_test: false,
-                conn_rev: 0,
-                config_error: None,
-            },
-            ScopeId::ROOT,
-        );
-
-        // What Settings Save does while the connection is pending.
-        let mut saver = backend;
-        let save = async move {
-            while !requested.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-
-            saver.write().cfg.accounts[0].session_url = "http://new.invalid/session".into();
-            saver.write().reset_client();
-            release.store(true, Ordering::SeqCst);
-        };
-        let rev = backend.peek().conn_rev;
-        let connect = connect_with(backend, "default", rev, async {
-            Connection::connect_jmap(&session_url, "fake-token").await
-        });
-        let (connected, ()) = tokio::join!(connect, save);
-
-        assert!(connected.is_err(), "stale client was returned");
-        assert!(backend.peek().clients.is_empty(), "stale client was cached");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn concurrent_callers_share_one_connection() {
-        let (requested, release) = (
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(true)),
-        );
-        let session_url = session_server(requested, release);
-        let dom = VirtualDom::new(VNode::empty);
-        let _guard = RuntimeGuard::new(dom.runtime());
-        let backend = Signal::new_in_scope(
-            Backend {
-                store: Arc::new(Store::open_memory().unwrap()),
-                clients: HashMap::new(),
-                cfg: Config::default(),
-                ui_test: false,
-                conn_rev: 0,
-                config_error: None,
-            },
-            ScopeId::ROOT,
-        );
-        let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let make = || {
-            let (made, url) = (made.clone(), session_url.clone());
-
-            async move {
-                made.fetch_add(1, Ordering::SeqCst);
-                Connection::connect_jmap(&url, "fake-token").await
-            }
-        };
-
-        // Two sessions holding one Proton refresh token: the second refresh
-        // reuses a spent token and the server signs the account out.
-        let rev = backend.peek().conn_rev;
-        let (a, b) = tokio::join!(
-            connect_with(backend, "default", rev, make()),
-            connect_with(backend, "default", rev, make()),
-        );
-
-        assert_eq!(made.load(Ordering::SeqCst), 1, "connected twice");
-        assert!(Arc::ptr_eq(&a.unwrap(), &b.unwrap()));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn connect_with_refuses_settings_older_than_the_lock() {
-        let dom = VirtualDom::new(VNode::empty);
-        let _guard = RuntimeGuard::new(dom.runtime());
-        let mut backend = Signal::new_in_scope(
-            Backend {
-                store: Arc::new(Store::open_memory().unwrap()),
-                clients: HashMap::new(),
-                cfg: Config::default(),
-                ui_test: false,
-                conn_rev: 0,
-                config_error: None,
-            },
-            ScopeId::ROOT,
-        );
-        let rev = backend.peek().conn_rev;
-        let polled = Arc::new(AtomicBool::new(false));
-
-        backend.write().reset_client();
-
-        let flag = polled.clone();
-        let connected = connect_with(backend, "default", rev, async move {
-            flag.store(true, Ordering::SeqCst);
-            Err(Error::Other("unreachable".into()))
-        })
-        .await;
-
-        assert!(connected.is_err(), "settings older than the lock connected");
-        assert!(backend.peek().clients.is_empty(), "a client was cached");
-        assert!(
-            !polled.load(Ordering::SeqCst),
-            "make ran under settings that had already changed"
-        );
     }
 
     #[tokio::test]

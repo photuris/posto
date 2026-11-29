@@ -9,4 +9,4 @@ Terminal=false
 Categories=Network;Email;Office;
 Keywords=mail;email;jmap;fastmail;proton;
 MimeType=x-scheme-handler/mailto;
-StartupWMClass=posto-gui
+StartupWMClass=posto
