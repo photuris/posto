@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,8 +14,9 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Action as GpuiAction, App, AppContext as _, AsyncApp, Context, Entity, FocusHandle, Global,
-    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, ScrollHandle,
-    Styled as _, Subscription, Task, TestSupportExt as _, WeakEntity, Window, div, px,
+    InteractiveElement as _, IntoElement, KeyBinding, KeyBindingContextPredicate,
+    ParentElement as _, Render, ScrollHandle, Styled as _, Subscription, Task, TestSupportExt as _,
+    WeakEntity, Window, div, px,
 };
 use posto_core::classify::{self, Classifier, ClassifyReport, JEV_BASE_URL, JevClient, Tray};
 use posto_core::config::{Account, Config, Secrets};
@@ -92,6 +94,61 @@ pub fn gpui_action(action: Action) -> Box<dyn GpuiAction> {
         Action::DeleteConfirmed => Box::new(DeleteConfirmed),
         Action::ToggleSidebar => Box::new(ToggleSidebar),
     }
+}
+
+/// Context predicate for chords that stay active inside text inputs (escape
+/// and ctrl+enter) as well as directly under the shell, while staying blocked
+/// by confirmations and context menus.
+const SHELL_OR_INPUT_PREDICATE: &str = "(Shell || (Shell > Input)) && !Confirm && !ContextMenu";
+
+/// Loads `keymap` into GPUI [`KeyBinding`]s for the host OS of `cx`, ensuring
+/// text-field chords match both directly in `Shell` and inside `Shell > Input`.
+pub fn keymap_bindings(keymap: &Keymap, cx: &App) -> Vec<KeyBinding> {
+    let os = if cx.platform_info().is_mac() {
+        crate::keymap::Os::Mac
+    } else {
+        crate::keymap::Os::Other
+    };
+    let mut out = Vec::new();
+
+    for planned in crate::keymap::plan(keymap, os) {
+        let predicate_src = if planned.predicate == crate::keymap::SPECIAL {
+            SHELL_OR_INPUT_PREDICATE
+        } else {
+            planned.predicate
+        };
+        let predicate = match KeyBindingContextPredicate::parse(predicate_src) {
+            Ok(predicate) => Rc::new(predicate),
+            Err(e) => {
+                tracing::error!(
+                    predicate = predicate_src,
+                    error = %e,
+                    "invalid key binding context predicate"
+                );
+                continue;
+            }
+        };
+
+        match KeyBinding::load(
+            &planned.keystroke,
+            planned.action.boxed(),
+            Some(predicate),
+            false,
+            None,
+            cx,
+        ) {
+            Ok(binding) => out.push(binding),
+            Err(e) => {
+                tracing::warn!(
+                    chord = %planned.keystroke,
+                    error = %e,
+                    "ignoring unsupported key binding"
+                );
+            }
+        }
+    }
+
+    out
 }
 
 /// Snapshot of GPUI Kit's default key bindings captured immediately after
@@ -753,6 +810,11 @@ pub struct AppState {
     pub from_menu: bool,
     /// Whether Settings is shown in the main pane.
     pub show_settings: bool,
+    /// Counter incremented on every [`Self::open_settings`] call so each
+    /// opening mounts a fresh Settings view entity.
+    pub settings_openings: u64,
+    /// Injected browser launcher used by Google sign-in; tests replace it with a recorder.
+    pub browser_opener: Arc<dyn Fn(&str) + std::marker::Send + std::marker::Sync>,
     /// Whether the move picker is open.
     pub show_move_picker: bool,
     /// True while the label picker is open.
@@ -853,6 +915,8 @@ impl AppState {
             composer_cc: String::new(),
             from_menu: false,
             show_settings: false,
+            settings_openings: 0,
+            browser_opener: Arc::new(crate::views::settings::general::open_browser),
             show_move_picker: false,
             show_label_picker: false,
             show_classify_picker: false,
@@ -1201,6 +1265,7 @@ impl AppState {
     /// Opens Settings in the main pane.
     pub fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.show_settings = true;
+        self.settings_openings += 1;
         cx.notify();
     }
 
@@ -3764,7 +3829,7 @@ impl AppState {
             .try_global::<KitBindings>()
             .map(|kb| kb.0.clone())
             .unwrap_or_default();
-        let app_bindings = crate::keymap::bindings(&self.keymap, cx);
+        let app_bindings = keymap_bindings(&self.keymap, cx);
 
         cx.clear_key_bindings();
         cx.bind_keys(kit_bindings);
@@ -3828,6 +3893,10 @@ pub struct Shell {
     sidebar: Option<Entity<crate::views::sidebar::SidebarView>>,
     /// Message reader pane entity.
     reader: Entity<crate::views::reader::ReaderView>,
+    /// Settings view entity, present only while `show_settings` is true.
+    settings: Option<Entity<crate::views::settings::Settings>>,
+    /// Opening counter value that `settings` was built for.
+    settings_opening: Option<u64>,
     /// Modal composer entity, present while `composer` is `Some`.
     composer: Option<Entity<crate::views::composer::Composer>>,
     /// Opening counter value that `composer` was built for.
@@ -3937,6 +4006,8 @@ impl Shell {
             focus,
             sidebar,
             reader,
+            settings: None,
+            settings_opening: None,
             composer: None,
             composer_opening: None,
             move_picker: None,
@@ -3956,6 +4027,12 @@ impl Shell {
     /// Returns the central [`AppState`] entity owned by this shell.
     pub fn state(&self) -> &Entity<AppState> {
         &self.state
+    }
+
+    /// Returns the mounted Settings view entity when Settings is open.
+    #[cfg(test)]
+    pub fn settings(&self) -> Option<Entity<crate::views::settings::Settings>> {
+        self.settings.clone()
     }
 
     /// Forwards the current logical window width to [`AppState::set_window_width`]
@@ -4089,6 +4166,7 @@ impl Render for Shell {
         let (
             sidebar_open,
             show_settings,
+            settings_openings,
             sidebar_width,
             list_width,
             config_error,
@@ -4107,6 +4185,7 @@ impl Render for Shell {
             (
                 s.sidebar_open,
                 s.show_settings,
+                s.settings_openings,
                 s.sidebar_width,
                 s.list_width,
                 s.backend.config_error.clone(),
@@ -4131,6 +4210,19 @@ impl Render for Shell {
             }
         } else {
             self.sidebar = None;
+        }
+
+        if show_settings {
+            if self.settings.is_none() || self.settings_opening != Some(settings_openings) {
+                let state = self.state.clone();
+
+                self.settings =
+                    Some(cx.new(|cx| crate::views::settings::Settings::new(state, window, cx)));
+                self.settings_opening = Some(settings_openings);
+            }
+        } else {
+            self.settings = None;
+            self.settings_opening = None;
         }
 
         if has_composer {
@@ -4277,31 +4369,10 @@ impl Render for Shell {
         }
 
         let state_for_banner = self.state.clone();
-        let state_for_settings_toggle = self.state.clone();
         let state_for_sidebar_resize = self.state.clone();
         let sidebar_view = self.sidebar.clone();
-        let main_pane = if show_settings {
-            v_flex()
-                .id("settings")
-                .test_support()
-                .size_full()
-                .overflow_hidden()
-                .bg(cx.theme().background)
-                .when(!sidebar_open, |this| {
-                    this.child(
-                        h_flex()
-                            .flex_none()
-                            .h(px(crate::views::HEAD))
-                            .px(px(8.0))
-                            .items_center()
-                            .border_b_1()
-                            .border_color(cx.theme().border)
-                            .child(crate::views::sidebar::sidebar_open_button(
-                                state_for_settings_toggle,
-                            )),
-                    )
-                })
-                .into_any_element()
+        let main_pane = if let Some(settings) = self.settings.clone() {
+            settings.into_any_element()
         } else {
             let state_for_list_resize = self.state.clone();
             let list_view =
@@ -4443,8 +4514,12 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
                 this.state.update(cx, |s, cx| {
-                    s.show_settings = !s.show_settings;
-                    cx.notify();
+                    if s.show_settings {
+                        s.show_settings = false;
+                        s.focus_root(cx);
+                    } else {
+                        s.open_settings(cx);
+                    }
                 });
             }))
             .when_some(config_error, |this, err| {

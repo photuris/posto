@@ -86,7 +86,7 @@ pub fn run() {
 
             let keymap =
                 Keymap::from_config(&backend.cfg.shortcuts).unwrap_or_else(|_| Keymap::defaults());
-            cx.bind_keys(keymap::bindings(&keymap, cx));
+            cx.bind_keys(app::keymap_bindings(&keymap, cx));
             cx.bind_keys(views::layer_bindings());
 
             let menus = menu::build();

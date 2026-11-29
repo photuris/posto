@@ -7,6 +7,7 @@ pub mod input;
 pub mod message_list;
 pub mod pickers;
 pub mod reader;
+pub mod settings;
 pub mod sidebar;
 pub mod text;
 pub mod toolbar;

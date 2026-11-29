@@ -2,6 +2,7 @@
 
 mod composer;
 mod reader;
+mod settings;
 mod shell;
 mod state;
 
@@ -27,9 +28,8 @@ use posto_core::config::Config;
 use posto_core::shortcuts::Keymap;
 use posto_core::store::Store;
 
-use crate::app::{AppState, KitBindings, Shell};
+use crate::app::{AppState, KitBindings, Shell, keymap_bindings};
 use crate::bridge::{Panicked, Tokio};
-use crate::keymap;
 use crate::state::Backend;
 use crate::views;
 
@@ -98,7 +98,7 @@ pub(crate) fn setup_with_theme_path(
 
         cx.clear_key_bindings();
         cx.bind_keys(kit_bindings);
-        cx.bind_keys(keymap::bindings(&keymap, cx));
+        cx.bind_keys(keymap_bindings(&keymap, cx));
         cx.bind_keys(views::layer_bindings());
 
         let bounds = Bounds {
@@ -114,7 +114,12 @@ pub(crate) fn setup_with_theme_path(
             cx,
             |window, cx| {
                 let state = cx.new(|_| {
-                    AppState::new(backend, Tokio::new(runtime().handle().clone()), theme_path)
+                    let mut app =
+                        AppState::new(backend, Tokio::new(runtime().handle().clone()), theme_path);
+
+                    // No test may spawn the real browser opener.
+                    app.browser_opener = Arc::new(|_| {});
+                    app
                 });
                 state_slot = Some(state.clone());
                 cx.new(|cx| Shell::new(state, false, window, cx))
