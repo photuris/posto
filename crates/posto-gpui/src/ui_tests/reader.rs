@@ -1,16 +1,24 @@
 //! Headless UI tests for the reader pane, remote-content consent and image
 //! loading, confirmation modal, pickers, and context menu.
 
+#[cfg(unix)]
 use std::fs::OpenOptions;
+#[cfg(unix)]
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::Arc;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use gpui_kit::http_client::http::HeaderValue;
-use gpui_kit::http_client::{AsyncBody, HttpClient as _, Method, Request, Response, Url};
+use gpui_kit::http_client::{AsyncBody, HttpClient as _, Method, Request};
+#[cfg(unix)]
+use gpui_kit::http_client::{Response, Url};
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, MouseButton, TestAppContext, point, px};
 use posto_core::config::Config;
@@ -32,6 +40,17 @@ const PNG_1X1: &[u8] = &[
     0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
     0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
     0x42, 0x60, 0x82,
+];
+
+/// Gzip-compressed `<svg>` document referencing a local path, used to verify
+/// that compressed SVGs disguised as raster images are refused.
+const GZIP_SVG: &[u8] = &[
+    0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xFF, 0x15, 0xCA, 0xC1, 0x0D, 0x80, 0x20,
+    0x0C, 0x00, 0xC0, 0x55, 0x4C, 0x07, 0xA0, 0x44, 0x7F, 0x06, 0xD8, 0xC5, 0x47, 0x2D, 0x24, 0x50,
+    0x09, 0x34, 0xD6, 0xF1, 0xD5, 0x7B, 0x5F, 0x98, 0x37, 0x2F, 0x4F, 0xAB, 0x32, 0x23, 0x64, 0xD5,
+    0xBE, 0x23, 0x9A, 0x99, 0xB3, 0xCD, 0x5D, 0x83, 0x71, 0xF5, 0xDE, 0xE3, 0x37, 0x20, 0x85, 0xD2,
+    0x0E, 0xA6, 0x25, 0x0F, 0x3A, 0x23, 0xA0, 0xB6, 0x8E, 0x93, 0x44, 0x8B, 0x50, 0x75, 0x5D, 0x18,
+    0x30, 0x85, 0xFF, 0xA5, 0x17, 0x9C, 0x80, 0xF2, 0x82, 0x4F, 0x00, 0x00, 0x00,
 ];
 
 /// Builds a minimal [`EmailBody`] with optional plain text and HTML parts.
@@ -445,7 +464,7 @@ fn mail_images_fetch_only_get_over_http() {
             .respond_with(
                 ResponseTemplate::new(200)
                     .insert_header("content-type", "image/png")
-                    .set_body_bytes(b"PNG".to_vec()),
+                    .set_body_bytes(PNG_1X1.to_vec()),
             )
             .mount(&server)
             .await;
@@ -465,7 +484,7 @@ fn mail_images_fetch_only_get_over_http() {
             .respond_with(
                 ResponseTemplate::new(200)
                     .insert_header("content-type", "image/svg+xml; charset=utf-8")
-                    .set_body_bytes(b"PNG".to_vec()),
+                    .set_body_bytes(PNG_1X1.to_vec()),
             )
             .mount(&server)
             .await;
@@ -476,6 +495,26 @@ fn mail_images_fetch_only_get_over_http() {
                 ResponseTemplate::new(200)
                     .insert_header("content-type", "image/png")
                     .set_body_bytes(b"  <svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".to_vec()),
+            )
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/gzip.png"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(GZIP_SVG.to_vec()),
+            )
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/random.png"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(b"not-an-image-at-all-0123456789".to_vec()),
             )
             .mount(&server)
             .await;
@@ -503,7 +542,7 @@ fn mail_images_fetch_only_get_over_http() {
                 .and_then(|v| v.to_str().ok()),
             Some("image/png")
         );
-        assert_eq!(body, b"PNG");
+        assert_eq!(body, PNG_1X1);
 
         let received = server.received_requests().await.unwrap();
 
@@ -564,6 +603,30 @@ fn mail_images_fetch_only_get_over_http() {
             "image/svg+xml Content-Type must be refused"
         );
 
+        let gzip_url = format!("{}/gzip.png", server.uri());
+        let gzip_req = Request::builder()
+            .method(Method::GET)
+            .uri(&gzip_url)
+            .body(AsyncBody::empty())
+            .unwrap();
+
+        assert!(
+            client.send(gzip_req).await.is_err(),
+            "gzip-compressed SVG served as image/png must be refused"
+        );
+
+        let random_url = format!("{}/random.png", server.uri());
+        let random_req = Request::builder()
+            .method(Method::GET)
+            .uri(&random_url)
+            .body(AsyncBody::empty())
+            .unwrap();
+
+        assert!(
+            client.send(random_req).await.is_err(),
+            "non-image bytes served as image/png must be refused"
+        );
+
         let disguised_url = format!("{}/disguised.png", server.uri());
         let disguised_req = Request::builder()
             .method(Method::GET)
@@ -589,8 +652,10 @@ fn mail_images_fetch_only_get_over_http() {
 
 /// Counting [`gpui_kit::http_client::HttpClient`] that refuses every request
 /// and records how many reached it.
+#[cfg(unix)]
 struct CountingRefusingClient(Arc<AtomicUsize>);
 
+#[cfg(unix)]
 impl gpui_kit::http_client::HttpClient for CountingRefusingClient {
     fn user_agent(&self) -> Option<&HeaderValue> {
         None
@@ -612,6 +677,7 @@ impl gpui_kit::http_client::HttpClient for CountingRefusingClient {
     }
 }
 
+#[cfg(unix)]
 #[gpui_kit::test]
 fn an_svg_mail_image_opens_no_local_file(cx: &mut TestAppContext) {
     cx.executor().allow_parking();

@@ -69,14 +69,7 @@ fn decode_raster_data_url(rest: &str) -> Option<(ImageFormat, Vec<u8>)> {
     } else {
         percent_encoding::percent_decode_str(payload).collect()
     };
-    let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-
-    if bytes.is_empty()
-        || trimmed
-            .iter()
-            .find(|b| !b.is_ascii_whitespace())
-            .is_some_and(|&b| b == b'<')
-    {
+    if !crate::bridge::is_allowed_raster_image(&bytes) {
         return None;
     }
 
@@ -1096,6 +1089,8 @@ mod tests {
             "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
             "data:image/svg+xml,%3Csvg%3E%3C/svg%3E",
             "DATA:IMAGE/SVG+XML;charset=utf-8,%3Csvg%3E%3C/svg%3E",
+            "data:image/png;base64,H4sIAAAAAAAC/xXKwQ2AIAwAwFVMB6BEfwbYxUctJFAJNNbx1XtfmDcvT6syI2TVviOambPNXYNx9d7jNyCF0g6mJQ86I6C2jpNEi1B1XRgwhf+lF5yA8oJPAAAA",
+            "data:image/png;base64,bm90LWFuLWltYWdl",
             "file:///tmp/x.png",
             "cid:a",
             "",

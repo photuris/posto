@@ -216,14 +216,18 @@ fn is_svg_content_type(value: &str) -> bool {
         .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("image/svg+xml"))
 }
 
-/// True when `bytes` begins with `<` after an optional UTF-8 BOM and ASCII
-/// whitespace, indicating XML or SVG content.
-fn looks_like_xml(bytes: &[u8]) -> bool {
-    let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-
-    body.iter()
-        .find(|b| !b.is_ascii_whitespace())
-        .is_some_and(|&b| b == b'<')
+/// True when `bytes` starts with the signature of an allowed raster image
+/// format (PNG, JPEG, GIF, WebP, BMP, or ICO).
+pub fn is_allowed_raster_image(bytes: &[u8]) -> bool {
+    matches!(
+        image::guess_format(bytes),
+        Ok(image::ImageFormat::Png
+            | image::ImageFormat::Jpeg
+            | image::ImageFormat::Gif
+            | image::ImageFormat::WebP
+            | image::ImageFormat::Bmp
+            | image::ImageFormat::Ico)
+    )
 }
 
 /// GPUI [`HttpClient`] for remote mail images, executing `reqwest` on [`Tokio`].
@@ -333,8 +337,8 @@ impl HttpClient for MailImages {
                         bytes.extend_from_slice(&chunk);
                     }
 
-                    if looks_like_xml(&bytes) {
-                        return Err(anyhow::anyhow!("SVG mail images are not allowed"));
+                    if !is_allowed_raster_image(&bytes) {
+                        return Err(anyhow::anyhow!("unsupported mail image format"));
                     }
 
                     let mut builder = Response::builder().status(status);
