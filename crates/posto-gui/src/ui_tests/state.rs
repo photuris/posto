@@ -3064,3 +3064,89 @@ fn prefetch_caches_next_body_and_guards_stale_commit(cx: &mut TestAppContext) {
 
     server_handle.abort();
 }
+
+#[gpui_kit::test]
+async fn sign_in_updates_cached_account_chip_without_list_reload(cx: &mut TestAppContext) {
+    let mut cfg = Config::default();
+
+    cfg.accounts[0].name.clear();
+    cfg.accounts[0].email.clear();
+    cfg.add_account(Account::new("work", "w@x.io")).unwrap();
+    cfg.accounts[1].name = "Work".into();
+    cfg.sync.refresh_minutes = 0;
+
+    let mut ui = backend_with(cfg);
+
+    ui.ui_test = true;
+
+    let (window, state) = setup(ui, cx);
+    let store = cx.read(|cx| state.read(cx).backend.store.clone());
+
+    store
+        .upsert_mailboxes(&[
+            named_box("default", "mb-inbox", "Inbox", Some("inbox"), None),
+            named_box("work", "mb-inbox", "Inbox", Some("inbox"), None),
+        ])
+        .unwrap();
+    store
+        .upsert_emails(&[
+            labelled_in("default", "e1", &["mb-inbox"]),
+            labelled_in("work", "e2", &["mb-inbox"]),
+        ])
+        .unwrap();
+
+    let reload = in_app(cx, &state, |s, cx| {
+        s.reload_mailboxes(cx);
+        s.selected_mailbox = Some(Folder::Merged {
+            key: "role:inbox".into(),
+        });
+        s.reload_list(cx)
+    });
+    reload.await;
+
+    let before = texts_in(cx, window, (ElementId::from("row"), "default/e1"));
+
+    assert!(
+        before.iter().any(|t| t == "default"),
+        "expected slug chip before sign-in, got {before:?}"
+    );
+    assert!(
+        !before.iter().any(|t| t == "signed-in@example.com"),
+        "unexpected signed-in email before sign-in: {before:?}"
+    );
+
+    let list_gen_before = cx.read(|cx| state.read(cx).list_gen);
+    let draft = cx.update(|cx| {
+        let cfg = state.read(cx).backend.cfg.clone();
+
+        cx.new(|_| crate::views::settings::SettingsDraft::new(cfg))
+    });
+
+    cx.update(|cx| {
+        crate::views::settings::general::finish_sign_in(
+            &state,
+            &draft,
+            "default",
+            "signed-in@example.com",
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        cx.read(|cx| state.read(cx).list_gen),
+        list_gen_before,
+        "test must exercise sign-in without triggering a list reload"
+    );
+
+    let after = texts_in(cx, window, (ElementId::from("row"), "default/e1"));
+
+    assert!(
+        after.iter().any(|t| t == "signed-in@example.com"),
+        "expected signed-in email chip after finish_sign_in, got {after:?}"
+    );
+    assert!(
+        !after.iter().any(|t| t == "default"),
+        "stale slug chip remained after finish_sign_in: {after:?}"
+    );
+}

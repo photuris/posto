@@ -1019,10 +1019,12 @@ impl AppState {
         }
     }
 
-    /// Drops every cached provider connection, increments `conn_rev`, cancels any
-    /// in-flight body prefetch, and mirrors the new revision into `self.live`.
+    /// Drops every cached provider connection, increments `conn_rev`, bumps
+    /// `list_rev`, cancels any in-flight body prefetch, and mirrors the new
+    /// revision into `self.live`.
     pub fn reset_clients(&mut self, cx: &mut Context<Self>) {
         self.backend.reset_client();
+        self.bump_list_rev();
         self.cancel_prefetch();
         self.sync_live();
         cx.notify();
