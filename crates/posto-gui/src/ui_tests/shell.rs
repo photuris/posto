@@ -1332,10 +1332,26 @@ fn command_palette_opens_guards_stale_openings_and_preserves_target_focus(cx: &m
     })
     .unwrap();
 
-    // 2. Zero-match ArrowDown / ArrowUp / Enter: no panic, palette stays open.
+    // 2. Zero-match ArrowDown / ArrowUp / Enter: settle the empty filter first,
+    // verify "No matching commands" renders, then press arrows & Enter in a
+    // separate update (no panic, palette stays open).
     cx.update_window(window, |_, window, cx| {
         window.input("zzzz-no-match", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(
+        texts_in(cx, window, "palette-rows")
+            .iter()
+            .any(|t| t == "No matching commands"),
+        "unmatched query must settle and render 'No matching commands' before arrow navigation"
+    );
+
+    cx.update_window(window, |_, window, cx| {
         window.press("down", cx);
         window.press("up", cx);
         window.press("enter", cx);
@@ -1618,7 +1634,129 @@ fn command_palette_opens_guards_stale_openings_and_preserves_target_focus(cx: &m
     })
     .unwrap();
 
-    // 6. Ctrl+F (secondary-f) focuses the sidebar search input.
+    // 6. Keyboard navigation scrolls palette-rows to keep the active row visible,
+    // filter reset scrolls back to top, and Enter executes the scrolled-into-view row.
+    cx.update_window(window, |_, window, cx| {
+        window.press("j", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(
+        !cx.read(|cx| state.read(cx).selection.is_empty()),
+        "selecting a message is required to populate selection-dependent palette commands"
+    );
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-k", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        for _ in 0..14 {
+            window.press("down", cx);
+        }
+        window.render_frame(cx);
+
+        let list_bounds = window.find("palette-rows").bounds();
+        let row_bounds = window
+            .find((
+                ElementId::from("palette-row"),
+                SharedString::from("act:classify"),
+            ))
+            .bounds();
+
+        assert!(
+            row_bounds.top() >= list_bounds.top() && row_bounds.bottom() <= list_bounds.bottom(),
+            "selected row 'Classify as…' ({row_bounds:?}) must lie within visible palette-rows bounds ({list_bounds:?})"
+        );
+    })
+    .unwrap();
+
+    // Filter change after scrolling (keeping an overflowing match list) resets scroll so row 0 is visible.
+    cx.update_window(window, |_, window, cx| {
+        window.input("e", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let list_bounds = window.find("palette-rows").bounds();
+        let row_bounds = window
+            .find((
+                ElementId::from("palette-row"),
+                SharedString::from("act:compose"),
+            ))
+            .bounds();
+
+        assert!(
+            row_bounds.top() >= list_bounds.top() && row_bounds.bottom() <= list_bounds.bottom(),
+            "filtered row 'Compose' ({row_bounds:?}) must lie within visible palette-rows bounds ({list_bounds:?})"
+        );
+    })
+    .unwrap();
+
+    // Clear filter, navigate Down 14 steps again, verify visible, and press Enter to execute "Classify as…".
+    cx.update_window(window, |_, window, cx| {
+        window.press("secondary-a", cx);
+        window.press("backspace", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        for _ in 0..14 {
+            window.press("down", cx);
+        }
+        window.render_frame(cx);
+
+        let list_bounds = window.find("palette-rows").bounds();
+        let row_bounds = window
+            .find((
+                ElementId::from("palette-row"),
+                SharedString::from("act:classify"),
+            ))
+            .bounds();
+
+        assert!(
+            row_bounds.top() >= list_bounds.top() && row_bounds.bottom() <= list_bounds.bottom(),
+            "selected row 'Classify as…' ({row_bounds:?}) must lie within visible palette-rows bounds ({list_bounds:?})"
+        );
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("palette").is_none(),
+            "Enter on scrolled-to row must close palette"
+        );
+        assert!(
+            window.try_find("picker").is_some(),
+            "Enter on 'Classify as…' must open classify picker"
+        );
+    })
+    .unwrap();
+    assert!(
+        cx.read(|cx| state.read(cx).show_classify_picker),
+        "Enter on scrolled-to 'Classify as…' row must set show_classify_picker"
+    );
+
+    // Close classify picker before testing Ctrl+F.
+    cx.update_window(window, |_, window, cx| {
+        window.press("escape", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("app").focused(), Some(true));
+    })
+    .unwrap();
+
+    // 7. Ctrl+F (secondary-f) focuses the sidebar search input.
     cx.update_window(window, |_, window, cx| {
         window.press("secondary-f", cx);
     })

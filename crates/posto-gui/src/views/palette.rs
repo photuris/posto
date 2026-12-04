@@ -6,9 +6,9 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, ElementId, Entity, FocusHandle, Focusable as _,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
-    px,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
+    Window, div, px,
 };
 use posto_core::config::Config;
 use posto_core::shortcuts::{Action, Keymap};
@@ -204,6 +204,8 @@ pub struct CommandPalette {
     query: String,
     /// Highlighted row index within the filtered rows.
     index: usize,
+    /// Scroll state for keeping the active row visible inside `palette-rows`.
+    scroll: ScrollHandle,
     /// Subscriptions on `state` and `filter`.
     _subs: Vec<Subscription>,
 }
@@ -216,6 +218,7 @@ impl CommandPalette {
         let filter =
             cx.new(|cx| InputState::new(window, cx).placeholder("Type a command or folder…"));
         let card_focus = cx.focus_handle();
+        let scroll = ScrollHandle::new();
         let (_sync, mut subs) = observe_value(
             &filter,
             window,
@@ -234,6 +237,7 @@ impl CommandPalette {
 
                 this.query = value;
                 this.index = 0;
+                this.scroll.scroll_to_item(0);
                 cx.notify();
             },
         );
@@ -265,6 +269,7 @@ impl CommandPalette {
             card_focus,
             query: String::new(),
             index: 0,
+            scroll,
             _subs: subs,
         }
     }
@@ -349,6 +354,11 @@ impl CommandPalette {
         } else {
             active.saturating_add(delta as usize).min(last)
         };
+
+        if len > 0 {
+            self.scroll.scroll_to_item(self.index);
+        }
+
         cx.notify();
     }
 
@@ -505,9 +515,11 @@ impl Render for CommandPalette {
             .child(
                 v_flex()
                     .id("palette-rows")
+                    .test_support()
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
                     .gap(px(2.0))
                     .when(empty, |this| {
                         this.child(
