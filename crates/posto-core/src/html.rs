@@ -638,6 +638,29 @@ mod tests {
         );
         assert!(!allowed.had_remote);
 
+        // Numeric character-reference CSS on dropped presentation tags.
+        let encoded_font = r#"<font style="background:&#117;rl(https://x/a.png)">Hi</font>"#;
+        let encoded_center = r#"<center style="background:&#x75;rl(https://x/b.png)">Hi</center>"#;
+        for html in [encoded_font, encoded_center] {
+            let blocked = reader(html, false);
+            assert!(
+                blocked.had_remote,
+                "encoded remote CSS {html:?} must set had_remote when blocked"
+            );
+            assert!(
+                !blocked.html.contains("<font")
+                    && !blocked.html.contains("<center")
+                    && !blocked.html.contains("style="),
+                "{}",
+                blocked.html
+            );
+            let allowed = reader(html, true);
+            assert!(
+                !allowed.had_remote,
+                "encoded remote CSS {html:?} must not set had_remote when allowed"
+            );
+        }
+
         assert!(!reader("", false).had_remote);
         assert!(!reader("   ", false).had_remote);
     }

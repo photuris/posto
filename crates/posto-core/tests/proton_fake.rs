@@ -1440,6 +1440,10 @@ async fn proton_fetch_emails_and_delta_bound_concurrency_and_preserve_order() {
     let active = Arc::new(AtomicUsize::new(0));
     let max_active = Arc::new(AtomicUsize::new(0));
     let fail_after_rotate = Arc::new(AtomicBool::new(false));
+    let m2_done = Arc::new(tokio::sync::Notify::new());
+    let d2_done = Arc::new(tokio::sync::Notify::new());
+    let err_fetch_second_done = Arc::new(tokio::sync::Notify::new());
+    let err_delta_second_done = Arc::new(tokio::sync::Notify::new());
     let event_reply = Arc::new(Mutex::new(json!({
         "Code": 1000,
         "EventID": "ev1",
@@ -1462,6 +1466,10 @@ async fn proton_fetch_emails_and_delta_bound_concurrency_and_preserve_order() {
     let active_s = Arc::clone(&active);
     let max_active_s = Arc::clone(&max_active);
     let fail_mode_s = Arc::clone(&fail_after_rotate);
+    let m2_done_s = Arc::clone(&m2_done);
+    let d2_done_s = Arc::clone(&d2_done);
+    let err_fetch_done_s = Arc::clone(&err_fetch_second_done);
+    let err_delta_done_s = Arc::clone(&err_delta_second_done);
     let event_s = Arc::clone(&event_reply);
 
     let server_handle = tokio::spawn(async move {
@@ -1469,6 +1477,10 @@ async fn proton_fetch_emails_and_delta_bound_concurrency_and_preserve_order() {
             let active = Arc::clone(&active_s);
             let max_active = Arc::clone(&max_active_s);
             let fail_mode = Arc::clone(&fail_mode_s);
+            let m2_done = Arc::clone(&m2_done_s);
+            let d2_done = Arc::clone(&d2_done_s);
+            let err_fetch_done = Arc::clone(&err_fetch_done_s);
+            let err_delta_done = Arc::clone(&err_delta_done_s);
             let event_reply = Arc::clone(&event_s);
 
             tokio::spawn(async move {
@@ -1521,9 +1533,60 @@ async fn proton_fetch_emails_and_delta_bound_concurrency_and_preserve_order() {
                         return;
                     }
 
+                    // Distinct concurrent errors: second id fails immediately
+                    // with 500; first id waits for second to finish, then fails
+                    // with 403/9101 (Error::Auth). Input-order propagation must
+                    // return Error::Auth.
+                    if id == "ef_second" || id == "ed_second" {
+                        write_proton_json(
+                            &mut stream,
+                            "500 Internal Server Error",
+                            &json!({"Code": 0, "Error": "later-id-failed-first"}),
+                        )
+                        .await;
+                        if id == "ef_second" {
+                            err_fetch_done.notify_one();
+                        } else {
+                            err_delta_done.notify_one();
+                        }
+                        return;
+                    }
+                    if id == "ef_first" || id == "ed_first" {
+                        let gate = if id == "ef_first" {
+                            &err_fetch_done
+                        } else {
+                            &err_delta_done
+                        };
+                        let _ =
+                            tokio::time::timeout(Duration::from_millis(250), gate.notified()).await;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        write_proton_json(
+                            &mut stream,
+                            "403 Forbidden",
+                            &json!({"Code": 9101, "Error": "insufficient-scope"}),
+                        )
+                        .await;
+                        return;
+                    }
+
                     let now = active.fetch_add(1, Ordering::SeqCst) + 1;
                     max_active.fetch_max(now, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    // Force the first id in each phase (`m1`, `d1`) to complete
+                    // *after* the second id (`m2`, `d2`) has written its reply,
+                    // so an unordered implementation reliably fails order checks.
+                    if id == "m1" {
+                        let _ =
+                            tokio::time::timeout(Duration::from_millis(250), m2_done.notified())
+                                .await;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    } else if id == "d1" {
+                        let _ =
+                            tokio::time::timeout(Duration::from_millis(250), d2_done.notified())
+                                .await;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                    }
                     active.fetch_sub(1, Ordering::SeqCst);
 
                     if id == "m4" || id == "d_gone" {
@@ -1540,6 +1603,11 @@ async fn proton_fetch_emails_and_delta_bound_concurrency_and_preserve_order() {
                             &json!({"Code": 1000, "Message": message_json(id)}),
                         )
                         .await;
+                        if id == "m2" {
+                            m2_done.notify_one();
+                        } else if id == "d2" {
+                            d2_done.notify_one();
+                        }
                     }
                     return;
                 }
@@ -1554,7 +1622,7 @@ async fn proton_fetch_emails_and_delta_bound_concurrency_and_preserve_order() {
         }
     });
 
-    // Phase 1: Connection::fetch_emails with duplicates and one 404 gone.
+    // Phase 1: Connection::fetch_emails with duplicates, one 404 gone, and m2 finishing before m1.
     let conn = Connection::Proton(proton_session_at(&base_url, None));
     let req_ids: Vec<String> = ["m1", "m2", "m1", "m3", "m4", "m5", "m6"]
         .into_iter()
@@ -1571,7 +1639,7 @@ async fn proton_fetch_emails_and_delta_bound_concurrency_and_preserve_order() {
     assert_eq!(email_ids, ["m1", "m2", "m3", "m5", "m6"]);
     assert_eq!(fetched.gone, ["m4"]);
 
-    // Phase 2: delta returning 5 changed ids + 1 gone id.
+    // Phase 2: delta returning 5 changed ids + 1 gone id, with d2 finishing before d1.
     active.store(0, Ordering::SeqCst);
     max_active.store(0, Ordering::SeqCst);
 
@@ -1587,6 +1655,34 @@ async fn proton_fetch_emails_and_delta_bound_concurrency_and_preserve_order() {
     );
     assert_eq!(delta_ids, ["d1", "d2", "d3", "d4", "d5"]);
     assert_eq!(page.destroyed, ["d_gone"]);
+
+    // Phase 2b: distinct concurrent errors return the earliest error in input order
+    // (second id fails with 500 before first id fails with 403/9101 -> Error::Auth).
+    let fetch_err = conn
+        .fetch_emails("a", &["ef_first".to_owned(), "ef_second".to_owned()])
+        .await
+        .expect_err("fetch_emails must fail");
+    assert!(
+        matches!(fetch_err, Error::Auth),
+        "fetch_emails must return first input-order error (Error::Auth), got {fetch_err:?}"
+    );
+
+    *event_reply.lock().unwrap() = json!({
+        "Code": 1000,
+        "EventID": "ev_err",
+        "More": 0,
+        "Refresh": 0,
+        "Labels": [],
+        "Messages": [
+            {"ID": "ed_first", "Action": 1},
+            {"ID": "ed_second", "Action": 1},
+        ],
+    });
+    let delta_err = conn.delta("a", "ev0").await.expect_err("delta must fail");
+    assert!(
+        matches!(delta_err, Error::Auth),
+        "delta must return first input-order error (Error::Auth), got {delta_err:?}"
+    );
 
     // Phase 3a: fetch_emails failure after 401 -> refresh -> 500 still persists rotated blob.
     fail_after_rotate.store(true, Ordering::SeqCst);
@@ -1621,4 +1717,166 @@ async fn proton_fetch_emails_and_delta_bound_concurrency_and_preserve_order() {
     assert!(is_rotated(&saved[0]), "persisted blob must be rotated");
 
     server_handle.abort();
+}
+
+/// Shared rendezvous regression helper: `bad` waits until sibling `rotate`
+/// receives 401 and starts `POST /auth/v4/refresh`; the refresh handler records
+/// token consumption and delays its reply so `bad` returns 500 mid-refresh.
+/// `fetch_summaries` must drain the already-in-flight `rotate` (so `tracked`
+/// persists the rotated session) while not launching `unstarted` (the 5th id).
+async fn assert_sibling_failure_preserves_consumed_refresh(use_delta: bool) {
+    use posto_core::provider::Connection;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let refresh_started = Arc::new(tokio::sync::Notify::new());
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let unstarted_hits = Arc::new(AtomicUsize::new(0));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+    let started_s = Arc::clone(&refresh_started);
+    let refreshes_s = Arc::clone(&refreshes);
+    let unstarted_s = Arc::clone(&unstarted_hits);
+
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let started = Arc::clone(&started_s);
+            let refreshes = Arc::clone(&refreshes_s);
+            let unstarted = Arc::clone(&unstarted_s);
+
+            tokio::spawn(async move {
+                let Some((method, path, auth)) = read_proton_request(&mut stream).await else {
+                    return;
+                };
+
+                if method == "GET" && path == "/core/v4/events/ev0" {
+                    write_proton_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "Code": 1000,
+                            "EventID": "ev1",
+                            "More": 0,
+                            "Refresh": 0,
+                            "Labels": [],
+                            "Messages": [
+                                {"ID": "bad", "Action": 1},
+                                {"ID": "rotate", "Action": 1},
+                                {"ID": "m3", "Action": 1},
+                                {"ID": "m4", "Action": 1},
+                                {"ID": "unstarted", "Action": 1},
+                            ],
+                        }),
+                    )
+                    .await;
+                } else if method == "POST" && path == "/auth/v4/refresh" {
+                    refreshes.fetch_add(1, Ordering::SeqCst);
+                    // Server has accepted and consumed the old refresh token.
+                    started.notify_one();
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    write_proton_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "Code": 1000,
+                            "UID": "uid-1",
+                            "AccessToken": "access-new",
+                            "RefreshToken": "refresh-new",
+                        }),
+                    )
+                    .await;
+                } else if method == "GET" && path == "/mail/v4/messages/bad" {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), started.notified()).await;
+                    write_proton_json(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        &json!({"Code": 0, "Error": "boom"}),
+                    )
+                    .await;
+                } else if method == "GET" && path == "/mail/v4/messages/rotate" {
+                    let is_rotated_req = auth.as_deref().is_some_and(|h| h.contains("access-new"));
+                    if is_rotated_req {
+                        write_proton_json(
+                            &mut stream,
+                            "200 OK",
+                            &json!({"Code": 1000, "Message": message_json("rotate")}),
+                        )
+                        .await;
+                    } else {
+                        write_proton_json(
+                            &mut stream,
+                            "401 Unauthorized",
+                            &json!({"Code": 401, "Error": "expired"}),
+                        )
+                        .await;
+                    }
+                } else if method == "GET" && path == "/mail/v4/messages/unstarted" {
+                    unstarted.fetch_add(1, Ordering::SeqCst);
+                    write_proton_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!({"Code": 1000, "Message": message_json("unstarted")}),
+                    )
+                    .await;
+                } else if method == "GET"
+                    && let Some(id) = path.strip_prefix("/mail/v4/messages/")
+                {
+                    write_proton_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!({"Code": 1000, "Message": message_json(id)}),
+                    )
+                    .await;
+                } else {
+                    write_proton_json(
+                        &mut stream,
+                        "404 Not Found",
+                        &json!({"Code": 404, "Error": "unhandled"}),
+                    )
+                    .await;
+                }
+            });
+        }
+    });
+
+    let (blobs, persist) = collector();
+    let conn = Connection::Proton(proton_session_at(&base_url, Some(persist)));
+    let result = if use_delta {
+        conn.delta("a", "ev0").await.map(|_| ())
+    } else {
+        let ids: Vec<String> = ["bad", "rotate", "m3", "m4", "unstarted"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        conn.fetch_emails("a", &ids).await.map(|_| ())
+    };
+
+    assert!(result.is_err(), "expected error from `bad` sibling");
+    let consumed = refreshes.load(Ordering::SeqCst);
+    let saved = blobs.lock().unwrap().clone();
+    let unstarted = unstarted_hits.load(Ordering::SeqCst);
+    server.abort();
+
+    assert_eq!(consumed, 1, "expected exactly one refresh token exchange");
+    assert!(
+        saved.iter().any(|blob| is_rotated(blob)),
+        "server consumed {consumed} refresh token(s), but rotated session was not persisted ({} callbacks)",
+        saved.len()
+    );
+    assert_eq!(
+        unstarted, 0,
+        "must not start new unqueued requests after the first error"
+    );
+}
+
+#[tokio::test]
+async fn proton_fetch_emails_sibling_failure_preserves_consumed_refresh() {
+    assert_sibling_failure_preserves_consumed_refresh(false).await;
+}
+
+#[tokio::test]
+async fn proton_delta_sibling_failure_preserves_consumed_refresh() {
+    assert_sibling_failure_preserves_consumed_refresh(true).await;
 }

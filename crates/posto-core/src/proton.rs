@@ -5,7 +5,7 @@ use std::fmt;
 use std::future::Future;
 use std::sync::Mutex;
 
-use futures_util::stream::{self, StreamExt};
+use futures_util::stream::{FuturesOrdered, StreamExt};
 use proton_mail_api::compose::BodyType;
 use proton_mail_api::error::Error as PmError;
 use proton_mail_api::events::{EventAction, MessageEvent};
@@ -812,6 +812,11 @@ impl Session {
 
     /// Fetches summaries of `ids`, at most [`IN_FLIGHT`] at once, preserving
     /// request order. A missing message comes back with `None`.
+    ///
+    /// On error, stops starting new requests and drains every already-in-flight
+    /// sibling before returning the earliest error in input order, so a sibling
+    /// already exchanging Proton's single-use refresh token completes and
+    /// `tracked` persists the rotated credentials.
     async fn fetch_summaries(
         &self,
         account: &str,
@@ -819,22 +824,45 @@ impl Session {
     ) -> Result<Vec<(String, Option<EmailSummary>)>> {
         // Owned items: a stream of borrowed ids makes the future not provably
         // `Send` for every lifetime, which breaks a caller that spawns a sync.
-        let mut results = Vec::with_capacity(ids.len());
-        let mut fetches = stream::iter(ids)
-            .map(|id| async move {
-                match self.inner.message(&id).await {
-                    Ok(m) => Ok((id, Some(summary_from(account, &m.meta)))),
-                    Err(e) if is_gone(&e) => Ok((id, None)),
-                    Err(e) => Err(map_err(e)),
-                }
-            })
-            .buffered(IN_FLIGHT);
+        let mut pending = ids.into_iter();
+        let mut results = Vec::with_capacity(pending.len());
+        let mut in_flight = FuturesOrdered::new();
+        let mut first_err = None;
 
-        while let Some(item) = fetches.next().await {
-            results.push(item?);
+        let make_fetch = |id: String| async move {
+            match self.inner.message(&id).await {
+                Ok(m) => Ok((id, Some(summary_from(account, &m.meta)))),
+                Err(e) if is_gone(&e) => Ok((id, None)),
+                Err(e) => Err(map_err(e)),
+            }
+        };
+
+        while in_flight.len() < IN_FLIGHT {
+            let Some(id) = pending.next() else {
+                break;
+            };
+            in_flight.push_back(make_fetch(id));
         }
 
-        Ok(results)
+        while let Some(item) = in_flight.next().await {
+            match item {
+                Ok(entry) if first_err.is_none() => results.push(entry),
+                Ok(_) => {}
+                Err(err) if first_err.is_none() => first_err = Some(err),
+                Err(_) => {}
+            }
+
+            if first_err.is_none()
+                && let Some(id) = pending.next()
+            {
+                in_flight.push_back(make_fetch(id));
+            }
+        }
+
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(results),
+        }
     }
 
     /// The changes after the event id `since`.
