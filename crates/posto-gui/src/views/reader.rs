@@ -7,27 +7,110 @@ use base64::Engine as _;
 use base64::alphabet::STANDARD as BASE64_STANDARD;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use gpui_kit::assets::IconName;
-use gpui_kit::base::SelectableText;
 use gpui_kit::base::text::TextView;
+use gpui_kit::base::{ScrollbarHandle, SelectableText};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Selectable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, Context, ElementId, Entity, FocusHandle, Image, ImageCacheError, ImageFormat, ImageSource,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Resource, SharedString,
-    SharedUri, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
-    Window, div, px, relative,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, Resource,
+    ScrollHandle, SharedString, SharedUri, StatefulInteractiveElement as _, Styled as _,
+    Subscription, TestSupportExt as _, Window, div, point, px, relative,
 };
 use posto_core::actions;
+use posto_core::classify::{ACTION_AT, SENDER_MODEL, Tray};
+use posto_core::config::Config;
 use posto_core::html;
 use posto_core::shortcuts::Action;
-use posto_core::store::{Address, Attachment, EmailBody, EmailSummary, MsgRef};
+use posto_core::store::{Address, Attachment, Classified, EmailBody, EmailSummary, MsgRef};
 
-use crate::app::AppState;
+use crate::app::{AppState, tray_label};
 use crate::format;
 use crate::views::{RADIUS_MD, READER_MAX_WIDTH, hue_color, on_hue_color, text};
+
+gpui_kit::actions!(posto_reader, [ReaderPageDown, ReaderPageUp]);
+
+/// Fixed key bindings for paging the focused reader body.
+pub fn bindings() -> Vec<KeyBinding> {
+    let predicate = Some("ReaderBody && !Input && !Modal");
+
+    vec![
+        KeyBinding::new("space", ReaderPageDown, predicate),
+        KeyBinding::new("pagedown", ReaderPageDown, predicate),
+        KeyBinding::new("shift-space", ReaderPageUp, predicate),
+        KeyBinding::new("pageup", ReaderPageUp, predicate),
+    ]
+}
+
+/// Formats a compact classification badge and its tooltip detail from `c`.
+pub fn classification_badge(cfg: &Config, c: &Classified) -> (String, String) {
+    let tray_display = |k: &str| {
+        Tray::parse_in(&cfg.classify, k)
+            .ok()
+            .map(|t| tray_label(cfg, &t))
+            .unwrap_or_else(|| k.to_string())
+    };
+    let label = tray_display(c.effective_tray());
+
+    if c.corrected_tray.is_some() {
+        return (
+            format!("{label} · manual"),
+            format!("Manually filed as {label}"),
+        );
+    }
+
+    if c.model == SENDER_MODEL {
+        return (
+            format!("{label} · sender rule"),
+            format!("Filed by remembered sender rule ({label})"),
+        );
+    }
+
+    let pct = |prob: f64| (prob * 100.0).round() as u32;
+    let mut ranked: Vec<(&String, f64)> = c.probs.iter().map(|(k, &p)| (k, p)).collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+    let mut detail_parts = Vec::new();
+    if !ranked.is_empty() {
+        let probs_text = ranked
+            .iter()
+            .map(|(k, p)| format!("{} {}%", tray_display(k), pct(*p)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        detail_parts.push(probs_text);
+    }
+    detail_parts.push(format!("urgency {}/5", c.urgency));
+    if c.action >= ACTION_AT {
+        detail_parts.push(format!("action {}%", pct(c.action)));
+    }
+    let detail = detail_parts.join(" · ");
+
+    let short = if c.unsure {
+        match ranked.as_slice() {
+            [(k1, p1), (k2, p2), ..] => format!(
+                "Unsure · {} {}% / {} {}%",
+                tray_display(k1),
+                pct(*p1),
+                tray_display(k2),
+                pct(*p2),
+            ),
+            [(k1, p1)] => format!("Unsure · {} {}%", tray_display(k1), pct(*p1)),
+            [] => format!("Unsure · {label}"),
+        }
+    } else {
+        match c.probs.get(c.effective_tray()) {
+            Some(&p) => format!("{label} · {}%", pct(p)),
+            None => label,
+        }
+    };
+
+    (short, detail)
+}
 
 /// Builds an [`ImageSource`] that fails immediately without reading files,
 /// issuing network requests, or invoking the SVG decoder.
@@ -265,6 +348,10 @@ pub struct ReaderView {
     state: Entity<AppState>,
     /// Focus handle for the scrollable `reader-body` container.
     body_focus: FocusHandle,
+    /// Scroll handle for the `reader-body` container and its vertical scrollbar.
+    body_scroll: ScrollHandle,
+    /// Last message reference rendered, used to reset scroll position on switch.
+    last_scrolled_ref: Option<MsgRef>,
     /// Key for `cached_body` and `cached_had_remote`.
     cache_key: Option<ReaderCacheKey>,
     /// Cached output of [`resolve_body`].
@@ -288,6 +375,8 @@ impl ReaderView {
         Self {
             state,
             body_focus: cx.focus_handle(),
+            body_scroll: ScrollHandle::new(),
+            last_scrolled_ref: None,
             cache_key: None,
             cached_body: BodyView::Loading,
             cached_had_remote: false,
@@ -301,6 +390,37 @@ impl ReaderView {
     /// Returns the focus handle for `reader-body`.
     pub fn body_focus_handle(&self) -> &FocusHandle {
         &self.body_focus
+    }
+
+    /// Returns the scroll handle for `reader-body`.
+    #[cfg(test)]
+    pub fn body_scroll(&self) -> &ScrollHandle {
+        &self.body_scroll
+    }
+
+    /// Pages `reader-body` vertically (`direction > 0.0` scrolls down,
+    /// `< 0.0` scrolls up), clamped to `-max_scroll..=px(0.0)`.
+    fn scroll_page(&self, direction: f32, cx: &mut Context<Self>) {
+        let viewport = ScrollbarHandle::viewport_bounds(&self.body_scroll)
+            .size
+            .height;
+        let content = ScrollbarHandle::content_size(&self.body_scroll).height;
+        let step = if viewport > px(0.0) {
+            (viewport * 0.8).max(px(1.0))
+        } else {
+            px(320.0)
+        };
+        let max_scroll = (content - viewport).max(px(0.0));
+        let min_y = if max_scroll > px(0.0) {
+            -max_scroll
+        } else {
+            px(0.0)
+        };
+        let offset = self.body_scroll.offset();
+        let next_y = (offset.y - step * direction).max(min_y).min(px(0.0));
+
+        self.body_scroll.set_offset(point(offset.x, next_y));
+        cx.notify();
     }
 
     /// Returns the number of times [`resolve_body`] has been invoked by this view.
@@ -456,11 +576,12 @@ impl ReaderView {
     }
 
     /// Renders the message header: subject, avatar, sender, recipients, chips,
-    /// date, and reader action links.
+    /// classifier badge, date, and reader action links.
     fn render_head(
         &self,
         email: &EmailSummary,
         chips: Vec<String>,
+        badge: Option<(String, String)>,
         can_unsubscribe: bool,
         reader_mode: bool,
         cx: &App,
@@ -541,20 +662,41 @@ impl ReaderView {
                                         .child(text::text(line)),
                                 )
                             })
-                            .when(!chips.is_empty(), |this| {
-                                this.child(h_flex().flex_wrap().gap(px(4.0)).mt(px(4.0)).children(
-                                    chips.into_iter().map(|chip| {
-                                        let chip_hue = format::avatar_hue(&chip);
+                            .when(!chips.is_empty() || badge.is_some(), |this| {
+                                this.child(
+                                    h_flex()
+                                        .flex_wrap()
+                                        .gap(px(4.0))
+                                        .mt(px(4.0))
+                                        .children(chips.into_iter().map(|chip| {
+                                            let chip_hue = format::avatar_hue(&chip);
 
-                                        div()
-                                            .text_size(px(11.0))
-                                            .px(px(7.0))
-                                            .rounded(px(10.0))
-                                            .bg(hue_color(chip_hue).opacity(0.2))
-                                            .text_color(cx.theme().foreground)
-                                            .child(text::text(chip))
-                                    }),
-                                ))
+                                            div()
+                                                .text_size(px(11.0))
+                                                .px(px(7.0))
+                                                .rounded(px(10.0))
+                                                .bg(hue_color(chip_hue).opacity(0.2))
+                                                .text_color(cx.theme().foreground)
+                                                .child(text::text(chip))
+                                        }))
+                                        .when_some(badge, |this, (short_label, detail)| {
+                                            this.child(
+                                                div()
+                                                    .id("reader-classification")
+                                                    .test_support()
+                                                    .text_size(px(11.0))
+                                                    .px(px(7.0))
+                                                    .rounded(px(10.0))
+                                                    .bg(cx.theme().secondary)
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .tooltip(move |window, cx| {
+                                                        Tooltip::new(detail.clone())
+                                                            .build(window, cx)
+                                                    })
+                                                    .child(text::text(short_label)),
+                                            )
+                                        }),
+                                )
                             }),
                     )
                     .child(
@@ -695,8 +837,8 @@ impl ReaderView {
     }
 
     /// Renders the message body from `self.cached_body` inside the scrollable
-    /// `reader-body` region.
-    fn render_body(&mut self, cx: &App) -> impl IntoElement {
+    /// `reader-body` region with a vertical scrollbar and keyboard paging.
+    fn render_body(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let link_handler = {
             let state = self.state.clone();
 
@@ -790,15 +932,29 @@ impl ReaderView {
                 .into_any_element(),
         };
 
-        v_flex()
+        let scroll_box = v_flex()
             .id("reader-body")
             .test_support()
             .track_focus(&self.body_focus)
+            .key_context("ReaderBody")
+            .track_scroll(&self.body_scroll)
+            .size_full()
+            .overflow_y_scroll()
+            .on_action(cx.listener(|this, _: &ReaderPageDown, _, cx| {
+                this.scroll_page(1.0, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ReaderPageUp, _, cx| {
+                this.scroll_page(-1.0, cx);
+            }))
+            .child(content);
+
+        div()
+            .relative()
             .flex_1()
             .min_h_0()
             .w_full()
-            .overflow_y_scroll()
-            .child(content)
+            .child(scroll_box)
+            .vertical_scrollbar(&self.body_scroll)
     }
 
     /// Renders the attachment footer bar for the current message.
@@ -893,6 +1049,7 @@ impl Render for ReaderView {
             picked,
             selected_ref,
             email,
+            badge,
             body,
             body_gen,
             body_error,
@@ -904,7 +1061,18 @@ impl Render for ReaderView {
             let picked = s.selection.len();
 
             if picked > 1 {
-                (picked, None, None, None, 0, None, false, false, Vec::new())
+                (
+                    picked,
+                    None,
+                    None,
+                    None,
+                    None,
+                    0,
+                    None,
+                    false,
+                    false,
+                    Vec::new(),
+                )
             } else {
                 let selected_ref = s.selected_ref();
                 let email = selected_ref.as_ref().and_then(|r| {
@@ -913,6 +1081,12 @@ impl Render for ReaderView {
                         .filter(|e| e.msg_ref() == *r)
                         .or_else(|| s.emails.iter().find(|e| e.msg_ref() == *r))
                         .cloned()
+                });
+                let badge = selected_ref.as_ref().and_then(|r| {
+                    s.focused_classification
+                        .as_ref()
+                        .filter(|c| c.account_id == r.account_id && c.email_id == r.id)
+                        .map(|c| classification_badge(&s.backend.cfg, c))
                 });
                 let chips = email
                     .as_ref()
@@ -931,6 +1105,7 @@ impl Render for ReaderView {
                     picked,
                     selected_ref,
                     email,
+                    badge,
                     s.body.clone(),
                     s.body_gen,
                     s.body_error.clone(),
@@ -940,6 +1115,11 @@ impl Render for ReaderView {
                 )
             }
         };
+
+        if selected_ref != self.last_scrolled_ref {
+            self.last_scrolled_ref = selected_ref.clone();
+            self.body_scroll.set_offset(point(px(0.0), px(0.0)));
+        }
 
         if picked > 1 {
             return self.render_bulk(picked, cx).into_any_element();
@@ -995,7 +1175,7 @@ impl Render for ReaderView {
             .overflow_hidden()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(self.render_head(&email, chips, can_unsubscribe, reader_mode, cx))
+            .child(self.render_head(&email, chips, badge, can_unsubscribe, reader_mode, cx))
             .when(had_remote && !allow_remote && !reader_mode, |this| {
                 this.child(self.render_remote_bar(domain, cx))
             })
@@ -1237,5 +1417,158 @@ mod tests {
                 "expected blocked ImageSource for {blocked:?}"
             );
         }
+    }
+
+    #[test]
+    fn classification_badge_formats_jev_unsure_manual_and_sender() {
+        use std::collections::BTreeMap;
+
+        let cfg = Config::default();
+        let make = |tray: &str,
+                    probs: &[(&str, f64)],
+                    urgency: u8,
+                    action: f64,
+                    unsure: bool,
+                    model: &str,
+                    corrected_tray: Option<&str>| Classified {
+            account_id: "default".into(),
+            email_id: "e1".into(),
+            tray: tray.into(),
+            probs: probs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), *v))
+                .collect::<BTreeMap<_, _>>(),
+            urgency,
+            personal: 0.2,
+            action,
+            unsure,
+            model: model.into(),
+            input_tokens: 100,
+            classified_at: "2026-10-12T10:00:00Z".into(),
+            corrected_tray: corrected_tray.map(String::from),
+            applied: true,
+            apply_error: None,
+        };
+
+        // 1. Confident Jev answer with action below threshold.
+        let c1 = make(
+            "receipts",
+            &[("receipts", 0.88), ("deals", 0.12)],
+            2,
+            0.1,
+            false,
+            "jev-latest",
+            None,
+        );
+        let (short1, detail1) = classification_badge(&cfg, &c1);
+        assert_eq!(short1, "Receipts · 88%");
+        assert!(detail1.contains("Receipts 88%"), "{detail1}");
+        assert!(detail1.contains("urgency 2/5"), "{detail1}");
+        assert!(!detail1.contains("action "), "{detail1}");
+
+        // 2. Confident Jev where chosen tray probability differs from max probability.
+        let c2 = make(
+            "receipts",
+            &[("receipts", 0.10), ("promotional", 0.90)],
+            4,
+            0.75,
+            false,
+            "jev-latest",
+            None,
+        );
+        let (short2, detail2) = classification_badge(&cfg, &c2);
+        assert_eq!(short2, "Receipts · 10%");
+        assert!(detail2.contains("Deals 90%"), "{detail2}");
+        assert!(detail2.contains("Receipts 10%"), "{detail2}");
+        assert!(detail2.contains("urgency 4/5"), "{detail2}");
+        assert!(detail2.contains("action 75%"), "{detail2}");
+
+        // 3. Unsure with 2 probs.
+        let c3 = make(
+            "receipts",
+            &[("receipts", 0.52), ("promotional", 0.41)],
+            3,
+            0.55,
+            true,
+            "jev-latest",
+            None,
+        );
+        let (short3, detail3) = classification_badge(&cfg, &c3);
+        assert_eq!(short3, "Unsure · Receipts 52% / Deals 41%");
+        assert!(detail3.contains("Receipts 52%"), "{detail3}");
+        assert!(detail3.contains("Deals 41%"), "{detail3}");
+        assert!(detail3.contains("urgency 3/5"), "{detail3}");
+        assert!(detail3.contains("action 55%"), "{detail3}");
+
+        // 4. Unsure with equal probs: lexical tie-break on tray key ("alerts" < "receipts").
+        let c4 = make(
+            "receipts",
+            &[("receipts", 0.45), ("alerts", 0.45)],
+            2,
+            0.0,
+            true,
+            "jev-latest",
+            None,
+        );
+        let (short4, _) = classification_badge(&cfg, &c4);
+        assert_eq!(short4, "Unsure · Alerts 45% / Receipts 45%");
+
+        // 5. Unsure with 1 prob and with 0 probs.
+        let c5_one = make(
+            "receipts",
+            &[("receipts", 0.40)],
+            1,
+            0.0,
+            true,
+            "jev-latest",
+            None,
+        );
+        assert_eq!(
+            classification_badge(&cfg, &c5_one).0,
+            "Unsure · Receipts 40%"
+        );
+
+        let c5_zero = make("receipts", &[], 1, 0.0, true, "jev-latest", None);
+        assert_eq!(classification_badge(&cfg, &c5_zero).0, "Unsure · Receipts");
+
+        // 6. Confident with 0 probs or missing effective tray key.
+        let c6_empty = make("receipts", &[], 1, 0.0, false, "jev-latest", None);
+        assert_eq!(classification_badge(&cfg, &c6_empty).0, "Receipts");
+
+        let c6_missing = make(
+            "receipts",
+            &[("promotional", 0.90)],
+            1,
+            0.0,
+            false,
+            "jev-latest",
+            None,
+        );
+        assert_eq!(classification_badge(&cfg, &c6_missing).0, "Receipts");
+
+        // 7. Manual correction overrides Jev/unsure/sender rule.
+        let c7 = make(
+            "receipts",
+            &[("receipts", 0.88)],
+            2,
+            0.1,
+            true,
+            SENDER_MODEL,
+            Some("promotional"),
+        );
+        assert_eq!(
+            classification_badge(&cfg, &c7),
+            ("Deals · manual".into(), "Manually filed as Deals".into())
+        );
+
+        // 8. Remembered sender rule.
+        let c8 = make("newsletters", &[], 0, 0.0, false, SENDER_MODEL, None);
+        assert_eq!(
+            classification_badge(&cfg, &c8),
+            (
+                "Newsletters · sender rule".into(),
+                "Filed by remembered sender rule (Newsletters)".into()
+            )
+        );
     }
 }

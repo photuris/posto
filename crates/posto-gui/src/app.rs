@@ -409,6 +409,27 @@ pub fn enabled_ids(cfg: &Config) -> Vec<String> {
     cfg.accounts_enabled().map(|a| a.id.clone()).collect()
 }
 
+/// Total unread count across Inbox-role mailboxes of `enabled_accounts`.
+///
+/// Negative counts are clamped to 0, disabled or unlisted accounts are ignored,
+/// and multiple Inbox-role mailboxes in the same enabled account are summed.
+pub fn inbox_unread_count(mailboxes: &[Mailbox], enabled_accounts: &[String]) -> i64 {
+    mailboxes
+        .iter()
+        .filter(|m| m.role.as_deref() == Some("inbox") && enabled_accounts.contains(&m.account_id))
+        .map(|m| m.unread.max(0))
+        .sum()
+}
+
+/// Formats the window title from the enabled accounts' Inbox unread count.
+pub fn window_title(inbox_unread: i64) -> String {
+    if inbox_unread <= 0 {
+        "Posto".to_string()
+    } else {
+        format!("({inbox_unread}) Posto")
+    }
+}
+
 /// The rows of the multi-account sidebar: one per group, each followed by its
 /// members when `expanded` holds its key. `accounts` are `(id, display name)`.
 pub fn sidebar_rows(
@@ -681,6 +702,7 @@ fn sync_summary(cfg: &Config, reports: &[sync::SyncReport]) -> String {
 }
 
 /// Queries the local store for the active search or folder view.
+#[allow(clippy::too_many_arguments)]
 fn query_list(
     store: &Store,
     query: &str,
@@ -688,10 +710,11 @@ fn query_list(
     members: &[(String, String)],
     accounts: &[String],
     unsure_mailbox: &str,
+    unread_only: bool,
     limit: u32,
 ) -> Result<Vec<EmailSummary>> {
     if !query.is_empty() {
-        return store.search(None, query, limit);
+        return store.search_with(None, query, unread_only, limit);
     }
 
     match folder {
@@ -699,6 +722,7 @@ fn query_list(
             members,
             &ListQuery {
                 limit,
+                unread_only,
                 ..Default::default()
             },
         ),
@@ -707,15 +731,16 @@ fn query_list(
             &ListQuery {
                 mailbox_id: Some(id.clone()),
                 limit,
+                unread_only,
                 ..Default::default()
             },
         ),
-        Some(Folder::Triage) => store.list_triage(accounts, limit, 0),
+        Some(Folder::Triage) => store.list_triage_with(accounts, unread_only, limit, 0),
         Some(Folder::Unsure) => {
             let mut all = Vec::new();
 
             for account in accounts {
-                let ids = store.unsure_email_ids(account, unsure_mailbox)?;
+                let ids = store.unsure_email_ids_with(account, unsure_mailbox, unread_only)?;
 
                 all.extend(
                     store.list_emails_by_ids(account, &ids[..ids.len().min(limit as usize)])?,
@@ -736,6 +761,7 @@ fn query_list(
             None,
             &ListQuery {
                 limit,
+                unread_only,
                 ..Default::default()
             },
         ),
@@ -801,6 +827,11 @@ pub struct AppState {
     pub reader_mode: bool,
     /// Current search query text.
     pub search_query: String,
+    /// Monotonic counter incremented only on explicit programmatic search replacements
+    /// (`clear_search` and `select_mailbox`), separating them from external refreshes.
+    pub search_replace_rev: u64,
+    /// When true, the message list filters to unread messages before `LIMIT`.
+    pub unread_only: bool,
     /// Maximum number of rows loaded for the current list or search.
     pub list_limit: u32,
     /// True when the last query filled its page, so older mail may remain.
@@ -883,6 +914,10 @@ pub struct AppState {
     /// Test-only sink for `save_config`, recording saved configs without touching disk.
     #[cfg(test)]
     pub(crate) config_writer: Option<ConfigWriter>,
+    /// Test-only override for the sync lock file path so UI sync tests never contend
+    /// with `~/.local/share/posto/sync.lock`.
+    #[cfg(test)]
+    pub(crate) sync_lock_path: Option<PathBuf>,
 }
 
 impl AppState {
@@ -923,6 +958,8 @@ impl AppState {
             allow_remote: false,
             reader_mode: false,
             search_query: String::new(),
+            search_replace_rev: 0,
+            unread_only: false,
             list_limit: PAGE,
             has_more: false,
             composer: None,
@@ -963,7 +1000,14 @@ impl AppState {
             gate: Arc::new(Mutex::new(())),
             #[cfg(test)]
             config_writer: None,
+            #[cfg(test)]
+            sync_lock_path: None,
         }
+    }
+
+    /// True while a sync pass is currently running.
+    pub fn is_syncing(&self) -> bool {
+        self.syncing
     }
 
     /// Loads mailboxes, identities, and the initial message list, focuses the
@@ -1582,14 +1626,40 @@ impl AppState {
         }
     }
 
-    /// Selects a folder, leaving search.
+    /// Selects a folder, leaving search and resetting the unread filter when
+    /// switching to a different folder.
     pub fn select_mailbox(&mut self, folder: Folder, cx: &mut Context<Self>) {
+        if self.selected_mailbox.as_ref() != Some(&folder) {
+            self.unread_only = false;
+        }
+
         self.selected_mailbox = Some(folder);
         self.search_query.clear();
+        self.search_replace_rev = self.search_replace_rev.wrapping_add(1);
         self.list_limit = PAGE;
         self.bump_list_rev();
         self.cancel_prefetch();
         self.change_selection(|s| *s = Selection::default(), cx);
+        self.reload_list(cx).detach();
+    }
+
+    /// Toggles the unread-only message list filter and reloads from the first page.
+    pub fn toggle_unread_only(&mut self, cx: &mut Context<Self>) {
+        self.unread_only = !self.unread_only;
+        self.list_limit = PAGE;
+        self.bump_list_rev();
+        cx.notify();
+        self.reload_list(cx).detach();
+    }
+
+    /// Clears the active search immediately without waiting for the debounce timer,
+    /// bumping [`Self::search_replace_rev`] so a focused search field updates too.
+    pub fn clear_search(&mut self, cx: &mut Context<Self>) {
+        self.search_query.clear();
+        self.search_replace_rev = self.search_replace_rev.wrapping_add(1);
+        self.list_limit = PAGE;
+        self.bump_list_rev();
+        cx.notify();
         self.reload_list(cx).detach();
     }
 
@@ -2510,6 +2580,7 @@ impl AppState {
 
         let query = self.search_query.trim().to_string();
         let folder = self.selected_mailbox.clone();
+        let unread_only = self.unread_only;
         let limit = self.list_limit;
         let members = match &folder {
             Some(Folder::Merged { key }) => self
@@ -2527,13 +2598,15 @@ impl AppState {
             &members,
             &accounts,
             &unsure_mailbox,
+            unread_only,
             limit,
         );
 
-        // A newer query or mailbox choice made this result stale, and so did a
+        // A newer query, filter, or mailbox choice made this result stale, and so did a
         // newer load.
         if self.search_query.trim() != query
             || self.selected_mailbox != folder
+            || self.unread_only != unread_only
             || self.list_gen != generation
         {
             return Task::ready(());
@@ -3689,6 +3762,7 @@ impl AppState {
         }
 
         self.syncing = true;
+        cx.notify();
 
         // A cancelled pass returns quietly: a settings change calls `sync_soon`.
         let turn = self.in_turn(
@@ -3703,8 +3777,9 @@ impl AppState {
         cx.spawn(async move |this, cx| {
             let _ = turn.await;
 
-            let _ = this.update(cx, |s, _| {
+            let _ = this.update(cx, |s, cx| {
                 s.syncing = false;
+                cx.notify();
             });
         })
     }
@@ -3725,6 +3800,8 @@ impl AppState {
         let tokio = self.tokio.clone();
         let gate = self.gate.clone();
         let live = self.live.clone();
+        #[cfg(test)]
+        let sync_lock_path = self.sync_lock_path.clone();
 
         cx.spawn(async move |this, cx| {
             let mut clients: HashMap<String, Arc<Connection>> = HashMap::new();
@@ -3761,7 +3838,14 @@ impl AppState {
             let store = b.store.clone();
             let connected = clients.clone();
             let result = match tokio
-                .run(async move { sync::sync_all(&cfg, &store, &clients).await })
+                .run(async move {
+                    #[cfg(test)]
+                    if let Some(lock_path) = sync_lock_path {
+                        return sync::sync_all_with_lock(&lock_path, &cfg, &store, &clients).await;
+                    }
+
+                    sync::sync_all(&cfg, &store, &clients).await
+                })
                 .await
             {
                 Ok(res) => res,
@@ -4138,6 +4222,8 @@ pub struct Shell {
     context_menu: Option<Entity<crate::views::context_menu::ContextMenuView>>,
     /// Last logical window width reported to [`AppState::set_window_width`].
     last_width: Option<f64>,
+    /// Last Inbox unread count reflected in the window title.
+    last_window_unread: Option<i64>,
     /// Whether the first-frame log callback has been scheduled.
     first_frame_logged: bool,
     /// Live Omarchy theme file watcher, kept alive for the window's lifetime.
@@ -4242,6 +4328,7 @@ impl Shell {
             confirm: None,
             context_menu: None,
             last_width: Some(initial_width),
+            last_window_unread: None,
             first_frame_logged: false,
             _theme_watcher: theme_watcher,
             _theme_task: theme_task,
@@ -4258,6 +4345,12 @@ impl Shell {
     #[cfg(test)]
     pub fn settings(&self) -> Option<Entity<crate::views::settings::Settings>> {
         self.settings.clone()
+    }
+
+    /// Returns the mounted sidebar view entity when the sidebar is open.
+    #[cfg(test)]
+    pub fn sidebar(&self) -> Option<Entity<crate::views::sidebar::SidebarView>> {
+        self.sidebar.clone()
     }
 
     /// Returns the message-list view entity owned by this shell.
@@ -4416,8 +4509,11 @@ impl Render for Shell {
             show_classify_picker,
             has_confirm,
             has_menu,
+            inbox_unread,
         ) = {
             let s = self.state.read(cx);
+            let enabled = enabled_ids(&s.backend.cfg);
+            let inbox_unread = inbox_unread_count(&s.mailboxes, &enabled);
 
             (
                 s.sidebar_open,
@@ -4435,8 +4531,15 @@ impl Render for Shell {
                 s.show_classify_picker,
                 s.confirm.is_some(),
                 s.menu.is_some(),
+                inbox_unread,
             )
         };
+
+        if self.last_window_unread != Some(inbox_unread) {
+            self.last_window_unread = Some(inbox_unread);
+            #[cfg(not(test))]
+            window.set_window_title(&window_title(inbox_unread));
+        }
 
         if sidebar_open {
             if self.sidebar.is_none() {
@@ -5281,5 +5384,46 @@ mod tests {
             None
         );
         assert_eq!(next_prefetch_target(&[e1, e2], Some(&r1)), Some(r2));
+    }
+
+    #[test]
+    fn window_title_and_inbox_unread_rules() {
+        let mb = |account: &str, id: &str, role: Option<&str>, unread: i64| Mailbox {
+            unread,
+            ..mailbox_of(account, id, role)
+        };
+
+        // 0 enabled accounts -> 0 even when mailboxes have unread counts.
+        let boxes = [
+            mb("a", "a-in1", Some("inbox"), 2),
+            mb("a", "a-in2", Some("inbox"), 1),
+            mb("a", "a-neg", Some("inbox"), -3),
+            mb("a", "a-arch", Some("archive"), 5),
+            mb("b", "b-in", Some("inbox"), 4),
+            mb("disabled", "d-in", Some("inbox"), 9),
+            mb("unlisted", "u-in", Some("inbox"), 8),
+        ];
+
+        assert_eq!(inbox_unread_count(&boxes, &[]), 0);
+        assert_eq!(
+            inbox_unread_count(&[mb("disabled", "d-in", Some("inbox"), 9)], &ids(&["a"])),
+            0
+        );
+        assert_eq!(
+            inbox_unread_count(&[mb("unlisted", "u-in", Some("inbox"), 8)], &ids(&["a"])),
+            0
+        );
+        assert_eq!(
+            inbox_unread_count(&[mb("a", "a-neg", Some("inbox"), -5)], &ids(&["a"])),
+            0
+        );
+
+        // Two inbox-role mailboxes in `a` (2 + 1 = 3, negative clamped to 0)
+        // + second enabled account `b` inbox (4) = 7; archive (5), disabled (9), unlisted (8) excluded.
+        assert_eq!(inbox_unread_count(&boxes, &ids(&["a", "b"])), 7);
+
+        assert_eq!(window_title(0), "Posto");
+        assert_eq!(window_title(-2), "Posto");
+        assert_eq!(window_title(7), "(7) Posto");
     }
 }

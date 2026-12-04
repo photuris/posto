@@ -3,15 +3,16 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
-    TestSupportExt as _, px,
+    TestSupportExt as _, div, px,
 };
 use posto_core::shortcuts::{Action, Keymap};
 
 use crate::app::AppState;
 use crate::keymap;
-use crate::views::HEAD;
+use crate::views::{HEAD, text};
 
 /// Formats a toolbar button tooltip such as `Archive (e)` or
 /// `Archive (e) (3 selected)`.
@@ -39,18 +40,21 @@ pub fn render(state: Entity<AppState>, cx: &App) -> impl IntoElement + use<> {
         (IconName::Trash, "Delete", Action::Delete),
         (IconName::RefreshCw, "Sync", Action::Sync),
     ];
-    let items: Vec<(IconName, &'static str, Action, String)> = {
+    let (syncing, items): (bool, Vec<(IconName, &'static str, Action, String)>) = {
         let s = state.read(cx);
         let picked = s.selection.len();
+        let syncing = s.is_syncing();
 
-        buttons
+        let items = buttons
             .into_iter()
             .map(|(icon, label, action)| {
                 let tip = title(&s.keymap, picked, label, action);
 
                 (icon, label, action, tip)
             })
-            .collect()
+            .collect();
+
+        (syncing, items)
     };
 
     h_flex()
@@ -64,6 +68,17 @@ pub fn render(state: Entity<AppState>, cx: &App) -> impl IntoElement + use<> {
         .justify_end()
         .border_b_1()
         .border_color(cx.theme().border)
+        .when(syncing, |this| {
+            this.child(
+                div()
+                    .id("sync-indicator")
+                    .test_support()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .mr(px(4.0))
+                    .child(text::text("Syncing…")),
+            )
+        })
         .children(items.into_iter().map(|(icon, label, action, tip)| {
             let state = state.clone();
 

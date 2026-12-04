@@ -14,24 +14,31 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use gpui_kit::base::{Root, ScrollbarHandle};
 #[cfg(unix)]
 use gpui_kit::http_client::http::HeaderValue;
 use gpui_kit::http_client::{AsyncBody, HttpClient as _, Method, Request};
 #[cfg(unix)]
 use gpui_kit::http_client::{Response, Url};
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
-use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, MouseButton, TestAppContext, point, px};
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, ElementId, Entity, MouseButton, SharedString, TestAppContext,
+    point, px, size,
+};
 use posto_core::config::Config;
-use posto_core::store::{EmailBody, MsgRef};
+use posto_core::shortcuts::{Action, Keymap};
+use posto_core::store::{Address, Classified, EmailBody, EmailSummary, Mailbox, MsgRef};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use crate::app::{AppState, Menu, MenuKind};
+use crate::app::{AppState, Menu, MenuKind, Shell};
 use crate::bridge::{MailImages, Tokio};
-use crate::selection::Click;
+use crate::selection::{Click, Selection};
+use crate::state::Folder;
 use crate::ui_tests::{
     WAIT, backend_with, button, drive, has_text, in_app, runtime, setup, texts_in,
 };
+use crate::views::context_menu::message_menu_items;
 
 /// Minimal valid 1×1 transparent RGBA PNG used by remote-image tests.
 const PNG_1X1: &[u8] = &[
@@ -1138,5 +1145,710 @@ fn reader_cache_skips_recompute_on_unrelated_state_notify(cx: &mut TestAppContex
     assert!(
         !has_remote_bar,
         "remote-bar must disappear after replacing with a local-only body"
+    );
+}
+
+#[gpui_kit::test]
+fn reader_scroll_reset_keyboard_scroll_and_applied_badge(cx: &mut TestAppContext) {
+    use std::collections::BTreeMap;
+
+    let mut cfg = Config::default();
+
+    cfg.sync.refresh_minutes = 0;
+
+    let mut ui = backend_with(cfg);
+
+    ui.ui_test = true;
+    ui.store
+        .upsert_mailboxes(&[
+            Mailbox {
+                account_id: "default".into(),
+                id: "inbox".into(),
+                name: "Inbox".into(),
+                role: Some("inbox".into()),
+                parent_id: None,
+                sort_order: 0,
+                total: 3,
+                unread: 3,
+            },
+            Mailbox {
+                account_id: "default".into(),
+                id: "archive".into(),
+                name: "Archive".into(),
+                role: Some("archive".into()),
+                parent_id: None,
+                sort_order: 1,
+                total: 0,
+                unread: 0,
+            },
+        ])
+        .unwrap();
+
+    let make_email = |id: &str, ts: &str, subject: &str| EmailSummary {
+        account_id: "default".into(),
+        id: id.into(),
+        thread_id: format!("t-{id}"),
+        received_at: ts.into(),
+        from: vec![Address {
+            name: Some("Alice".into()),
+            email: "alice@example.com".into(),
+        }],
+        to: vec![Address {
+            name: None,
+            email: "me@example.com".into(),
+        }],
+        cc: vec![],
+        subject: subject.into(),
+        preview: String::new(),
+        size: 100,
+        has_attachment: false,
+        mailbox_ids: vec!["inbox".into()],
+        keywords: vec![],
+    };
+
+    ui.store
+        .upsert_emails(&[
+            make_email("e1", "2026-10-12T12:00:00Z", "Long classified message"),
+            make_email("e2", "2026-10-12T11:00:00Z", "Long unclassified message"),
+            make_email("e3", "2026-10-12T10:00:00Z", "Short message"),
+        ])
+        .unwrap();
+
+    let long_body = |tag: &str| -> String {
+        (0..100)
+            .map(|i| format!("{tag} line {i:03} with enough content to overflow the reader pane"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    for (id, text) in [
+        ("e1", long_body("First")),
+        ("e2", long_body("Second")),
+        ("e3", "Just one short line.".to_string()),
+    ] {
+        let mut body = make_body(Some(&text), None);
+        body.email_id = id.into();
+        ui.store.put_body("default", &body).unwrap();
+    }
+
+    // Seed an APPLIED classification on e1; leave e2 unclassified.
+    ui.store
+        .put_classification(&Classified {
+            account_id: "default".into(),
+            email_id: "e1".into(),
+            tray: "receipts".into(),
+            probs: BTreeMap::from([("receipts".into(), 0.88), ("promotional".into(), 0.12)]),
+            urgency: 2,
+            personal: 0.1,
+            action: 0.1,
+            unsure: false,
+            model: "jev-latest".into(),
+            input_tokens: 120,
+            classified_at: "2026-10-12T12:01:00Z".into(),
+            corrected_tray: None,
+            applied: true,
+            apply_error: None,
+        })
+        .unwrap();
+
+    let (window, state) = setup(ui, cx);
+    let reader = cx
+        .update_window(window, |_, window, cx| {
+            Root::read(window, cx)
+                .view()
+                .clone()
+                .downcast::<Shell>()
+                .expect("window root view is Shell")
+                .read(cx)
+                .reader()
+        })
+        .unwrap();
+
+    let scroll_metrics = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            let r = reader.read(cx);
+            let handle = r.body_scroll();
+
+            (
+                handle.offset().y,
+                ScrollbarHandle::viewport_bounds(handle).size.height,
+                ScrollbarHandle::content_size(handle).height,
+            )
+        })
+    };
+    let select_msg = |cx: &mut TestAppContext, key: &str| {
+        let msg_ref = MsgRef::parse(key).unwrap();
+
+        in_app(cx, &state, |s, cx| s.click_email(key, Click::Plain, cx));
+        drive(cx, window, &state, |s| {
+            s.body.as_ref().is_some_and(|(r, _)| *r == msg_ref)
+        });
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    };
+    let focus_body = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            let handle = reader.read(cx).body_focus_handle().clone();
+
+            window.focus(&handle, cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("reader-body").focused(), Some(true));
+        })
+        .unwrap();
+    };
+
+    // 1. Select e1: applied classification badge renders and body overflows viewport.
+    select_msg(cx, "default/e1");
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("reader-classification").is_some(),
+            "applied classification badge must render in reader header"
+        );
+    })
+    .unwrap();
+    assert!(
+        texts_in(cx, window, "reader-classification")
+            .concat()
+            .contains("Receipts · 88%")
+    );
+
+    let (y0, vp_h, content_h) = scroll_metrics(cx);
+    assert_eq!(y0, px(0.0));
+    assert!(
+        content_h > vp_h && vp_h > px(0.0),
+        "long body must overflow viewport: content={content_h:?} viewport={vp_h:?}"
+    );
+
+    // 2. Focus reader-body, press Space -> scrolls down; unrelated AppState notify keeps offset.
+    focus_body(cx);
+    cx.update_window(window, |_, window, cx| {
+        window.press("space", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let (y_after_space, _, _) = scroll_metrics(cx);
+    assert!(
+        y_after_space < px(0.0),
+        "Space in ReaderBody must scroll down, got {y_after_space:?}"
+    );
+
+    in_app(cx, &state, |s, cx| s.set_status("unrelated status", cx));
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    assert_eq!(
+        scroll_metrics(cx).0,
+        y_after_space,
+        "unrelated AppState notify must not reset reader scroll offset"
+    );
+
+    // 3. Press PageDown / Space repeatedly until bottom -> clamps exactly at -max_scroll.
+    for i in 0..40 {
+        let key = if i % 2 == 0 { "pagedown" } else { "space" };
+
+        cx.update_window(window, |_, window, cx| {
+            window.press(key, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    let (y_bottom, vp_h, content_h) = scroll_metrics(cx);
+    let max_scroll = (content_h - vp_h).max(px(0.0));
+
+    assert!(max_scroll > px(0.0));
+    assert_eq!(
+        y_bottom, -max_scroll,
+        "bottom scroll must clamp exactly at -max_scroll ({:?}), got {y_bottom:?}",
+        -max_scroll
+    );
+
+    // Extra PageDown at bottom stays clamped at exact -max_scroll immediately
+    // (before any layout re-clamp on the next frame).
+    cx.update_window(window, |_, window, cx| {
+        window.press("pagedown", cx);
+    })
+    .unwrap();
+    assert_eq!(
+        scroll_metrics(cx).0,
+        -max_scroll,
+        "extra PageDown at bottom must clamp inside scroll_page without overshooting"
+    );
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert_eq!(scroll_metrics(cx).0, -max_scroll);
+
+    // 4. Press Shift+Space / PageUp repeatedly -> moves up and clamps at px(0.0).
+    cx.update_window(window, |_, window, cx| {
+        window.press("shift-space", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let y_up_one = scroll_metrics(cx).0;
+    assert!(
+        y_up_one > y_bottom,
+        "Shift+Space must scroll up from {y_bottom:?}, got {y_up_one:?}"
+    );
+
+    for i in 0..40 {
+        let key = if i % 2 == 0 { "pageup" } else { "shift-space" };
+
+        cx.update_window(window, |_, window, cx| {
+            window.press(key, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+    assert_eq!(
+        scroll_metrics(cx).0,
+        px(0.0),
+        "PageUp/Shift+Space must clamp at px(0.0)"
+    );
+
+    // 5. Scroll down on long e1, then switch directly to long e2 (with e2's body
+    //    already ready before the next frame, so no intermediate Loading frame
+    //    clamps scroll) -> scroll resets to 0.0 and badge is absent.
+    let e2_ref = MsgRef::new("default", "e2");
+    let e2_body = cx
+        .read(|cx| state.read(cx).backend.store.body("default", "e2").unwrap())
+        .unwrap();
+
+    cx.update_window(window, |_, window, cx| {
+        window.press("space", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(scroll_metrics(cx).0 < px(0.0));
+
+    in_app(cx, &state, |s, cx| {
+        s.click_email("default/e2", Click::Plain, cx);
+        s.set_body(e2_ref.clone(), e2_body.clone());
+        cx.notify();
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("reader-classification").is_none(),
+            "unclassified message must not show classification badge"
+        );
+    })
+    .unwrap();
+    assert_eq!(
+        scroll_metrics(cx).0,
+        px(0.0),
+        "switching to another long message must reset scroll offset to 0.0"
+    );
+
+    // 6. Scroll down on long e2, clear selection (None), reselect e2 with body ready -> resets to 0.0.
+    focus_body(cx);
+    cx.update_window(window, |_, window, cx| {
+        window.press("space", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(scroll_metrics(cx).0 < px(0.0));
+
+    in_app(cx, &state, |s, cx| {
+        s.selection = Selection::default();
+        cx.notify();
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("reader-body").is_none());
+    })
+    .unwrap();
+
+    in_app(cx, &state, |s, cx| {
+        s.click_email("default/e2", Click::Plain, cx);
+        s.set_body(e2_ref, e2_body);
+        cx.notify();
+    });
+    cx.update_window(window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    assert_eq!(
+        scroll_metrics(cx).0,
+        px(0.0),
+        "clearing selection and reselecting the same message must reset scroll offset to 0.0"
+    );
+
+    // 7. Short 1-line body stays at 0.0 for all four scroll keys.
+    select_msg(cx, "default/e3");
+    focus_body(cx);
+    for key in ["space", "pagedown", "shift-space", "pageup"] {
+        cx.update_window(window, |_, window, cx| {
+            window.press(key, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert_eq!(
+            scroll_metrics(cx).0,
+            px(0.0),
+            "short body must stay at 0.0 after pressing {key}"
+        );
+    }
+
+    // 8. Space in focused search Input or Space/PageDown in an open Modal never scrolls reader-body.
+    select_msg(cx, "default/e1");
+    assert_eq!(scroll_metrics(cx).0, px(0.0));
+
+    cx.update_window(window, |_, window, cx| {
+        window.click("search", cx);
+        assert_eq!(window.find("search").focused(), Some(true));
+        window.press("space", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert_eq!(
+        scroll_metrics(cx).0,
+        px(0.0),
+        "Space inside search Input must not scroll reader-body"
+    );
+
+    in_app(cx, &state, |s, cx| {
+        s.clear_search(cx);
+        s.dispatch(Action::Move, false, cx);
+    });
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("picker").is_some());
+        window.press("space", cx);
+        window.press("pagedown", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert_eq!(
+        scroll_metrics(cx).0,
+        px(0.0),
+        "Space/PageDown while a modal is open must not scroll reader-body"
+    );
+}
+
+#[gpui_kit::test]
+fn context_menu_handles_single_mixed_and_short_viewport(cx: &mut TestAppContext) {
+    // Part 1: Pure helper assertions for 0, 1 (unread/unflagged & read/flagged),
+    // and 2 (mixed & all read+flagged) selections.
+    let km = Keymap::defaults();
+    let email = |id: &str, read: bool, flagged: bool| {
+        let mut keywords = Vec::new();
+        if read {
+            keywords.push("$seen".into());
+        }
+        if flagged {
+            keywords.push("$flagged".into());
+        }
+
+        EmailSummary {
+            account_id: "default".into(),
+            id: id.into(),
+            thread_id: format!("t-{id}"),
+            received_at: "2026-10-12T10:00:00Z".into(),
+            from: vec![],
+            to: vec![],
+            cc: vec![],
+            subject: id.into(),
+            preview: String::new(),
+            size: 10,
+            has_attachment: false,
+            mailbox_ids: vec!["inbox".into()],
+            keywords,
+        }
+    };
+    let shape = |items: Vec<(&'static str, String, Action, Option<String>)>| {
+        items
+            .into_iter()
+            .map(|(id, label, action, _)| (id, label, action))
+            .collect::<Vec<_>>()
+    };
+
+    assert!(message_menu_items(&[], &km).is_empty());
+
+    let unread_unflagged = email("u", false, false);
+    let read_flagged = email("rf", true, true);
+    let read_flagged_2 = email("rf2", true, true);
+
+    let single_unread = message_menu_items(&[&unread_unflagged], &km);
+    assert!(
+        single_unread.iter().all(|(_, _, _, chord)| chord.is_some()),
+        "default keymap should provide chord hints for every menu action: {single_unread:?}"
+    );
+    assert_eq!(
+        shape(single_unread),
+        vec![
+            ("menu-reply", "Reply".into(), Action::Reply),
+            ("menu-reply-all", "Reply all".into(), Action::ReplyAll),
+            ("menu-toggle-read", "Mark read".into(), Action::ToggleRead),
+            ("menu-toggle-flag", "Flag".into(), Action::ToggleFlag),
+            ("menu-move", "Move…".into(), Action::Move),
+            ("menu-label", "Labels…".into(), Action::Label),
+            ("menu-classify", "Classify as…".into(), Action::Classify),
+            ("menu-archive", "Archive".into(), Action::Archive),
+            ("menu-junk", "Junk".into(), Action::Junk),
+            ("menu-delete", "Delete".into(), Action::Delete),
+        ]
+    );
+
+    assert_eq!(
+        shape(message_menu_items(&[&read_flagged], &km)),
+        vec![
+            ("menu-reply", "Reply".into(), Action::Reply),
+            ("menu-reply-all", "Reply all".into(), Action::ReplyAll),
+            ("menu-toggle-read", "Mark unread".into(), Action::ToggleRead),
+            ("menu-toggle-flag", "Unflag".into(), Action::ToggleFlag),
+            ("menu-move", "Move…".into(), Action::Move),
+            ("menu-label", "Labels…".into(), Action::Label),
+            ("menu-classify", "Classify as…".into(), Action::Classify),
+            ("menu-archive", "Archive".into(), Action::Archive),
+            ("menu-junk", "Junk".into(), Action::Junk),
+            ("menu-delete", "Delete".into(), Action::Delete),
+        ]
+    );
+
+    assert_eq!(
+        shape(message_menu_items(&[&read_flagged, &unread_unflagged], &km)),
+        vec![
+            ("menu-toggle-read", "Mark read".into(), Action::ToggleRead),
+            ("menu-toggle-flag", "Flag".into(), Action::ToggleFlag),
+            ("menu-move", "Move…".into(), Action::Move),
+            ("menu-label", "Labels…".into(), Action::Label),
+            ("menu-classify", "Classify as…".into(), Action::Classify),
+            ("menu-archive", "Archive".into(), Action::Archive),
+            ("menu-junk", "Junk".into(), Action::Junk),
+            ("menu-delete", "Delete".into(), Action::Delete),
+        ]
+    );
+
+    assert_eq!(
+        shape(message_menu_items(&[&read_flagged, &read_flagged_2], &km)),
+        vec![
+            ("menu-toggle-read", "Mark unread".into(), Action::ToggleRead),
+            ("menu-toggle-flag", "Unflag".into(), Action::ToggleFlag),
+            ("menu-move", "Move…".into(), Action::Move),
+            ("menu-label", "Labels…".into(), Action::Label),
+            ("menu-classify", "Classify as…".into(), Action::Classify),
+            ("menu-archive", "Archive".into(), Action::Archive),
+            ("menu-junk", "Junk".into(), Action::Junk),
+            ("menu-delete", "Delete".into(), Action::Delete),
+        ]
+    );
+
+    // Part 2: UI test in a short 900×420 window.
+    let mut cfg = Config::default();
+
+    cfg.sync.refresh_minutes = 0;
+
+    let mut ui = backend_with(cfg);
+
+    ui.ui_test = true;
+    ui.store
+        .upsert_mailboxes(&[
+            Mailbox {
+                account_id: "default".into(),
+                id: "inbox".into(),
+                name: "Inbox".into(),
+                role: Some("inbox".into()),
+                parent_id: None,
+                sort_order: 0,
+                total: 2,
+                unread: 1,
+            },
+            Mailbox {
+                account_id: "default".into(),
+                id: "archive".into(),
+                name: "Archive".into(),
+                role: Some("archive".into()),
+                parent_id: None,
+                sort_order: 1,
+                total: 0,
+                unread: 0,
+            },
+            Mailbox {
+                account_id: "default".into(),
+                id: "trash".into(),
+                name: "Trash".into(),
+                role: Some("trash".into()),
+                parent_id: None,
+                sort_order: 2,
+                total: 2,
+                unread: 0,
+            },
+            Mailbox {
+                account_id: "default".into(),
+                id: "lbl".into(),
+                name: "Work".into(),
+                role: None,
+                parent_id: None,
+                sort_order: 3,
+                total: 1,
+                unread: 0,
+            },
+        ])
+        .unwrap();
+
+    let mut m1 = email("m1", true, true);
+    m1.received_at = "2026-10-12T12:00:00Z".into();
+    let mut m2 = email("m2", false, false);
+    m2.received_at = "2026-10-12T11:00:00Z".into();
+    let mut t_only = email("t-only", true, false);
+    t_only.received_at = "2026-10-12T12:00:00Z".into();
+    t_only.mailbox_ids = vec!["trash".into()];
+    let mut t_labelled = email("t-lbl", true, false);
+    t_labelled.received_at = "2026-10-12T11:00:00Z".into();
+    t_labelled.mailbox_ids = vec!["trash".into(), "lbl".into()];
+
+    ui.store
+        .upsert_emails(&[m1, m2, t_only, t_labelled])
+        .unwrap();
+
+    let store = ui.store.clone();
+    let (window, state) = setup(ui, cx);
+
+    cx.update_window(window, |_, window, cx| {
+        window.resize(size(px(900.0), px(420.0)));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let right_click_row = |cx: &mut TestAppContext, key: &str| {
+        let row_id = ElementId::from((ElementId::from("row"), SharedString::from(key.to_string())));
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let center = window.find(row_id).bounds().center();
+            window.pointer_down(center, MouseButton::Right, cx);
+            window.pointer_up(center, MouseButton::Right, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+
+    // Select mixed 2-row selection and right-click inside selection.
+    in_app(cx, &state, |s, cx| {
+        s.click_email("default/m1", Click::Plain, cx);
+        s.click_email("default/m2", Click::Toggle, cx);
+    });
+    right_click_row(cx, "default/m2");
+
+    let bounds = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("context-menu").bounds()
+        })
+        .unwrap();
+
+    assert!(bounds.origin.x >= px(0.0), "left overflow: {bounds:?}");
+    assert!(bounds.origin.y >= px(0.0), "top overflow: {bounds:?}");
+    assert!(
+        bounds.right() <= px(900.0),
+        "right overflow past 900: {bounds:?}"
+    );
+    assert!(
+        bounds.bottom() <= px(420.0),
+        "bottom overflow past 420: {bounds:?}"
+    );
+
+    let click_menu_item = |cx: &mut TestAppContext, id: &'static str, expected_label: &str| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let el = window.find(id);
+            assert_eq!(
+                el.label(),
+                Some(expected_label),
+                "unexpected label on context-menu item {id}"
+            );
+            let center = el.bounds().center();
+            window.pointer_down(center, MouseButton::Left, cx);
+            window.pointer_up(center, MouseButton::Left, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+
+    // Both read transitions: Mark read -> both read -> Mark unread -> both unread.
+    click_menu_item(cx, "menu-toggle-read", "Mark read");
+    assert!(!store.email("default", "m1").unwrap().unwrap().is_unread());
+    assert!(!store.email("default", "m2").unwrap().unwrap().is_unread());
+
+    right_click_row(cx, "default/m2");
+    click_menu_item(cx, "menu-toggle-read", "Mark unread");
+    assert!(store.email("default", "m1").unwrap().unwrap().is_unread());
+    assert!(store.email("default", "m2").unwrap().unwrap().is_unread());
+
+    // Both flag transitions: Flag -> both flagged -> Unflag -> both unflagged.
+    right_click_row(cx, "default/m2");
+    click_menu_item(cx, "menu-toggle-flag", "Flag");
+    assert!(store.email("default", "m1").unwrap().unwrap().is_flagged());
+    assert!(store.email("default", "m2").unwrap().unwrap().is_flagged());
+
+    right_click_row(cx, "default/m2");
+    click_menu_item(cx, "menu-toggle-flag", "Unflag");
+    assert!(!store.email("default", "m1").unwrap().unwrap().is_flagged());
+    assert!(!store.email("default", "m2").unwrap().unwrap().is_flagged());
+
+    // Move… closes context menu and opens Move picker.
+    right_click_row(cx, "default/m2");
+    click_menu_item(cx, "menu-move", "Move…");
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("context-menu").is_none());
+        assert!(window.try_find("picker").is_some());
+        window.press("escape", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Switch to Trash to test Delete on Trash-only vs Trash-plus-label rows.
+    in_app(cx, &state, |s, cx| {
+        s.select_mailbox(
+            Folder::Mailbox {
+                account_id: "default".into(),
+                id: "trash".into(),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    // (a) Trash-only row -> Delete opens permanent-delete confirm modal.
+    right_click_row(cx, "default/t-only");
+    click_menu_item(cx, "menu-delete", "Delete");
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("confirm").is_some(),
+            "deleting a Trash-only row from context menu must open permanent-delete confirm"
+        );
+        window.press("escape", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // (b) Trash-plus-label row -> Delete moves to Trash-only without permanent-delete confirm.
+    right_click_row(cx, "default/t-lbl");
+    click_menu_item(cx, "menu-delete", "Delete");
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("confirm").is_none(),
+            "deleting a single Trash-plus-label row must move to Trash-only without confirm"
+        );
+    })
+    .unwrap();
+    assert_eq!(
+        store
+            .email("default", "t-lbl")
+            .unwrap()
+            .unwrap()
+            .mailbox_ids,
+        vec!["trash".to_string()]
     );
 }

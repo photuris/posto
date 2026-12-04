@@ -1,24 +1,30 @@
 //! Shell layout, keybinding context, focus net, and theme UI tests.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui_kit::base::Root;
 use gpui_kit::component::{ActiveTheme as _, try_parse_color};
-use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+use gpui_kit::test::{TestEventExt as _, TestInput, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, ElementId, Entity, Point, SharedString, TestAppContext, px,
-    size,
+    AnyWindowHandle, AppContext as _, ElementId, ElementInputHandler, Entity, MouseButton, Point,
+    SharedString, TestAppContext, px, size,
 };
-use posto_core::config::Config;
-use posto_core::store::{Address, EmailSummary, Mailbox};
+use posto_core::config::{Account, Config};
+use posto_core::provider::Connection;
+use posto_core::store::{Address, Classified, EmailSummary, Mailbox};
 use posto_core::theme::Theme;
 
 use crate::app::{AppState, PAGE, Shell};
 use crate::selection::Click;
-use crate::ui_tests::{WAIT, backend_with, in_app, setup, setup_with_theme_path, value_of};
+use crate::state::Folder;
+use crate::ui_tests::{
+    WAIT, backend_with, drive, in_app, runtime, setup, setup_with_theme_path, texts_in, value_of,
+};
 
 /// Builds a seeded UI-test backend and opens the shell window on its inbox.
 fn seeded_shell(
@@ -619,4 +625,657 @@ fn virtual_list_renders_only_visible_window_for_large_folder(cx: &mut TestAppCon
         load_more_present,
         "load-more button must be reachable after scrolling to bottom"
     );
+}
+
+#[gpui_kit::test]
+fn unread_filter_past_first_page_focused_search_and_sync_indicator(cx: &mut TestAppContext) {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    cx.executor().allow_parking();
+
+    // ── Part A: Unread filter applies BEFORE LIMIT in Inbox, Search, 2-account Unsure, and Triage ──
+    let mut cfg = Config::default();
+    cfg.sync.refresh_minutes = 0;
+    cfg.accounts[0].name = "Home".into();
+    cfg.add_account(Account::new("work", "w@x.io")).unwrap();
+    cfg.accounts[1].name = "Work".into();
+
+    let mut ui = backend_with(cfg);
+    ui.ui_test = true;
+
+    ui.store
+        .upsert_mailboxes(&[
+            Mailbox {
+                account_id: "default".into(),
+                id: "in-a".into(),
+                name: "Inbox".into(),
+                role: Some("inbox".into()),
+                parent_id: None,
+                sort_order: 0,
+                total: 206,
+                unread: 1,
+            },
+            Mailbox {
+                account_id: "default".into(),
+                id: "arch-a".into(),
+                name: "Archive".into(),
+                role: Some("archive".into()),
+                parent_id: None,
+                sort_order: 1,
+                total: 309,
+                unread: 1,
+            },
+            Mailbox {
+                account_id: "work".into(),
+                id: "in-b".into(),
+                name: "Inbox".into(),
+                role: Some("inbox".into()),
+                parent_id: None,
+                sort_order: 0,
+                total: 206,
+                unread: 1,
+            },
+            Mailbox {
+                account_id: "work".into(),
+                id: "arch-b".into(),
+                name: "Archive".into(),
+                role: Some("archive".into()),
+                parent_id: None,
+                sort_order: 1,
+                total: 103,
+                unread: 1,
+            },
+        ])
+        .unwrap();
+
+    let ts = |secs: i64| {
+        chrono::DateTime::from_timestamp(secs, 0)
+            .unwrap()
+            .to_rfc3339()
+    };
+    let make_email = |account: &str,
+                      id: &str,
+                      received_at: String,
+                      subject: &str,
+                      mailbox: &str,
+                      keywords: &[&str]| EmailSummary {
+        account_id: account.into(),
+        id: id.into(),
+        thread_id: format!("t-{account}-{id}"),
+        received_at,
+        from: vec![Address {
+            name: Some("Sender".into()),
+            email: "sender@example.com".into(),
+        }],
+        to: vec![],
+        cc: vec![],
+        subject: subject.into(),
+        preview: String::new(),
+        size: 64,
+        has_attachment: false,
+        mailbox_ids: vec![mailbox.into()],
+        keywords: keywords.iter().map(|k| (*k).to_string()).collect(),
+    };
+
+    let mut emails = Vec::new();
+    let mut unsure_rows = Vec::new();
+
+    // 1. Inbox (newest-first): 205 read emails NEWER than 1 unread email.
+    for i in 0..205i64 {
+        emails.push(make_email(
+            "default",
+            &format!("in-read-{i:03}"),
+            ts(1_760_100_000 - i * 60),
+            &format!("Inbox read {i}"),
+            "in-a",
+            &["$seen"],
+        ));
+    }
+    emails.push(make_email(
+        "default",
+        "in-unread",
+        ts(1_760_000_000),
+        "Inbox hidden unread",
+        "in-a",
+        &[],
+    ));
+
+    // 2. Search ("needle", newest-first): 205 read emails NEWER than 1 unread email.
+    for i in 0..205i64 {
+        emails.push(make_email(
+            "default",
+            &format!("sr-read-{i:03}"),
+            ts(1_760_200_000 - i * 60),
+            &format!("needle read {i}"),
+            "arch-a",
+            &["$seen"],
+        ));
+    }
+    emails.push(make_email(
+        "default",
+        "sr-unread",
+        ts(1_760_000_100),
+        "needle hidden unread",
+        "arch-a",
+        &[],
+    ));
+
+    // 3. 2-account Unsure (newest-first): 205 read unsure emails across 2 accounts NEWER than 1 unread.
+    for i in 0..205i64 {
+        let (acc, mb) = if i % 2 == 0 {
+            ("default", "arch-a")
+        } else {
+            ("work", "arch-b")
+        };
+        let id = format!("un-read-{i:03}");
+        emails.push(make_email(
+            acc,
+            &id,
+            ts(1_760_300_000 - i * 60),
+            &format!("Unsure read {i}"),
+            mb,
+            &["$seen"],
+        ));
+        unsure_rows.push(Classified {
+            account_id: acc.into(),
+            email_id: id,
+            tray: "receipts".into(),
+            probs: BTreeMap::from([("receipts".into(), 0.51), ("promotional".into(), 0.49)]),
+            urgency: 1,
+            personal: 0.1,
+            action: 0.0,
+            unsure: true,
+            model: "jev-latest".into(),
+            input_tokens: 50,
+            classified_at: ts(1_760_300_000),
+            corrected_tray: None,
+            applied: false,
+            apply_error: None,
+        });
+    }
+    emails.push(make_email(
+        "work",
+        "un-unread",
+        ts(1_760_000_200),
+        "Unsure hidden unread",
+        "arch-b",
+        &[],
+    ));
+    unsure_rows.push(Classified {
+        account_id: "work".into(),
+        email_id: "un-unread".into(),
+        tray: "receipts".into(),
+        probs: BTreeMap::from([("receipts".into(), 0.51), ("promotional".into(), 0.49)]),
+        urgency: 1,
+        personal: 0.1,
+        action: 0.0,
+        unsure: true,
+        model: "jev-latest".into(),
+        input_tokens: 50,
+        classified_at: ts(1_760_000_200),
+        corrected_tray: None,
+        applied: false,
+        apply_error: None,
+    });
+
+    // 4. Triage (oldest-first!): 205 read flagged inbox emails OLDER than 1 unread flagged inbox email.
+    for i in 0..205i64 {
+        emails.push(make_email(
+            "work",
+            &format!("tr-read-{i:03}"),
+            ts(1_740_000_000 + i * 60),
+            &format!("Triage read {i}"),
+            "in-b",
+            &["$seen", "$flagged"],
+        ));
+    }
+    emails.push(make_email(
+        "work",
+        "tr-unread",
+        ts(1_750_000_000),
+        "Triage hidden unread",
+        "in-b",
+        &["$flagged"],
+    ));
+
+    ui.store.upsert_emails(&emails).unwrap();
+    for row in &unsure_rows {
+        ui.store.put_classification(row).unwrap();
+    }
+
+    let (window, state) = setup(ui, cx);
+
+    let click_filter_unread = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let center = window.find("filter-unread").bounds().center();
+            window.pointer_down(center, MouseButton::Left, cx);
+            window.pointer_up(center, MouseButton::Left, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let listed_ids = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            state
+                .read(cx)
+                .emails
+                .iter()
+                .map(|e| e.id.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+
+    // Inbox (single mailbox, newest-first)
+    in_app(cx, &state, |s, cx| {
+        s.select_mailbox(
+            Folder::Mailbox {
+                account_id: "default".into(),
+                id: "in-a".into(),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let before = listed_ids(cx);
+    assert_eq!(before.len(), PAGE as usize);
+    assert!(
+        !before.contains(&"in-unread".to_string()),
+        "unfiltered Inbox first page must omit older unread email"
+    );
+    click_filter_unread(cx);
+    assert!(cx.read(|cx| state.read(cx).unread_only));
+    assert_eq!(listed_ids(cx), vec!["in-unread".to_string()]);
+    click_filter_unread(cx);
+    assert!(!cx.read(|cx| state.read(cx).unread_only));
+    assert_eq!(listed_ids(cx).len(), PAGE as usize);
+
+    // Search ("needle", newest-first)
+    in_app(cx, &state, |s, cx| {
+        s.search_query = "needle".into();
+        s.reload_list(cx).detach();
+    });
+    cx.run_until_parked();
+    let before = listed_ids(cx);
+    assert_eq!(before.len(), PAGE as usize);
+    assert!(
+        !before.contains(&"sr-unread".to_string()),
+        "unfiltered Search first page must omit older unread email"
+    );
+    click_filter_unread(cx);
+    assert_eq!(listed_ids(cx), vec!["sr-unread".to_string()]);
+    click_filter_unread(cx);
+    assert_eq!(listed_ids(cx).len(), PAGE as usize);
+
+    // 2-account Unsure (newest-first)
+    in_app(cx, &state, |s, cx| {
+        s.select_mailbox(Folder::Unsure, cx);
+    });
+    cx.run_until_parked();
+    let before = listed_ids(cx);
+    assert_eq!(before.len(), PAGE as usize);
+    assert!(
+        !before.contains(&"un-unread".to_string()),
+        "unfiltered 2-account Unsure first page must omit older unread email"
+    );
+    click_filter_unread(cx);
+    assert_eq!(listed_ids(cx), vec!["un-unread".to_string()]);
+    click_filter_unread(cx);
+    assert_eq!(listed_ids(cx).len(), PAGE as usize);
+
+    // Triage (oldest-first!)
+    in_app(cx, &state, |s, cx| {
+        s.select_mailbox(Folder::Triage, cx);
+    });
+    cx.run_until_parked();
+    let before = listed_ids(cx);
+    assert_eq!(before.len(), PAGE as usize);
+    assert!(
+        !before.contains(&"tr-unread".to_string()),
+        "unfiltered Triage first page (oldest-first) must omit newer unread email"
+    );
+    click_filter_unread(cx);
+    assert_eq!(listed_ids(cx), vec!["tr-unread".to_string()]);
+
+    // Switching folder via select_mailbox resets unread_only back to false.
+    in_app(cx, &state, |s, cx| {
+        s.select_mailbox(
+            Folder::Mailbox {
+                account_id: "default".into(),
+                id: "in-a".into(),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(!cx.read(|cx| state.read(cx).unread_only));
+
+    // ── Part B: Focused search refresh + IME + single-update queued-input clear race ──
+    let sidebar = cx
+        .update_window(window, |_, window, cx| {
+            Root::read(window, cx)
+                .view()
+                .clone()
+                .downcast::<Shell>()
+                .expect("window root view is Shell")
+                .read(cx)
+                .sidebar()
+                .expect("sidebar mounted")
+        })
+        .unwrap();
+    let search_entity = cx.read(|cx| sidebar.read(cx).search_input());
+
+    // Focus search input, type "draft" + marked IME text "日本", verify clear-search appears.
+    let marked_before = cx
+        .update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            assert!(window.try_find("clear-search").is_none());
+            window.click("search", cx);
+            assert_eq!(window.find("search").focused(), Some(true));
+            window.input("draft", cx);
+
+            let bounds = window.find("search").bounds();
+            let mut input = TestInput::new(
+                ElementInputHandler::new(bounds, search_entity.clone()),
+                window,
+            );
+            input.compose_text(None, "日本", Some(2..2), cx);
+            let marked = input.marked_text_range(cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("clear-search").is_some(),
+                "clear-search button must appear while search input is non-empty"
+            );
+            marked
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(marked_before.is_some(), "IME marked text range must exist");
+    assert_eq!(
+        cx.read(|cx| search_entity.read(cx).value().to_string()),
+        "draft日本"
+    );
+
+    // External state mutation WITHOUT bumping search_replace_rev must NOT overwrite focused input or IME range.
+    in_app(cx, &state, |s, cx| {
+        s.search_query = "external".into();
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let marked_after = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("search").focused(), Some(true));
+
+            let bounds = window.find("search").bounds();
+            let mut input = TestInput::new(
+                ElementInputHandler::new(bounds, search_entity.clone()),
+                window,
+            );
+            input.marked_text_range(cx)
+        })
+        .unwrap();
+    assert_eq!(
+        cx.read(|cx| search_entity.read(cx).value().to_string()),
+        "draft日本",
+        "external refresh must not overwrite focused search input"
+    );
+    assert_eq!(
+        marked_after, marked_before,
+        "external refresh must preserve IME marked text range while focused"
+    );
+
+    // Blurring the search field reconciles it to the external value.
+    cx.update_window(window, |_, window, cx| {
+        window.blur(cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| search_entity.read(cx).value().to_string()),
+        "external",
+        "blurring search input must reconcile to external search_query"
+    );
+
+    // Single-update queued-input clear race — Delivery Order 1: input updated, then clear_search in same update.
+    cx.update_window(window, |_, window, cx| {
+        search_entity.update(cx, |input, cx| input.set_value("stale-1", window, cx));
+        state.update(cx, |s, cx| s.clear_search(cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    assert_eq!(cx.read(|cx| search_entity.read(cx).value().to_string()), "");
+    assert_eq!(cx.read(|cx| state.read(cx).search_query.clone()), "");
+
+    // Single-update queued-input clear race — Delivery Order 2: clear_search first, then stale input in same update.
+    cx.update_window(window, |_, window, cx| {
+        state.update(cx, |s, cx| s.clear_search(cx));
+        search_entity.update(cx, |input, cx| input.set_value("stale-2", window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    assert_eq!(cx.read(|cx| search_entity.read(cx).value().to_string()), "");
+    assert_eq!(cx.read(|cx| state.read(cx).search_query.clone()), "");
+
+    // Clicking clear-search with a 250ms debounce timer in flight clears immediately and ignores stale timer.
+    cx.update_window(window, |_, window, cx| {
+        window.click("search", cx);
+        window.input("invoice", cx);
+        window.render_frame(cx);
+        let center = window.find("clear-search").bounds().center();
+        window.pointer_down(center, MouseButton::Left, cx);
+        window.pointer_up(center, MouseButton::Left, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    assert_eq!(cx.read(|cx| state.read(cx).search_query.clone()), "");
+    assert_eq!(value_of(cx, window, "search"), "");
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("clear-search").is_none());
+    })
+    .unwrap();
+
+    // ── Part C: Isolated background sync indicator & notification isolation ──
+    struct GatedEmptyJmap {
+        requested: Arc<AtomicBool>,
+        release: Arc<AtomicBool>,
+    }
+
+    impl wiremock::Respond for GatedEmptyJmap {
+        fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+            self.requested.store(true, Ordering::SeqCst);
+
+            while !self.release.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let calls = body["methodCalls"].as_array().unwrap();
+            let mut responses = Vec::new();
+
+            for call in calls {
+                let name = call[0].as_str().unwrap();
+                let call_id = call[2].as_str().unwrap();
+                let res = match name {
+                    "Mailbox/get" => serde_json::json!({
+                        "accountId": "a",
+                        "state": "m1",
+                        "list": []
+                    }),
+                    "Identity/get" => serde_json::json!({
+                        "accountId": "a",
+                        "state": "i1",
+                        "list": []
+                    }),
+                    "Email/get" => serde_json::json!({
+                        "accountId": "a",
+                        "state": "e1",
+                        "list": [],
+                        "notFound": []
+                    }),
+                    "Email/query" => serde_json::json!({
+                        "accountId": "a",
+                        "queryState": "q1",
+                        "canCalculateChanges": false,
+                        "position": 0,
+                        "ids": []
+                    }),
+                    "Email/changes" => serde_json::json!({
+                        "accountId": "a",
+                        "oldState": "e1",
+                        "newState": "e1",
+                        "hasMoreChanges": false,
+                        "created": [],
+                        "updated": [],
+                        "destroyed": []
+                    }),
+                    other => panic!("unexpected JMAP method in sync indicator test: {other}"),
+                };
+
+                responses.push(serde_json::json!([name, res, call_id]));
+            }
+
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "methodResponses": responses }))
+        }
+    }
+
+    let requested = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let (server, client) = runtime().block_on(async {
+        let server = MockServer::start().await;
+        let session = include_str!("../../../posto-core/tests/fixtures/session.json")
+            .replace("{{base}}", &server.uri());
+
+        Mock::given(method("GET"))
+            .and(path("/session"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(session)
+                    .insert_header("content-type", "application/json"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api"))
+            .respond_with(GatedEmptyJmap {
+                requested: Arc::clone(&requested),
+                release: Arc::clone(&release),
+            })
+            .mount(&server)
+            .await;
+
+        let client = Connection::connect_jmap(&format!("{}/session", server.uri()), "tok")
+            .await
+            .unwrap();
+
+        (server, client)
+    });
+    let _keep_server_alive = server;
+
+    let lock_dir = tempfile::tempdir().unwrap();
+    let mut sync_cfg = Config::default();
+    sync_cfg.sync.refresh_minutes = 0;
+    sync_cfg.classify.enabled = false;
+
+    let mut sync_backend = backend_with(sync_cfg);
+    sync_backend.ui_test = false;
+    sync_backend
+        .clients
+        .insert("default".into(), Arc::new(client));
+
+    let (sync_window, sync_state) = setup(sync_backend, cx);
+    in_app(cx, &sync_state, |s, _| {
+        s.sync_lock_path = Some(lock_dir.path().join("sync.lock"));
+    });
+
+    let notified_syncing_true = Rc::new(Cell::new(0usize));
+    let notified_syncing_false = Rc::new(Cell::new(0usize));
+    let _obs = cx.update(|cx| {
+        let n_true = Rc::clone(&notified_syncing_true);
+        let n_false = Rc::clone(&notified_syncing_false);
+
+        cx.observe(&sync_state, move |state, cx| {
+            if state.read(cx).is_syncing() {
+                n_true.set(n_true.get() + 1);
+            } else {
+                n_false.set(n_false.get() + 1);
+            }
+        })
+    });
+
+    // Trigger background sync (manual = false): never calls set_status for 0 new emails.
+    in_app(cx, &sync_state, |s, cx| {
+        s.run_sync(false, cx).detach();
+    });
+
+    // 1. Wait until server receives the JMAP request -> observer fired, status empty, sync-indicator visible.
+    let deadline = Instant::now() + WAIT;
+    while !requested.load(Ordering::SeqCst) && Instant::now() < deadline {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        requested.load(Ordering::SeqCst),
+        "background sync did not reach fake JMAP server within {WAIT:?}"
+    );
+    cx.run_until_parked();
+
+    assert!(
+        notified_syncing_true.get() > 0,
+        "AppState observer must fire when syncing transitions to true"
+    );
+    assert!(cx.read(|cx| sync_state.read(cx).is_syncing()));
+    assert!(
+        cx.read(|cx| sync_state.read(cx).status.is_empty()),
+        "background sync must not set status toast"
+    );
+    cx.update_window(sync_window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("sync-indicator").is_some(),
+            "sync-indicator must render while syncing"
+        );
+    })
+    .unwrap();
+    assert_eq!(
+        texts_in(cx, sync_window, "sync-indicator"),
+        vec!["Syncing…"]
+    );
+
+    // 2. Release server response -> wait for sync completion -> observer fired on false, status empty, indicator gone.
+    let false_before_release = notified_syncing_false.get();
+    release.store(true, Ordering::SeqCst);
+    drive(cx, sync_window, &sync_state, |s| !s.is_syncing());
+
+    assert!(
+        notified_syncing_false.get() > false_before_release,
+        "AppState observer must fire when syncing returns to false"
+    );
+    assert!(
+        cx.read(|cx| sync_state.read(cx).status.is_empty()),
+        "background sync with 0 new emails must keep status empty"
+    );
+    cx.update_window(sync_window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("sync-indicator").is_none(),
+            "sync-indicator must disappear after sync finishes"
+        );
+    })
+    .unwrap();
 }

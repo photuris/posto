@@ -1,15 +1,18 @@
 //! Right-click context menu driven by [`AppState::menu`].
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Context, Entity, FocusHandle, InteractiveElement as _, IntoElement, KeyBinding, MouseButton,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
-    TestSupportExt as _, Window, anchored, div, point, px,
+    App, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement, KeyBinding,
+    MouseButton, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
+    Subscription, TestSupportExt as _, Window, anchored, div, point, px,
 };
-use posto_core::shortcuts::Action;
+use posto_core::shortcuts::{Action, Keymap};
+use posto_core::store::EmailSummary;
 
-use crate::app::{AppState, MenuKind};
+use crate::app::{AppState, MenuKind, selected_emails};
+use crate::keymap;
 use crate::views::{MENU_MIN_WIDTH, RADIUS_MD, text};
 
 gpui_kit::actions!(posto_menu, [MenuClose]);
@@ -17,6 +20,51 @@ gpui_kit::actions!(posto_menu, [MenuClose]);
 /// Fixed key binding for the context menu.
 pub fn bindings() -> Vec<KeyBinding> {
     vec![KeyBinding::new("escape", MenuClose, Some("ContextMenu"))]
+}
+
+/// Returns the ordered right-click context menu entries for `selected`, with
+/// each action's first shortcut chord from `keymap`.
+pub fn message_menu_items(
+    selected: &[&EmailSummary],
+    keymap: &Keymap,
+) -> Vec<(&'static str, String, Action, Option<String>)> {
+    if selected.is_empty() {
+        return Vec::new();
+    }
+
+    let mut items = Vec::with_capacity(if selected.len() == 1 { 10 } else { 8 });
+    let mut push = |id: &'static str, label: &str, action: Action| {
+        let chord = keymap.chord_for(action).map(|c| keymap::chord_text(&c));
+
+        items.push((id, label.to_string(), action, chord));
+    };
+
+    if selected.len() == 1 {
+        push("menu-reply", "Reply", Action::Reply);
+        push("menu-reply-all", "Reply all", Action::ReplyAll);
+    }
+
+    let read_label = if selected.iter().any(|e| e.is_unread()) {
+        "Mark read"
+    } else {
+        "Mark unread"
+    };
+    let flag_label = if selected.iter().any(|e| !e.is_flagged()) {
+        "Flag"
+    } else {
+        "Unflag"
+    };
+
+    push("menu-toggle-read", read_label, Action::ToggleRead);
+    push("menu-toggle-flag", flag_label, Action::ToggleFlag);
+    push("menu-move", "Move…", Action::Move);
+    push("menu-label", "Labels…", Action::Label);
+    push("menu-classify", "Classify as…", Action::Classify);
+    push("menu-archive", "Archive", Action::Archive);
+    push("menu-junk", "Junk", Action::Junk);
+    push("menu-delete", "Delete", Action::Delete);
+
+    items
 }
 
 /// Transparent backdrop and anchored popup menu shown at the right-click
@@ -63,10 +111,13 @@ impl ContextMenuView {
         });
     }
 
-    /// Builds a left-aligned menu action button.
+    /// Builds a left-aligned menu action button with an optional right-aligned
+    /// shortcut chord hint.
     fn item_button(
         id: &'static str,
         label: String,
+        chord: Option<String>,
+        cx: &App,
         on_click: impl Fn(&mut Window, &mut gpui_kit::App) + 'static,
     ) -> impl IntoElement {
         Button::new(id)
@@ -75,13 +126,30 @@ impl ContextMenuView {
             .w_full()
             .accessibility_label(label.clone())
             .child(
-                div()
+                h_flex()
                     .flex_1()
                     .min_w_0()
-                    .overflow_hidden()
-                    .flex()
                     .items_center()
-                    .child(text::text(label)),
+                    .justify_between()
+                    .gap(px(16.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(text::text(label)),
+                    )
+                    .when_some(chord, |this, hint| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(text::text(hint)),
+                        )
+                    }),
             )
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();
@@ -101,28 +169,36 @@ impl Render for ContextMenuView {
         match menu.kind {
             MenuKind::Empty { name, .. } => {
                 items.push(
-                    Self::item_button("menu-empty", format!("Empty {name}…"), move |_, cx| {
-                        state.update(cx, |s, cx| s.confirm_empty(cx));
-                    })
+                    Self::item_button(
+                        "menu-empty",
+                        format!("Empty {name}…"),
+                        None,
+                        cx,
+                        move |_, cx| {
+                            state.update(cx, |s, cx| s.confirm_empty(cx));
+                        },
+                    )
                     .into_any_element(),
                 );
             }
             MenuKind::Messages => {
-                let state_archive = state.clone();
-                let state_delete = state;
+                let menu_entries = {
+                    let s = self.state.read(cx);
+                    let selected = selected_emails(&s.emails, &s.selection);
 
-                items.push(
-                    Self::item_button("menu-archive", "Archive".into(), move |_, cx| {
-                        state_archive.update(cx, |s, cx| s.menu_action(Action::Archive, cx));
-                    })
-                    .into_any_element(),
-                );
-                items.push(
-                    Self::item_button("menu-delete", "Delete".into(), move |_, cx| {
-                        state_delete.update(cx, |s, cx| s.menu_action(Action::Delete, cx));
-                    })
-                    .into_any_element(),
-                );
+                    message_menu_items(&selected, &s.keymap)
+                };
+
+                for (id, label, action, chord) in menu_entries {
+                    let state = state.clone();
+
+                    items.push(
+                        Self::item_button(id, label, chord, cx, move |_, cx| {
+                            state.update(cx, |s, cx| s.menu_action(action, cx));
+                        })
+                        .into_any_element(),
+                    );
+                }
             }
         }
 
@@ -132,6 +208,8 @@ impl Render for ContextMenuView {
             .track_focus(&self.focus)
             .key_context("Modal ContextMenu")
             .min_w(px(MENU_MIN_WIDTH))
+            .max_h(px(360.0))
+            .overflow_y_scroll()
             .p(px(4.0))
             .rounded(px(RADIUS_MD))
             .bg(cx.theme().background)

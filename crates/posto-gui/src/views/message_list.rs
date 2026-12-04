@@ -13,8 +13,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, VirtualListScrollHandle, h_flex, v_flex,
-    v_virtual_list,
+    ActiveTheme as _, Icon, Selectable as _, Sizable as _, StyledExt as _, VirtualListScrollHandle,
+    h_flex, v_flex, v_virtual_list,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -683,10 +683,10 @@ impl MessageListView {
 impl Render for MessageListView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let today = chrono::Local::now().date_naive();
-        let (list_rev, picked, sidebar_open) = {
+        let (list_rev, picked, sidebar_open, unread_only) = {
             let s = self.state.read(cx);
 
-            (s.list_rev, s.selection.len(), s.sidebar_open)
+            (s.list_rev, s.selection.len(), s.sidebar_open, s.unread_only)
         };
 
         if self.cache_key != Some((list_rev, today)) {
@@ -733,7 +733,25 @@ impl Render for MessageListView {
                                 )
                             }),
                     ),
-            );
+            )
+            .child(text::labelled(
+                Button::new("filter-unread")
+                    .ghost()
+                    .xsmall()
+                    .selected(unread_only)
+                    .label("Unread")
+                    .tooltip("Show unread messages only")
+                    .when(unread_only, |btn| {
+                        btn.text_color(cx.theme().primary).font_semibold()
+                    })
+                    .on_click({
+                        let state = self.state.clone();
+                        move |_, _, cx| {
+                            state.update(cx, |s, cx| s.toggle_unread_only(cx));
+                        }
+                    }),
+                "Unread",
+            ));
 
         let body = if self.rows.is_empty() {
             v_flex()

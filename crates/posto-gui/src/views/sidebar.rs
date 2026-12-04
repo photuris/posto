@@ -3,15 +3,16 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Selectable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, ElementId, Entity, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, TestSupportExt as _, Window, div, px,
+    App, AppContext as _, Context, ElementId, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
+    px,
 };
 use posto_core::store::mailbox_groups;
 
@@ -190,6 +191,8 @@ pub struct SidebarView {
     sync: ValueSync,
     /// Last `search_query` value forwarded from or synchronised with `state`.
     last_state_query: String,
+    /// Last explicit replacement revision observed from `state.search_replace_rev`.
+    last_replace_rev: u64,
     /// Subscriptions keeping the search input and state in sync.
     _subs: Vec<Subscription>,
 }
@@ -197,7 +200,11 @@ pub struct SidebarView {
 impl SidebarView {
     /// Creates a new [`SidebarView`] bound to `state`.
     pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let initial_query = state.read(cx).search_query.clone();
+        let (initial_query, initial_replace_rev) = {
+            let s = state.read(cx);
+
+            (s.search_query.clone(), s.search_replace_rev)
+        };
         let search = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Search")
@@ -206,14 +213,18 @@ impl SidebarView {
         });
         let state_for_own = state.clone();
         let state_for_val = state.clone();
+        let state_for_blur = state.clone();
         let (sync, mut subs) = observe_value(
             &search,
             window,
             cx,
             move |this: &mut Self, cx| {
-                let query = state_for_own.read(cx).search_query.clone();
+                let s = state_for_own.read(cx);
 
-                if query != this.last_state_query {
+                if s.search_replace_rev != this.last_replace_rev {
+                    let query = s.search_query.clone();
+
+                    this.last_replace_rev = s.search_replace_rev;
                     this.last_state_query = query.clone();
                     Ownership::Replace(query)
                 } else {
@@ -223,12 +234,45 @@ impl SidebarView {
             move |this: &mut Self, value, _, cx| {
                 this.last_state_query = value.clone();
                 state_for_val.update(cx, |s, cx| s.search_input(value, cx));
+                cx.notify();
+            },
+        );
+        let blur_sub = cx.subscribe_in(
+            &search,
+            window,
+            move |this: &mut Self, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Blur) {
+                    let (query, replace_rev) = {
+                        let s = state_for_blur.read(cx);
+
+                        (s.search_query.clone(), s.search_replace_rev)
+                    };
+
+                    this.last_replace_rev = replace_rev;
+                    this.last_state_query = query.clone();
+
+                    if input.read(cx).value().as_str() != query {
+                        this.sync.set_value(input, query, window, cx);
+                    }
+
+                    cx.notify();
+                }
             },
         );
         let state_obs = cx.observe_in(&state, window, |this, state, window, cx| {
-            let query = state.read(cx).search_query.clone();
+            let (query, replace_rev) = {
+                let s = state.read(cx);
 
-            if query != this.last_state_query {
+                (s.search_query.clone(), s.search_replace_rev)
+            };
+
+            if replace_rev != this.last_replace_rev {
+                this.last_replace_rev = replace_rev;
+                this.last_state_query = query.clone();
+                this.sync.set_value(&this.search, query, window, cx);
+            } else if query != this.last_state_query
+                && !this.search.read(cx).focus_handle(cx).is_focused(window)
+            {
                 this.last_state_query = query.clone();
                 this.sync.set_value(&this.search, query, window, cx);
             }
@@ -236,6 +280,7 @@ impl SidebarView {
             cx.notify();
         });
 
+        subs.push(blur_sub);
         subs.push(state_obs);
 
         Self {
@@ -243,6 +288,7 @@ impl SidebarView {
             search,
             sync,
             last_state_query: initial_query,
+            last_replace_rev: initial_replace_rev,
             _subs: subs,
         }
     }
@@ -250,6 +296,12 @@ impl SidebarView {
     /// Moves keyboard focus into the sidebar's search input.
     pub fn focus_search(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.search.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    /// Returns the search [`InputState`] entity for focused-input race tests.
+    #[cfg(test)]
+    pub fn search_input(&self) -> Entity<InputState> {
+        self.search.clone()
     }
 }
 
@@ -473,6 +525,7 @@ impl Render for SidebarView {
             );
         }
 
+        let has_search_text = !self.search.read(cx).value().is_empty();
         let head = h_flex()
             .flex_none()
             .h(px(HEAD))
@@ -500,7 +553,22 @@ impl Render for SidebarView {
                     .flex_1()
                     .min_w_0()
                     .child(Input::new(&self.search).id("search").small()),
-            );
+            )
+            .when(has_search_text, |this| {
+                let state = state.clone();
+
+                this.child(
+                    Button::new("clear-search")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::X).size(px(14.0)))
+                        .accessibility_label("Clear search")
+                        .tooltip("Clear search")
+                        .on_click(move |_, _, cx| {
+                            state.update(cx, |s, cx| s.clear_search(cx));
+                        }),
+                )
+            });
 
         let footer = div()
             .flex_none()
