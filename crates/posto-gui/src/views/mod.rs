@@ -5,6 +5,7 @@ pub mod confirm;
 pub mod context_menu;
 pub mod input;
 pub mod message_list;
+pub mod palette;
 pub mod pickers;
 pub mod reader;
 pub mod settings;
@@ -70,6 +71,8 @@ pub const SETTINGS_MAX_WIDTH: f32 = 760.0;
 
 /// Picker dialog width in pixels.
 pub const PICKER_WIDTH: f32 = 320.0;
+/// Command palette dialog width in pixels.
+pub const PALETTE_WIDTH: f32 = 440.0;
 /// Maximum confirmation dialog width in pixels.
 pub const DIALOG_MAX_WIDTH: f32 = 460.0;
 /// Minimum context menu width in pixels.

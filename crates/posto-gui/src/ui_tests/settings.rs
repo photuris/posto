@@ -18,13 +18,13 @@ use posto_core::config::{Account, Config};
 use posto_core::gmail::{self, Endpoints, GoogleClient};
 use posto_core::proton::Login;
 use posto_core::shortcuts::Action;
-use posto_core::store::Store;
+use posto_core::store::{Address, EmailSummary, Store};
 use tokio::net::TcpStream;
 use wiremock::MockServer;
 
 use crate::app::{AppState, Shell};
 use crate::state::Backend;
-use crate::ui_tests::{WAIT, backend_with, drive, in_app, runtime, setup, value_of};
+use crate::ui_tests::{WAIT, backend_with, drive, in_app, runtime, setup, texts_in, value_of};
 use crate::views::settings::general::{GeneralPage, GoogleSignIn, SignIn, SignInTarget};
 use crate::views::settings::{Settings, SettingsDraft};
 
@@ -1440,4 +1440,194 @@ fn settings_controls_have_accessible_names(cx: &mut TestAppContext) {
     .unwrap();
     settle(cx, window);
     assert_controls_named(cx, "Appearance");
+}
+
+#[gpui_kit::test]
+fn classification_settings_lists_forgets_and_reports_errors(cx: &mut TestAppContext) {
+    let make_email = |id: &str, sender: &str| EmailSummary {
+        account_id: "default".into(),
+        id: id.into(),
+        thread_id: format!("t-{id}"),
+        received_at: "2026-10-12T10:00:00Z".into(),
+        from: vec![Address {
+            name: None,
+            email: sender.into(),
+        }],
+        to: vec![],
+        cc: vec![],
+        subject: format!("Subject {id}"),
+        preview: String::new(),
+        size: 64,
+        has_attachment: false,
+        mailbox_ids: vec!["inbox".into()],
+        keywords: vec![],
+    };
+    let sender_rule_id = |sender: &str| -> ElementId {
+        (
+            ElementId::from("sender-rule"),
+            SharedString::from(sender.to_string()),
+        )
+            .into()
+    };
+    let forget_sender_id = |sender: &str| -> ElementId {
+        (
+            ElementId::from("forget-sender"),
+            SharedString::from(sender.to_string()),
+        )
+            .into()
+    };
+
+    // 1. Seed 2 emails from news@example.com (streak 2) and 1 from once@example.com (streak 1).
+    let mut ui = backend_with(Config::default());
+    ui.ui_test = true;
+    ui.store
+        .upsert_emails(&[
+            make_email("n1", "news@example.com"),
+            make_email("n2", "news@example.com"),
+            make_email("o1", "once@example.com"),
+        ])
+        .unwrap();
+    ui.store
+        .set_correction("default", "n1", "receipts")
+        .unwrap();
+    ui.store
+        .set_correction("default", "n2", "receipts")
+        .unwrap();
+    ui.store
+        .set_correction("default", "o1", "receipts")
+        .unwrap();
+
+    let store = Arc::clone(&ui.store);
+    let (window, state) = setup(ui, cx);
+
+    in_app(cx, &state, |s, cx| s.open_settings(cx));
+    settle(cx, window);
+
+    cx.update_window(window, |_, window, cx| {
+        window.click(tab_id("Classification"), cx);
+    })
+    .unwrap();
+    settle(cx, window);
+
+    // Type unsaved text into focused classify-model input.
+    cx.update_window(window, |_, window, cx| {
+        window.click("classify-model", cx);
+        window.press("secondary-a", cx);
+        window.input("custom-model", cx);
+        assert_eq!(window.find("classify-model").focused(), Some(true));
+    })
+    .unwrap();
+    settle(cx, window);
+
+    let texts = texts_in(cx, window, "settings");
+    assert!(
+        texts.iter().any(|t| t == "news@example.com"),
+        "streak-2 sender must be rendered: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|t| t == "once@example.com"),
+        "streak-1 sender must NOT be rendered: {texts:?}"
+    );
+
+    // Click Forget on news@example.com -> row disappears, store empty, draft/input untouched.
+    cx.update_window(window, |_, window, cx| {
+        window.click(forget_sender_id("news@example.com"), cx);
+    })
+    .unwrap();
+    settle(cx, window);
+
+    let texts_after = texts_in(cx, window, "settings");
+    assert!(
+        !texts_after.iter().any(|t| t == "news@example.com"),
+        "forgotten sender must disappear: {texts_after:?}"
+    );
+    assert!(
+        store.sender_trays().unwrap().is_empty(),
+        "store.sender_trays() must be empty after Forget"
+    );
+    assert_eq!(
+        value_of(cx, window, "classify-model"),
+        "custom-model",
+        "forgetting a sender must leave unsaved classify-model input untouched"
+    );
+    let settings = settings_entity(cx, window);
+    assert_eq!(
+        cx.read(|cx| settings
+            .read(cx)
+            .draft()
+            .read(cx)
+            .cfg
+            .classify
+            .model
+            .clone()),
+        "custom-model",
+        "forgetting a sender must leave SettingsDraft untouched"
+    );
+
+    // 2. Read-only store: clicking Forget reports the error AND keeps the sender row visible.
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("readonly-senders.db");
+    {
+        let rw = Store::open(&db_path).unwrap();
+        rw.upsert_emails(&[
+            make_email("r1", "locked@example.com"),
+            make_email("r2", "locked@example.com"),
+        ])
+        .unwrap();
+        rw.set_correction("default", "r1", "receipts").unwrap();
+        rw.set_correction("default", "r2", "receipts").unwrap();
+        assert_eq!(rw.sender_trays().unwrap().len(), 1);
+    }
+
+    let ro_store = Arc::new(Store::open_read_only(&db_path).unwrap());
+    let ro_backend = Backend {
+        store: ro_store,
+        clients: HashMap::new(),
+        cfg: Config::default(),
+        ui_test: true,
+        conn_rev: 0,
+        config_error: None,
+    };
+    let (ro_window, ro_state) = setup(ro_backend, cx);
+
+    in_app(cx, &ro_state, |s, cx| s.open_settings(cx));
+    settle(cx, ro_window);
+
+    cx.update_window(ro_window, |_, window, cx| {
+        window.click(tab_id("Classification"), cx);
+    })
+    .unwrap();
+    settle(cx, ro_window);
+
+    cx.update_window(ro_window, |_, window, cx| {
+        assert!(
+            window
+                .try_find(sender_rule_id("locked@example.com"))
+                .is_some()
+        );
+        window.click(forget_sender_id("locked@example.com"), cx);
+    })
+    .unwrap();
+    settle(cx, ro_window);
+
+    let ro_texts = texts_in(cx, ro_window, "settings");
+    assert!(
+        ro_texts
+            .iter()
+            .any(|t| t.contains("Could not forget sender")),
+        "read-only forget error must be displayed: {ro_texts:?}"
+    );
+    assert!(
+        ro_texts.iter().any(|t| t == "locked@example.com"),
+        "sender row must remain visible on forget error: {ro_texts:?}"
+    );
+    cx.update_window(ro_window, |_, window, _| {
+        assert!(
+            window
+                .try_find(sender_rule_id("locked@example.com"))
+                .is_some(),
+            "sender-rule element must stay mounted on forget error"
+        );
+    })
+    .unwrap();
 }

@@ -7,14 +7,16 @@ use gpui_kit::component::input::{Input, InputContentType, InputState};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, ElementId, Entity, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Subscription, Window, div, px,
+    AppContext as _, Context, ElementId, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, TestSupportExt as _,
+    Window, div, px,
 };
 use posto_core::classify::Tray;
 use posto_core::classify::jev::tray_criteria;
 use posto_core::config::{ClassifyConfig, Secrets};
+use posto_core::store::SenderTray;
 
-use crate::app::AppState;
+use crate::app::{AppState, tray_label};
 use crate::views::input::{Ownership, ValueSync, observe_value};
 use crate::views::text;
 
@@ -158,6 +160,10 @@ pub struct ClassificationPage {
     urgency_input: Entity<InputState>,
     /// One mailbox-name input state per non-spam tray.
     tray_inputs: Vec<(Tray, Entity<InputState>)>,
+    /// Remembered sender-to-tray rules loaded from the store.
+    sender_trays: Vec<SenderTray>,
+    /// Error loading or forgetting a remembered sender rule.
+    sender_error: Option<String>,
     /// Subscriptions on `draft`, `state`, and persistent inputs.
     _subs: Vec<Subscription>,
 }
@@ -262,6 +268,14 @@ impl ClassificationPage {
         subs.push(cx.observe(&draft, |_, _, cx| cx.notify()));
         subs.push(cx.observe(&state, |_, _, cx| cx.notify()));
 
+        let (sender_trays, sender_error) = match state.read(cx).backend.store.sender_trays() {
+            Ok(rows) => (rows, None),
+            Err(e) => (
+                Vec::new(),
+                Some(format!("Could not load remembered senders: {e}")),
+            ),
+        };
+
         Self {
             state,
             draft,
@@ -274,6 +288,8 @@ impl ClassificationPage {
             margin_input,
             urgency_input,
             tray_inputs,
+            sender_trays,
+            sender_error,
             _subs: subs,
         }
     }
@@ -348,6 +364,29 @@ impl ClassificationPage {
             }
             Err(e) => {
                 self.key_error = Some(e.to_string());
+            }
+        }
+
+        cx.notify();
+    }
+
+    /// Forgets a remembered sender rule in the store and reloads the list on
+    /// success, or records the error while keeping the row visible on failure.
+    fn forget_sender(&mut self, sender: &str, cx: &mut Context<Self>) {
+        let store = self.state.read(cx).backend.store.clone();
+
+        match store.forget_sender_tray(sender) {
+            Ok(_) => match store.sender_trays() {
+                Ok(rows) => {
+                    self.sender_error = None;
+                    self.sender_trays = rows;
+                }
+                Err(e) => {
+                    self.sender_error = Some(format!("Could not reload remembered senders: {e}"));
+                }
+            },
+            Err(e) => {
+                self.sender_error = Some(format!("Could not forget sender: {e}"));
             }
         }
 
@@ -474,6 +513,46 @@ impl Render for ClassificationPage {
                             .text_color(cx.theme().muted_foreground)
                             .child(text::text(status_text)),
                     )
+            })
+            .collect();
+        let sender_rows: Vec<_> = self
+            .sender_trays
+            .iter()
+            .map(|rule| {
+                let sender_shared = SharedString::from(rule.sender.clone());
+                let sender_for_click = rule.sender.clone();
+                let tray_name = tray_label(&cfg, &Tray::new(rule.tray.clone()));
+
+                h_flex()
+                    .id((ElementId::from("sender-rule"), sender_shared.clone()))
+                    .test_support()
+                    .w_full()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(text::text(rule.sender.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(text::text(tray_name)),
+                    )
+                    .child(text::labelled(
+                        Button::new((ElementId::from("forget-sender"), sender_shared))
+                            .small()
+                            .label("Forget")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.forget_sender(&sender_for_click, cx);
+                            })),
+                        "Forget",
+                    ))
             })
             .collect();
 
@@ -658,6 +737,19 @@ impl Render for ClassificationPage {
             ))
             .child(section_heading("Accounts", cx))
             .children(account_rows)
+            .child(section_heading("Remembered senders", cx))
+            .when(self.sender_trays.is_empty(), |this| {
+                this.child(hint(
+                    "No remembered senders yet. Filing two messages in a row from the same sender under an eligible tray teaches Posto to file future mail automatically.",
+                    cx,
+                ))
+            })
+            .when(!self.sender_trays.is_empty(), |this| {
+                this.children(sender_rows)
+            })
+            .when_some(self.sender_error.clone(), |this, e| {
+                this.child(error_line(e, cx))
+            })
             .when_some(error, |this, e| this.child(error_line(e, cx)))
     }
 }

@@ -843,8 +843,26 @@ pub fn shortcuts_list() -> Result<Value> {
     let mut rows = Vec::new();
 
     for action in [
-        Next, Prev, Open, Back, Archive, Delete, Reply, ReplyAll, Compose, ToggleRead, ToggleFlag,
-        Move, Search, Sync, Junk, Send, Escape, Classify, Label,
+        Next,
+        Prev,
+        Open,
+        Back,
+        Archive,
+        Delete,
+        Reply,
+        ReplyAll,
+        Compose,
+        ToggleRead,
+        ToggleFlag,
+        Move,
+        Search,
+        Sync,
+        Junk,
+        Send,
+        Escape,
+        Classify,
+        Label,
+        CommandPalette,
     ] {
         let chords = keymap.chords_for(action);
 

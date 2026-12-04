@@ -62,6 +62,7 @@ gpui_kit::actions!(
         Label,
         DeleteConfirmed,
         ToggleSidebar,
+        CommandPalette,
         OpenSettings,
     ]
 );
@@ -93,6 +94,7 @@ pub fn gpui_action(action: Action) -> Box<dyn GpuiAction> {
         Action::Label => Box::new(Label),
         Action::DeleteConfirmed => Box::new(DeleteConfirmed),
         Action::ToggleSidebar => Box::new(ToggleSidebar),
+        Action::CommandPalette => Box::new(CommandPalette),
     }
 }
 
@@ -860,6 +862,11 @@ pub struct AppState {
     pub show_label_picker: bool,
     /// Whether the classify picker is open.
     pub show_classify_picker: bool,
+    /// Whether the command palette overlay is open.
+    pub show_palette: bool,
+    /// Counter incremented on every [`Self::open_palette`] call so each
+    /// opening mounts a fresh command palette view entity.
+    pub palette_openings: u64,
     /// The tray in force and whether it is unsure, for each listed message (by row key)
     /// whose classification is not applied yet; once applied, its labels say it.
     pub classified: HashMap<String, (String, bool)>,
@@ -973,6 +980,8 @@ impl AppState {
             show_move_picker: false,
             show_label_picker: false,
             show_classify_picker: false,
+            show_palette: false,
+            palette_openings: 0,
             classified: HashMap::new(),
             unsure: BTreeMap::new(),
             triage: 0,
@@ -1388,6 +1397,13 @@ impl AppState {
         cx.notify();
     }
 
+    /// Opens the command palette overlay with a fresh opening counter.
+    pub fn open_palette(&mut self, cx: &mut Context<Self>) {
+        self.show_palette = true;
+        self.palette_openings += 1;
+        cx.notify();
+    }
+
     /// Takes the window width in pixels. Becoming narrower than sidebar, list and
     /// [`READER_MIN`] hides the sidebar; widening past that again shows it, unless
     /// it was shown or hidden by hand in between.
@@ -1462,6 +1478,7 @@ impl AppState {
             || self.show_move_picker
             || self.show_label_picker
             || self.show_classify_picker
+            || self.show_palette
             || self.confirm.is_some()
             || self.menu.is_some();
 
@@ -1522,6 +1539,7 @@ impl AppState {
             }
             Action::Search => self.open_search(cx),
             Action::Sync => self.run_sync(true, cx).detach(),
+            Action::CommandPalette => self.open_palette(cx),
             Action::Send => {}
         }
     }
@@ -1601,6 +1619,8 @@ impl AppState {
             self.confirm = None;
         } else if self.menu.is_some() {
             self.menu = None;
+        } else if self.show_palette {
+            self.show_palette = false;
         }
 
         self.focus_root(cx);
@@ -4216,6 +4236,10 @@ pub struct Shell {
     label_picker: Option<Entity<crate::views::pickers::ListPicker>>,
     /// Classify picker modal entity, present while `show_classify_picker` is true.
     classify_picker: Option<Entity<crate::views::pickers::ListPicker>>,
+    /// Command palette modal entity, present while `show_palette` is true.
+    palette: Option<Entity<crate::views::palette::CommandPalette>>,
+    /// Opening counter value that `palette` was built for.
+    palette_opening: Option<u64>,
     /// Confirmation modal entity, present while `confirm` is `Some`.
     confirm: Option<Entity<crate::views::confirm::ConfirmView>>,
     /// Right-click context menu entity, present while `menu` is `Some`.
@@ -4325,6 +4349,8 @@ impl Shell {
             move_picker: None,
             label_picker: None,
             classify_picker: None,
+            palette: None,
+            palette_opening: None,
             confirm: None,
             context_menu: None,
             last_width: Some(initial_width),
@@ -4365,6 +4391,12 @@ impl Shell {
         self.reader.clone()
     }
 
+    /// Returns the mounted command palette entity when the palette is open.
+    #[cfg(test)]
+    pub fn palette(&self) -> Option<Entity<crate::views::palette::CommandPalette>> {
+        self.palette.clone()
+    }
+
     /// Forwards the current logical window width to [`AppState::set_window_width`]
     /// whenever it changes.
     fn sync_window_width(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -4384,6 +4416,7 @@ impl Shell {
             || s.show_move_picker
             || s.show_label_picker
             || s.show_classify_picker
+            || s.show_palette
             || s.confirm.is_some()
             || s.menu.is_some()
     }
@@ -4425,6 +4458,14 @@ impl Shell {
             let c = composer.read(cx);
 
             return Some((c.card_focus_handle().clone(), c.focus_target(cx)));
+        }
+
+        if self.settings.is_none()
+            && let Some(palette) = &self.palette
+        {
+            let p = palette.read(cx);
+
+            return Some((p.card_focus_handle().clone(), p.filter_focus_handle(cx)));
         }
 
         None
@@ -4507,6 +4548,8 @@ impl Render for Shell {
             show_move_picker,
             show_label_picker,
             show_classify_picker,
+            show_palette,
+            palette_openings,
             has_confirm,
             has_menu,
             inbox_unread,
@@ -4529,6 +4572,8 @@ impl Render for Shell {
                 s.show_move_picker,
                 s.show_label_picker,
                 s.show_classify_picker,
+                s.show_palette,
+                s.palette_openings,
                 s.confirm.is_some(),
                 s.menu.is_some(),
                 inbox_unread,
@@ -4638,6 +4683,20 @@ impl Render for Shell {
             }
         } else {
             self.context_menu = None;
+        }
+
+        if show_palette {
+            if self.palette.is_none() || self.palette_opening != Some(palette_openings) {
+                let state = self.state.clone();
+
+                self.palette = Some(
+                    cx.new(|cx| crate::views::palette::CommandPalette::new(state, window, cx)),
+                );
+                self.palette_opening = Some(palette_openings);
+            }
+        } else {
+            self.palette = None;
+            self.palette_opening = None;
         }
 
         let focus_search = sidebar_open
@@ -4850,6 +4909,9 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
                 this.dispatch_action(Action::ToggleSidebar, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &CommandPalette, window, cx| {
+                this.dispatch_action(Action::CommandPalette, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
                 this.state.update(cx, |s, cx| {
                     if s.show_settings {
@@ -4906,6 +4968,7 @@ impl Render for Shell {
                 )
             })
             .child(div().flex_1().min_h_0().w_full().child(panes))
+            .when_some(self.palette.clone(), |this, palette| this.child(palette))
             .when_some(self.composer.clone(), |this, composer| this.child(composer))
             .when_some(self.move_picker.clone(), |this, picker| this.child(picker))
             .when_some(self.label_picker.clone(), |this, picker| this.child(picker))

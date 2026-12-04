@@ -39,6 +39,8 @@ pub enum Action {
     DeleteConfirmed,
     /// Shows or hides the sidebar.
     ToggleSidebar,
+    /// Opens the command palette.
+    CommandPalette,
 }
 
 /// A key plus modifiers.
@@ -99,7 +101,7 @@ const DEFAULTS: &[(Action, &str)] = &[
     (Action::ToggleRead, "u"),
     (Action::ToggleFlag, "s"),
     (Action::Move, "m"),
-    (Action::Search, "/"),
+    (Action::Search, "/, ctrl+f"),
     (Action::Sync, "g"),
     (Action::Junk, "!"),
     (Action::Send, "ctrl+enter"),
@@ -110,6 +112,7 @@ const DEFAULTS: &[(Action, &str)] = &[
     (Action::Label, "l"),
     (Action::DeleteConfirmed, "ctrl+shift+delete"),
     (Action::ToggleSidebar, "ctrl+b"),
+    (Action::CommandPalette, "ctrl+k"),
 ];
 
 impl Keymap {
@@ -245,6 +248,7 @@ mod tests {
             Action::Label,
             Action::DeleteConfirmed,
             Action::ToggleSidebar,
+            Action::CommandPalette,
         ];
         for action in all {
             match action {
@@ -271,7 +275,8 @@ mod tests {
                 | Action::Classify
                 | Action::Label
                 | Action::DeleteConfirmed
-                | Action::ToggleSidebar => {}
+                | Action::ToggleSidebar
+                | Action::CommandPalette => {}
             }
             assert!(map.chord_for(action).is_some(), "{action:?} unbound");
         }
@@ -360,5 +365,23 @@ mod tests {
         assert_eq!(chord("enter").to_string(), "Enter");
         assert_eq!(chord("#").to_string(), "#");
         assert_eq!(chord("delete").to_string(), "Del");
+    }
+
+    #[test]
+    fn command_palette_and_ctrl_f_defaults() {
+        let map = Keymap::defaults();
+
+        assert_eq!(map.lookup(&chord("ctrl+k")), Some(Action::CommandPalette));
+        assert_eq!(map.lookup(&chord("ctrl+f")), Some(Action::Search));
+        assert_eq!(map.lookup(&chord("/")), Some(Action::Search));
+        assert_eq!(map.chord_for(Action::Search), Some(chord("/")));
+        assert_eq!(
+            serde_json::to_value(Action::CommandPalette).unwrap(),
+            serde_json::json!("command_palette")
+        );
+        assert_eq!(
+            serde_json::from_value::<Action>(serde_json::json!("command_palette")).unwrap(),
+            Action::CommandPalette
+        );
     }
 }

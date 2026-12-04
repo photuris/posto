@@ -17,7 +17,7 @@ pub const SPECIAL: &str = "(Shell || (Shell > Input)) && !Confirm && !ContextMen
 pub const NORMAL: &str = "Shell && !Input && !Modal";
 
 /// Every action, in the order Settings lists them.
-pub const ALL_ACTIONS: [Action; 24] = [
+pub const ALL_ACTIONS: [Action; 25] = [
     Action::Next,
     Action::Prev,
     Action::Open,
@@ -42,6 +42,7 @@ pub const ALL_ACTIONS: [Action; 24] = [
     Action::Label,
     Action::DeleteConfirmed,
     Action::ToggleSidebar,
+    Action::CommandPalette,
 ];
 
 /// Host operating system family for platform modifier spelling.

@@ -8,18 +8,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui_kit::base::Root;
+use gpui_kit::component::input::InputEvent;
 use gpui_kit::component::{ActiveTheme as _, try_parse_color};
 use gpui_kit::test::{TestEventExt as _, TestInput, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, ElementId, ElementInputHandler, Entity, MouseButton, Point,
-    SharedString, TestAppContext, px, size,
+    AnyWindowHandle, AppContext as _, ElementId, ElementInputHandler, Entity, Focusable as _,
+    MouseButton, Point, SharedString, TestAppContext, px, size,
 };
 use posto_core::config::{Account, Config};
 use posto_core::provider::Connection;
+use posto_core::shortcuts::Action;
 use posto_core::store::{Address, Classified, EmailSummary, Mailbox};
 use posto_core::theme::Theme;
 
-use crate::app::{AppState, PAGE, Shell};
+use crate::app::{Accept, AppState, Confirm, PAGE, Shell};
 use crate::selection::Click;
 use crate::state::Folder;
 use crate::ui_tests::{
@@ -1284,6 +1286,350 @@ fn unread_filter_past_first_page_focused_search_and_sync_indicator(cx: &mut Test
         assert!(
             window.try_find("sync-indicator").is_none(),
             "sync-indicator must disappear after sync finishes"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn command_palette_opens_guards_stale_openings_and_preserves_target_focus(cx: &mut TestAppContext) {
+    let (window, state, _order) = seeded_shell(Config::default(), cx);
+    let inbox = cx
+        .read(|cx| state.read(cx).selected_mailbox.clone())
+        .expect("seeded shell starts on Inbox");
+    assert_ne!(inbox, Folder::Triage);
+
+    let shell_entity = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            Root::read(window, cx)
+                .view()
+                .clone()
+                .downcast::<Shell>()
+                .expect("window root view is Shell")
+        })
+        .unwrap()
+    };
+
+    // 1. Open palette via Ctrl+K (secondary-k), verify elements & filter focus.
+    cx.update_window(window, |_, window, cx| {
+        assert_eq!(window.find("app").focused(), Some(true));
+        window.press("secondary-k", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("palette").is_some(), "palette must mount");
+        assert!(
+            window.try_find("palette-filter").is_some(),
+            "palette-filter must mount"
+        );
+        assert_eq!(
+            window.find("palette-filter").focused(),
+            Some(true),
+            "palette-filter must take focus on open"
+        );
+    })
+    .unwrap();
+
+    // 2. Zero-match ArrowDown / ArrowUp / Enter: no panic, palette stays open.
+    cx.update_window(window, |_, window, cx| {
+        window.input("zzzz-no-match", cx);
+        window.render_frame(cx);
+        window.press("down", cx);
+        window.press("up", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(
+        cx.read(|cx| state.read(cx).show_palette),
+        "Enter on zero matches must leave palette open"
+    );
+    assert_eq!(
+        cx.read(|cx| state.read(cx).selected_mailbox.clone()),
+        Some(inbox.clone())
+    );
+
+    // 3. Filter "triage" + Enter closes palette and selects Folder::Triage.
+    cx.update_window(window, |_, window, cx| {
+        window.press("secondary-a", cx);
+        window.input("triage", cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("palette").is_none());
+        assert_eq!(window.find("app").focused(), Some(true));
+    })
+    .unwrap();
+    assert!(!cx.read(|cx| state.read(cx).show_palette));
+    assert_eq!(
+        cx.read(|cx| state.read(cx).selected_mailbox.clone()),
+        Some(Folder::Triage)
+    );
+
+    // Switch back to Inbox for subsequent checks.
+    in_app(cx, &state, |s, cx| s.select_mailbox(inbox.clone(), cx));
+    cx.run_until_parked();
+
+    // 4. Open palette, pick "Search" -> closes palette AND focus lands in search input.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-k", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.input("search", cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("palette").is_none());
+        assert_eq!(
+            window.find("search").focused(),
+            Some(true),
+            "picking Search from palette must leave focus in search input"
+        );
+    })
+    .unwrap();
+
+    // Return focus to root shell via Escape.
+    cx.update_window(window, |_, window, cx| {
+        window.press("escape", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("app").focused(), Some(true));
+    })
+    .unwrap();
+
+    // ── Single-update race 1: palette_openings guard ─────────────────────────
+    // Open palette (opening N), type "triage", then in ONE update close+reopen
+    // (opening N+1) and deliver stale input + Enter to opening N's filter before
+    // Shell::render replaces the entity. Focus is still on opening N's filter and
+    // no competing overlay is open, so ONLY the `palette_openings` guard blocks it.
+    cx.update_window(window, |_, window, cx| {
+        window.press("secondary-k", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.input("triage", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let shell = shell_entity(cx);
+    let old_palette = cx
+        .read(|cx| shell.read(cx).palette())
+        .expect("palette opening 1 mounted");
+    let old_filter = cx.read(|cx| old_palette.read(cx).filter_input());
+    let opening_before = cx.read(|cx| state.read(cx).palette_openings);
+
+    cx.update_window(window, |_, window, cx| {
+        state.update(cx, |s, cx| {
+            s.show_palette = false;
+            s.open_palette(cx);
+        });
+        old_filter.update(cx, |input, cx| {
+            input.set_value("triage ", window, cx);
+            cx.emit(InputEvent::PressEnter {
+                secondary: false,
+                shift: false,
+            });
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert!(
+        cx.read(|cx| state.read(cx).show_palette),
+        "stale opening Enter must not close the reopened palette"
+    );
+    assert_eq!(
+        cx.read(|cx| state.read(cx).palette_openings),
+        opening_before + 1
+    );
+    assert_eq!(
+        cx.read(|cx| old_palette.read(cx).query().to_string()),
+        "triage",
+        "stale opening input must be dropped"
+    );
+    assert_eq!(
+        cx.read(|cx| state.read(cx).selected_mailbox.clone()),
+        Some(inbox.clone()),
+        "stale opening Enter must not change selected_mailbox"
+    );
+
+    // Render so opening N+1 mounts cleanly, then settle on "triage".
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("palette").is_some());
+        assert_eq!(window.find("palette-filter").focused(), Some(true));
+        window.input("triage", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // ── Single-update race 2: competing overlay (topmost-layer) guard ────────
+    // Palette is open with matching `palette_openings` and focused filter; in ONE
+    // update open a competing Confirm overlay AND deliver input + Enter to the
+    // palette filter before Shell::render mounts Confirm. Only the topmost-layer
+    // check distinguishes this from a live palette delivery.
+    let palette_2 = cx
+        .read(|cx| shell.read(cx).palette())
+        .expect("palette opening 2 mounted");
+    let filter_2 = cx.read(|cx| palette_2.read(cx).filter_input());
+
+    cx.update_window(window, |_, window, cx| {
+        state.update(cx, |s, cx| {
+            s.confirm = Some(Confirm {
+                title: "Competing dialog".into(),
+                body: "Must stay topmost.".into(),
+                accept_label: "OK".into(),
+                on_accept: Accept::Action(Action::Sync),
+            });
+            cx.notify();
+        });
+        filter_2.update(cx, |input, cx| {
+            input.set_value("triage ", window, cx);
+            cx.emit(InputEvent::PressEnter {
+                secondary: false,
+                shift: false,
+            });
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("confirm").is_some(),
+            "competing confirm overlay must remain mounted"
+        );
+        assert_eq!(
+            window.find("confirm").focused(),
+            Some(true),
+            "competing confirm overlay must hold focus"
+        );
+    })
+    .unwrap();
+    assert!(
+        cx.read(|cx| state.read(cx).confirm.is_some()),
+        "competing overlay must remain open"
+    );
+    assert!(
+        cx.read(|cx| state.read(cx).show_palette),
+        "queued Enter under competing overlay must not close palette"
+    );
+    assert_eq!(
+        cx.read(|cx| palette_2.read(cx).query().to_string()),
+        "triage",
+        "queued input under competing overlay must not mutate filter query"
+    );
+    assert_eq!(
+        cx.read(|cx| state.read(cx).selected_mailbox.clone()),
+        Some(inbox.clone()),
+        "queued Enter under competing overlay must not navigate folder"
+    );
+
+    // Dismiss competing confirm so palette_2 is topmost and focused again.
+    in_app(cx, &state, |s, cx| {
+        s.confirm = None;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("palette-filter").focused(), Some(true));
+    })
+    .unwrap();
+
+    // ── Single-update race 3: focus-only ownership guard ─────────────────────
+    // Palette is open, topmost, and matching `palette_openings`; in ONE update
+    // move focus outside the palette (to the sidebar search input) AND deliver
+    // input + Enter to the palette filter. ONLY the focus-ownership check blocks it.
+    let sidebar = cx
+        .read(|cx| shell.read(cx).sidebar())
+        .expect("sidebar mounted");
+    let search_handle = cx.read(|cx| sidebar.read(cx).search_input().read(cx).focus_handle(cx));
+
+    cx.update_window(window, |_, window, cx| {
+        window.focus(&search_handle, cx);
+        filter_2.update(cx, |input, cx| {
+            input.set_value("triage ", window, cx);
+            cx.emit(InputEvent::PressEnter {
+                secondary: false,
+                shift: false,
+            });
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert!(
+        cx.read(|cx| state.read(cx).show_palette),
+        "queued Enter with focus outside palette must be dropped"
+    );
+    assert_eq!(
+        cx.read(|cx| palette_2.read(cx).query().to_string()),
+        "triage",
+        "queued input with focus outside palette must be dropped"
+    );
+    assert_eq!(
+        cx.read(|cx| state.read(cx).selected_mailbox.clone()),
+        Some(inbox),
+        "queued Enter with focus outside palette must not navigate folder"
+    );
+
+    // 5. Escape closes palette and restores shell focus.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("escape", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("palette").is_none(),
+            "Escape must close palette"
+        );
+        assert_eq!(
+            window.find("app").focused(),
+            Some(true),
+            "Escape from palette must restore shell focus"
+        );
+    })
+    .unwrap();
+
+    // 6. Ctrl+F (secondary-f) focuses the sidebar search input.
+    cx.update_window(window, |_, window, cx| {
+        window.press("secondary-f", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("search").focused(),
+            Some(true),
+            "Ctrl+F must focus sidebar search input"
         );
     })
     .unwrap();
