@@ -36,13 +36,14 @@ gpui_kit::actions!(posto_reader, [ReaderPageDown, ReaderPageUp]);
 
 /// Fixed key bindings for paging the focused reader body.
 pub fn bindings() -> Vec<KeyBinding> {
-    let predicate = Some("ReaderBody && !Input && !Modal");
+    let page_predicate = Some("ReaderBody && !Input && !Modal");
+    let space_predicate = Some("ReaderBody && !Input && !Modal && !MailButton");
 
     vec![
-        KeyBinding::new("space", ReaderPageDown, predicate),
-        KeyBinding::new("pagedown", ReaderPageDown, predicate),
-        KeyBinding::new("shift-space", ReaderPageUp, predicate),
-        KeyBinding::new("pageup", ReaderPageUp, predicate),
+        KeyBinding::new("space", ReaderPageDown, space_predicate),
+        KeyBinding::new("pagedown", ReaderPageDown, page_predicate),
+        KeyBinding::new("shift-space", ReaderPageUp, space_predicate),
+        KeyBinding::new("pageup", ReaderPageUp, page_predicate),
     ]
 }
 

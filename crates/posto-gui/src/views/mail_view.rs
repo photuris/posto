@@ -239,6 +239,7 @@ pub fn mail_markdown_extensions(state: Entity<AppState>, reader_mode: bool) -> M
             .active(bg.opacity(0.85));
 
         h_flex()
+            .key_context("MailButton")
             .child(text::labelled(
                 Button::new(("mail-cta-btn", occ))
                     .custom(variant)
@@ -301,18 +302,22 @@ pub fn mail_markdown_extensions(state: Entity<AppState>, reader_mode: bool) -> M
             };
             let click_href = href.clone();
 
-            Button::new(("mail-hero-link", occ))
-                .ghost()
-                .tab_stop(true)
-                .h_auto()
-                .p_0()
-                .max_w(relative(1.0))
-                .accessibility_label(a11y)
-                .tooltip(href)
-                .on_click(move |_, _, cx| {
-                    dispatch_link(&state, &click_href, cx);
-                })
-                .child(image_el)
+            div()
+                .key_context("MailButton")
+                .child(
+                    Button::new(("mail-hero-link", occ))
+                        .ghost()
+                        .tab_stop(true)
+                        .h_auto()
+                        .p_0()
+                        .max_w(relative(1.0))
+                        .accessibility_label(a11y)
+                        .tooltip(href)
+                        .on_click(move |_, _, cx| {
+                            dispatch_link(&state, &click_href, cx);
+                        })
+                        .child(image_el),
+                )
                 .into_any_element()
         } else {
             image_el.into_any_element()

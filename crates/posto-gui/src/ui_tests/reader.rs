@@ -1864,6 +1864,11 @@ fn newsletter_html_strips_preheaders_unwraps_layout_and_renders_cards_and_button
 ) {
     let (window, state, order) = seeded(Config::default(), cx);
     let hero_b64 = base64::engine::general_purpose::STANDARD.encode(PNG_1X1);
+    let filler_notes: String = (1..=30)
+        .map(|i| {
+            format!("<p>Archive note {i}: additional newsletter details for scroll paging.</p>")
+        })
+        .collect();
     let newsletter_html = format!(
         r##"
         <div style="display:none;max-height:0;overflow:hidden">Secret Preheader Preview</div>
@@ -1884,6 +1889,7 @@ fn newsletter_html_strips_preheaders_unwraps_layout_and_renders_cards_and_button
                     <p><a href="https://shop.example/v45" style="display:inline-block;background-color:#16745e;padding:12px 20px;border-radius:8px;color:#fff">Buy Now</a></p>
                     <hr>
                     <p><small>Sent by Posto Press · Footer Notice</small></p>
+                    {filler_notes}
                   </td>
                 </tr>
               </table>
@@ -1976,14 +1982,90 @@ fn newsletter_html_strips_preheaders_unwraps_layout_and_renders_cards_and_button
         "Would open https://shop.example/v45"
     );
 
-    // Keyboard focus (Tab to a 'Buy Now' CTA button + Enter) activates it via link_action.
-    in_app(cx, &state, |s, cx| {
-        s.status.clear();
-        cx.notify();
-    });
-    cx.run_until_parked();
+    // Keyboard focus helper: focus `reader-body`, Tab to a visible button with
+    // `label`, and press `key` ("enter" or "space").
+    let tab_and_activate = |cx: &mut TestAppContext, label: &str, key: &str| -> bool {
+        in_app(cx, &state, |s, cx| {
+            s.status.clear();
+            cx.notify();
+        });
+        cx.run_until_parked();
 
-    let reached_cta = cx
+        let reached = cx
+            .update_window(window, |_, window, cx| {
+                let root = window
+                    .root::<Root>()
+                    .expect("Root window")
+                    .expect("Root entity");
+                let shell = root
+                    .read(cx)
+                    .view()
+                    .clone()
+                    .downcast::<Shell>()
+                    .expect("Shell view");
+                let reader_focus = shell.read(cx).reader().read(cx).body_focus_handle().clone();
+
+                reader_focus.focus(window, cx);
+                window.render_frame(cx);
+
+                let mut on_target = false;
+                for _ in 0..12 {
+                    window.press("tab", cx);
+                    window.render_frame(cx);
+                    let focused = window.find_all_by_role(Role::Button).into_iter().any(|el| {
+                        el.visible() && el.label() == Some(label) && el.focused() == Some(true)
+                    });
+                    if focused {
+                        on_target = true;
+                        break;
+                    }
+                }
+                if on_target {
+                    window.press(key, cx);
+                    window.render_frame(cx);
+                }
+                on_target
+            })
+            .unwrap();
+        cx.run_until_parked();
+        reached
+    };
+
+    // Tab + Enter on CTA button activates through link_action.
+    assert!(
+        tab_and_activate(cx, "Buy Now", "enter"),
+        "Tab did not reach a 'Buy Now' CTA button"
+    );
+    assert_eq!(
+        cx.read(|cx| state.read(cx).status.clone()),
+        "Would open https://shop.example/v45",
+        "Enter on focused CTA button must dispatch link_action"
+    );
+
+    // Tab + Space on CTA button activates instead of being eaten by ReaderBody paging.
+    assert!(
+        tab_and_activate(cx, "Buy Now", "space"),
+        "Tab did not reach a 'Buy Now' CTA button for Space activation"
+    );
+    assert_eq!(
+        cx.read(|cx| state.read(cx).status.clone()),
+        "Would open https://shop.example/v45",
+        "Space on focused CTA button must dispatch link_action"
+    );
+
+    // Tab + Space on linked hero image button activates instead of paging.
+    assert!(
+        tab_and_activate(cx, "Hero Banner", "space"),
+        "Tab did not reach the 'Hero Banner' linked hero button for Space activation"
+    );
+    assert_eq!(
+        cx.read(|cx| state.read(cx).status.clone()),
+        "Would open https://shop.example/hero",
+        "Space on focused linked hero button must dispatch link_action"
+    );
+
+    // Space still pages when `reader-body` itself holds focus.
+    let (scroll_before, scroll_after) = cx
         .update_window(window, |_, window, cx| {
             let root = window
                 .root::<Root>()
@@ -1995,37 +2077,35 @@ fn newsletter_html_strips_preheaders_unwraps_layout_and_renders_cards_and_button
                 .clone()
                 .downcast::<Shell>()
                 .expect("Shell view");
-            let reader_focus = shell.read(cx).reader().read(cx).body_focus_handle().clone();
+            let reader = shell.read(cx).reader().clone();
+            let reader_focus = reader.read(cx).body_focus_handle().clone();
 
+            reader
+                .read(cx)
+                .body_scroll()
+                .set_offset(point(px(0.0), px(0.0)));
             reader_focus.focus(window, cx);
             window.render_frame(cx);
+            let before = reader.read(cx).body_scroll().offset().y;
 
-            let mut on_cta = false;
-            for _ in 0..12 {
-                window.press("tab", cx);
-                window.render_frame(cx);
-                let focused_buy = window.find_all_by_role(Role::Button).into_iter().any(|el| {
-                    el.visible() && el.label() == Some("Buy Now") && el.focused() == Some(true)
-                });
-                if focused_buy {
-                    on_cta = true;
-                    break;
-                }
-            }
-            if on_cta {
-                window.press("enter", cx);
-                window.render_frame(cx);
-            }
-            on_cta
+            window.press("space", cx);
+            window.render_frame(cx);
+            let after = reader.read(cx).body_scroll().offset().y;
+
+            // Reset scroll back to top before toggling Reader Mode.
+            reader
+                .read(cx)
+                .body_scroll()
+                .set_offset(point(px(0.0), px(0.0)));
+            window.render_frame(cx);
+
+            (before, after)
         })
         .unwrap();
-    cx.run_until_parked();
-
-    assert!(reached_cta, "Tab did not reach a 'Buy Now' CTA button");
-    assert_eq!(
-        cx.read(|cx| state.read(cx).status.clone()),
-        "Would open https://shop.example/v45",
-        "Enter on focused CTA button must dispatch link_action"
+    assert_eq!(scroll_before, px(0.0));
+    assert!(
+        scroll_after < px(0.0),
+        "Space with ReaderBody focused must scroll down, got {scroll_after:?}"
     );
 
     // Toggle Reader Mode: preheader remains hidden and #reader-column replaces #mail-html.
@@ -2123,6 +2203,49 @@ fn hostile_markdown_spoofing_in_mail_body_is_neutralized(cx: &mut TestAppContext
         }
     })
     .unwrap();
+}
+
+/// Encodes `data` as a valid RFC 1952 gzip stream using stored DEFLATE blocks
+/// so tests can wrap runtime sentinel paths without external crates or binaries.
+#[cfg(unix)]
+fn gzip_stored(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 23);
+    // RFC 1952 header: ID1, ID2, CM=8 (DEFLATE), FLG=0, MTIME=0, XFL=0, OS=255.
+    out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff]);
+
+    if data.is_empty() {
+        out.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
+    } else {
+        let mut offset = 0;
+        while offset < data.len() {
+            let end = (offset + 65_535).min(data.len());
+            let chunk = &data[offset..end];
+            let bfinal = u8::from(end == data.len());
+            let len = chunk.len() as u16;
+            let nlen = !len;
+            out.push(bfinal);
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&nlen.to_le_bytes());
+            out.extend_from_slice(chunk);
+            offset = end;
+        }
+    }
+
+    let mut crc: u32 = 0xffff_ffff;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xedb8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    crc = !crc;
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
 }
 
 #[cfg(unix)]
@@ -2257,9 +2380,14 @@ fn mail_text_view_authoritative_image_resolver_blocks_svg_and_files(cx: &mut Tes
         }
     }
 
-    // 2. End-to-end disguised data:image/png payloads (raw SVG and gzipped SVG) through ReaderView.
+    // 2. End-to-end disguised data:image/png payloads (raw SVG and gzipped runtime SVG) through ReaderView.
     let raw_svg_b64 = base64::engine::general_purpose::STANDARD.encode(raw_svg.as_bytes());
-    let gzip_svg_b64 = base64::engine::general_purpose::STANDARD.encode(GZIP_SVG);
+    let gzip_svg = gzip_stored(raw_svg.as_bytes());
+    let gzip_svg_b64 = base64::engine::general_purpose::STANDARD.encode(&gzip_svg);
+    assert!(
+        gzip_svg_b64.starts_with("H4sI"),
+        "expected RFC 1952 gzip base64 prefix, got {gzip_svg_b64:?}"
+    );
     let disguised_raw = format!(
         r#"<p>Disguised raw</p><img src="data:image/png;base64,{raw_svg_b64}" width="400">"#
     );
