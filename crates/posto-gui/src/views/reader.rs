@@ -7,7 +7,6 @@ use base64::Engine as _;
 use base64::alphabet::STANDARD as BASE64_STANDARD;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use gpui_kit::assets::IconName;
-use gpui_kit::base::text::TextView;
 use gpui_kit::base::{ScrollbarHandle, SelectableText};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -31,7 +30,7 @@ use posto_core::store::{Address, Attachment, Classified, EmailBody, EmailSummary
 
 use crate::app::{AppState, tray_label};
 use crate::format;
-use crate::views::{RADIUS_MD, READER_MAX_WIDTH, hue_color, on_hue_color, text};
+use crate::views::{RADIUS_MD, READER_MAX_WIDTH, hue_color, mail_view, on_hue_color, text};
 
 gpui_kit::actions!(posto_reader, [ReaderPageDown, ReaderPageUp]);
 
@@ -267,9 +266,9 @@ pub fn resolve_body(
     let html_src = body.and_then(|b| b.html.as_deref());
 
     if reader_mode && let Some(h) = html_src {
-        let sanitised = html::reader(h, allow_remote);
+        let rendered = html::render_reader(h, allow_remote);
 
-        return (BodyView::ReaderHtml(sanitised.html), sanitised.had_remote);
+        return (BodyView::ReaderHtml(rendered.markdown), rendered.had_remote);
     }
 
     if reader_mode || html_src.is_none() {
@@ -289,9 +288,9 @@ pub fn resolve_body(
 
     match html_src {
         Some(h) => {
-            let sanitised = html::sanitize(h, allow_remote);
+            let rendered = html::render_mail(h, allow_remote);
 
-            (BodyView::MailHtml(sanitised.html), sanitised.had_remote)
+            (BodyView::MailHtml(rendered.markdown), rendered.had_remote)
         }
         None => (BodyView::Loading, false),
     }
@@ -839,21 +838,6 @@ impl ReaderView {
     /// Renders the message body from `self.cached_body` inside the scrollable
     /// `reader-body` region with a vertical scrollbar and keyboard paging.
     fn render_body(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let link_handler = {
-            let state = self.state.clone();
-
-            move |url: &SharedString, _: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
-                let ui_test = state.read(cx).backend.ui_test;
-
-                match link_action(url.as_ref(), ui_test) {
-                    LinkAction::Open(target) => cx.open_url(&target),
-                    LinkAction::Toast(msg) => {
-                        state.update(cx, |s, cx| s.set_status(msg, cx));
-                    }
-                }
-            }
-        };
-
         let serif =
             matches!(self.cached_body, BodyView::ReaderHtml(_)).then(|| self.serif_font(cx));
 
@@ -868,7 +852,7 @@ impl ReaderView {
                 .text_color(cx.theme().muted_foreground)
                 .child(text::text(err.clone()))
                 .into_any_element(),
-            BodyView::ReaderHtml(html_doc) => {
+            BodyView::ReaderHtml(doc) => {
                 let serif = serif.expect("serif font resolved for ReaderHtml");
 
                 div()
@@ -886,12 +870,13 @@ impl ReaderView {
                             .font_family(serif)
                             .text_size(px(17.0))
                             .line_height(relative(1.6))
-                            .child(
-                                TextView::html("reader-html", html_doc.clone())
-                                    .selectable(true)
-                                    .image_source(mail_image_source)
-                                    .on_link_click(link_handler),
-                            ),
+                            .child(mail_view::build_mail_text_view(
+                                "reader-html",
+                                doc.clone().into(),
+                                self.state.clone(),
+                                true,
+                                cx,
+                            )),
                     )
                     .into_any_element()
             }
@@ -918,16 +903,28 @@ impl ReaderView {
                 .text_color(cx.theme().muted_foreground)
                 .child(text::text("Loading…"))
                 .into_any_element(),
-            BodyView::MailHtml(html_doc) => div()
-                .id("mail-html")
-                .test_support()
+            BodyView::MailHtml(doc) => div()
                 .w_full()
-                .p(px(16.0))
+                .flex()
+                .justify_center()
                 .child(
-                    TextView::html("mail-html-content", html_doc.clone())
-                        .selectable(true)
-                        .image_source(mail_image_source)
-                        .on_link_click(link_handler),
+                    div()
+                        .id("mail-html")
+                        .test_support()
+                        .w_full()
+                        .max_w(px(READER_MAX_WIDTH))
+                        .px(px(24.0))
+                        .py(px(24.0))
+                        .text_size(px(15.0))
+                        .line_height(relative(1.55))
+                        .text_color(cx.theme().foreground)
+                        .child(mail_view::build_mail_text_view(
+                            "mail-html-content",
+                            doc.clone().into(),
+                            self.state.clone(),
+                            false,
+                            cx,
+                        )),
                 )
                 .into_any_element(),
         };
@@ -1252,13 +1249,13 @@ mod tests {
 
     #[test]
     fn body_view_picks_the_transformation() {
-        let src = r##"<table style="width:600px" bgcolor="#fff" cellpadding="4"><tr><td align="left" style="color:red"><font color="blue">Electricity</font></td><td colspan="2">$18</td></tr></table>"##;
-        let reader_out = html::reader(src, false).html;
-        let sanitize_out = html::sanitize(src, false).html;
+        let src = r##"<p><a href="https://example.com/offer" style="display:inline-block;background-color:#16745e;padding:12px 20px;border-radius:8px;color:#fff">View Offer</a></p>"##;
+        let reader_out = html::render_reader(src, false).markdown;
+        let mail_out = html::render_mail(src, false).markdown;
 
         assert_ne!(
-            reader_out, sanitize_out,
-            "fixture must produce distinct reader and sanitize outputs"
+            reader_out, mail_out,
+            "fixture must produce distinct render_reader and render_mail outputs"
         );
 
         let html_body = make_body(Some("   "), Some(src));
@@ -1269,7 +1266,7 @@ mod tests {
         );
         assert_eq!(
             body_view(Some(&html_body), None, false, false),
-            BodyView::MailHtml(sanitize_out)
+            BodyView::MailHtml(mail_out)
         );
 
         assert_eq!(body_view(None, None, false, false), BodyView::Loading);
@@ -1331,7 +1328,7 @@ mod tests {
         assert!(!had_remote);
         assert!(matches!(view, BodyView::MailHtml(_)));
 
-        // ReaderHtml with remote blocked: 1 clean pass, had_remote == true, presentation & remote stripped.
+        // ReaderHtml with remote blocked: 1 clean pass, had_remote == true, clean Markdown without raw HTML or remote URLs.
         let ((view, had_remote), cleans) =
             html::count_cleans_on_thread(|| resolve_body(Some(&remote_html), None, true, false));
         assert_eq!(cleans, 1);
@@ -1339,6 +1336,7 @@ mod tests {
         match view {
             BodyView::ReaderHtml(out) => {
                 assert!(out.contains("Hello"), "{out}");
+                assert!(!out.contains("<p"), "{out}");
                 assert!(!out.contains("style="), "{out}");
                 assert!(!out.contains("pixel.png"), "{out}");
             }

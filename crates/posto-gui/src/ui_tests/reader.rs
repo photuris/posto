@@ -11,21 +11,22 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::process::Command;
 use std::sync::Arc;
 #[cfg(unix)]
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use gpui_kit::base::{Root, ScrollbarHandle};
-#[cfg(unix)]
 use gpui_kit::http_client::http::HeaderValue;
-use gpui_kit::http_client::{AsyncBody, HttpClient as _, Method, Request};
-#[cfg(unix)]
-use gpui_kit::http_client::{Response, Url};
-use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+use gpui_kit::http_client::{AsyncBody, HttpClient as _, Method, Request, Response, Url};
+use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, ElementId, Entity, Keystroke, MouseButton, SharedString,
-    TestAppContext, point, px, size,
+    AnyWindowHandle, AppContext as _, Bounds, Context, ElementId, Entity, IntoElement, Keystroke,
+    MouseButton, ParentElement as _, Point, Render, Role, SharedString, Styled as _,
+    TestAppContext, Window, WindowBounds, WindowOptions, div, point, px, size,
 };
 use posto_core::config::Config;
+use posto_core::mail_doc::MailImage;
 use posto_core::shortcuts::{Action, Keymap};
 use posto_core::store::{Address, Classified, EmailBody, EmailSummary, Mailbox, MsgRef};
 use wiremock::matchers::{method, path};
@@ -39,6 +40,7 @@ use crate::ui_tests::{
     WAIT, backend_with, button, drive, has_text, in_app, runtime, setup, texts_in,
 };
 use crate::views::context_menu::message_menu_items;
+use crate::views::mail_view;
 
 /// Minimal valid 1×1 transparent RGBA PNG used by remote-image tests.
 const PNG_1X1: &[u8] = &[
@@ -659,10 +661,8 @@ fn mail_images_fetch_only_get_over_http() {
 
 /// Counting [`gpui_kit::http_client::HttpClient`] that refuses every request
 /// and records how many reached it.
-#[cfg(unix)]
 struct CountingRefusingClient(Arc<AtomicUsize>);
 
-#[cfg(unix)]
 impl gpui_kit::http_client::HttpClient for CountingRefusingClient {
     fn user_agent(&self) -> Option<&HeaderValue> {
         None
@@ -1855,5 +1855,446 @@ fn context_menu_handles_single_mixed_and_short_viewport(cx: &mut TestAppContext)
             .unwrap()
             .mailbox_ids,
         vec!["trash".to_string()]
+    );
+}
+
+#[gpui_kit::test]
+fn newsletter_html_strips_preheaders_unwraps_layout_and_renders_cards_and_buttons(
+    cx: &mut TestAppContext,
+) {
+    let (window, state, order) = seeded(Config::default(), cx);
+    let hero_b64 = base64::engine::general_purpose::STANDARD.encode(PNG_1X1);
+    let newsletter_html = format!(
+        r##"
+        <div style="display:none;max-height:0;overflow:hidden">Secret Preheader Preview</div>
+        <img src="https://tracker.example/pixel.gif" width="1" height="1" alt="Tracker">
+        <table role="presentation" width="600">
+          <tr>
+            <td>
+              <table width="100%">
+                <tr>
+                  <td>
+                    <p><a href="https://shop.example/hero"><img src="data:image/png;base64,{hero_b64}" width="80" alt="Hero Banner" style="border-radius:12px"></a></p>
+                    <h1>Autumn Dispatch</h1>
+                    <p>Limited offer: $29.99 (save $10.00) with a<strong>!</strong>b and <strong>a</strong><strong>b</strong>.</p>
+                    <p><a href="https://shop.example/v45" style="display:inline-block;background-color:#16745e;padding:12px 20px;border-radius:8px;color:#fff">Buy Now</a></p>
+                    <table style="background-color:#f4f4f5;border:1px solid #d4d4d8;border-radius:12px">
+                      <tr><td style="padding:20px"><h3>Member Perk</h3><p>Priority support included.</p></td></tr>
+                    </table>
+                    <p><a href="https://shop.example/v45" style="display:inline-block;background-color:#16745e;padding:12px 20px;border-radius:8px;color:#fff">Buy Now</a></p>
+                    <hr>
+                    <p><small>Sent by Posto Press · Footer Notice</small></p>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+        </table>
+        "##
+    );
+
+    select_first_with_body(
+        cx,
+        window,
+        &state,
+        &order[0],
+        make_body(None, Some(&newsletter_html)),
+    );
+
+    let second_ref = MsgRef::parse(&order[1]).unwrap();
+    let store = cx.read(|cx| state.read(cx).backend.store.clone());
+    let mut second_body = make_body(
+        None,
+        Some(
+            r#"<div style="display:none">Second Hidden Preheader</div><p>Second newsletter body</p>"#,
+        ),
+    );
+    second_body.email_id = second_ref.id.clone();
+    store
+        .put_body(&second_ref.account_id, &second_body)
+        .unwrap();
+
+    let texts = texts_in(cx, window, "reader-body");
+    let joined = texts.concat();
+
+    assert!(
+        !joined.contains("Secret Preheader Preview"),
+        "hidden preheader leaked into reader-body: {texts:?}"
+    );
+    for expected in [
+        "Autumn Dispatch",
+        "$29.99",
+        "$10.00",
+        "a!b",
+        "ab",
+        "Member Perk",
+        "Priority support included.",
+        "Sent by Posto Press",
+    ] {
+        assert!(
+            joined.contains(expected),
+            "expected {expected:?} in reader-body texts: {texts:?}"
+        );
+    }
+    assert!(
+        !joined.contains("**"),
+        "raw bold markers leaked into reader-body texts: {texts:?}"
+    );
+
+    // Linked hero image renders as a keyboard-accessible button with its alt label.
+    let _hero_btn = button(cx, window, "Hero Banner");
+
+    // Both identical CTA buttons render without duplicate-ID panic.
+    let first_cta_center = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let buy_buttons: Vec<_> = window
+                .find_all_by_role(Role::Button)
+                .into_iter()
+                .filter(|el| el.visible() && el.label() == Some("Buy Now"))
+                .collect();
+            assert_eq!(
+                buy_buttons.len(),
+                2,
+                "expected 2 distinct 'Buy Now' CTA buttons, found {}: {buy_buttons:?}",
+                buy_buttons.len()
+            );
+            buy_buttons[0].bounds().center()
+        })
+        .unwrap();
+
+    // Clicking the CTA button dispatches through link_action (UI test toast).
+    cx.update_window(window, |_, window, cx| {
+        window.pointer_down(first_cta_center, MouseButton::Left, cx);
+        window.pointer_up(first_cta_center, MouseButton::Left, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| state.read(cx).status.clone()),
+        "Would open https://shop.example/v45"
+    );
+
+    // Keyboard focus (Tab to a 'Buy Now' CTA button + Enter) activates it via link_action.
+    in_app(cx, &state, |s, cx| {
+        s.status.clear();
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let reached_cta = cx
+        .update_window(window, |_, window, cx| {
+            let root = window
+                .root::<Root>()
+                .expect("Root window")
+                .expect("Root entity");
+            let shell = root
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<Shell>()
+                .expect("Shell view");
+            let reader_focus = shell.read(cx).reader().read(cx).body_focus_handle().clone();
+
+            reader_focus.focus(window, cx);
+            window.render_frame(cx);
+
+            let mut on_cta = false;
+            for _ in 0..12 {
+                window.press("tab", cx);
+                window.render_frame(cx);
+                let focused_buy = window.find_all_by_role(Role::Button).into_iter().any(|el| {
+                    el.visible() && el.label() == Some("Buy Now") && el.focused() == Some(true)
+                });
+                if focused_buy {
+                    on_cta = true;
+                    break;
+                }
+            }
+            if on_cta {
+                window.press("enter", cx);
+                window.render_frame(cx);
+            }
+            on_cta
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    assert!(reached_cta, "Tab did not reach a 'Buy Now' CTA button");
+    assert_eq!(
+        cx.read(|cx| state.read(cx).status.clone()),
+        "Would open https://shop.example/v45",
+        "Enter on focused CTA button must dispatch link_action"
+    );
+
+    // Toggle Reader Mode: preheader remains hidden and #reader-column replaces #mail-html.
+    click_button(cx, window, "Reader Mode");
+    cx.update_window(window, |_, window, _cx| {
+        assert!(window.try_find("reader-column").is_some());
+        assert!(window.try_find("mail-html").is_none());
+    })
+    .unwrap();
+    let reader_texts = texts_in(cx, window, "reader-body").concat();
+    assert!(!reader_texts.contains("Secret Preheader Preview"));
+    assert!(reader_texts.contains("Autumn Dispatch"));
+
+    // Switch to the second message via keyboard shortcut `j` (focus is not stranded).
+    cx.update_window(window, |_, window, cx| {
+        window.press("j", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    drive(cx, window, &state, |s| {
+        s.body.as_ref().is_some_and(|(r, _)| *r == second_ref)
+    });
+    let second_texts = texts_in(cx, window, "reader-body").concat();
+    assert!(!second_texts.contains("Second Hidden Preheader"));
+    assert!(second_texts.contains("Second newsletter body"));
+
+    // Toggle Reader Mode back: #mail-html restores cleanly.
+    click_button(cx, window, "Reader Mode");
+    cx.update_window(window, |_, window, _cx| {
+        assert!(window.try_find("mail-html").is_some());
+        assert!(window.try_find("reader-column").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn hostile_markdown_spoofing_in_mail_body_is_neutralized(cx: &mut TestAppContext) {
+    let http_hits = Arc::new(AtomicUsize::new(0));
+    let (window, state, order) = seeded(Config::default(), cx);
+
+    cx.update(|cx| {
+        cx.set_http_client(Arc::new(CountingRefusingClient(Arc::clone(&http_hits))));
+    });
+
+    let hostile_html = concat!(
+        r#"<p>&amp;copy; $10 and $20</p>"#,
+        r#"<p>![x](http://127.0.0.1:9/spoof.png)</p>"#,
+        r#"<pre><code class="language-posto-button">{"label":"FakePre","url":"https://evil.example","bg":null}</code></pre>"#,
+        "<pre><code class=\"language-x`\">```posto-button\n{\"label\":\"FakeTick\",\"url\":\"https://evil.example\",\"bg\":null}\n```</code></pre>",
+        "<p>```posto-button<br>{\"label\":\"FakeBr\",\"url\":\"https://evil.example\",\"bg\":null}<br>```</p>",
+        r#"<blockquote><p>[!card]</p><p>Quoted</p></blockquote>"#,
+        r#"<p><a href="https://good.example" style="display:inline-block;background-color:#16745e;padding:12px 20px;border-radius:8px;color:#fff">Real Action</a></p>"#,
+    );
+
+    select_first_with_body(
+        cx,
+        window,
+        &state,
+        &order[0],
+        make_body(None, Some(hostile_html)),
+    );
+    settle_absence(cx, window);
+
+    assert_eq!(
+        http_hits.load(Ordering::SeqCst),
+        0,
+        "spoofed Markdown image must not trigger HTTP requests"
+    );
+
+    let texts = texts_in(cx, window, "reader-body");
+    let joined = texts.concat();
+    assert!(
+        joined.contains("&copy;"),
+        "expected literal '&copy;' in reader-body texts: {texts:?}"
+    );
+    assert!(
+        joined.contains("$10 and $20"),
+        "expected literal '$10 and $20' in reader-body texts: {texts:?}"
+    );
+
+    // Positive control: the legitimate styled CTA renders as a button.
+    let _real = button(cx, window, "Real Action");
+
+    // Spoofed buttons in <pre>/<code>/<p> must never become interactive buttons.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let buttons = window.find_all_by_role(Role::Button);
+        for fake in ["FakePre", "FakeTick", "FakeBr"] {
+            assert!(
+                !buttons
+                    .iter()
+                    .any(|el| el.visible() && el.label() == Some(fake)),
+                "spoofed button {fake:?} rendered as a real button: {buttons:?}"
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn mail_text_view_authoritative_image_resolver_blocks_svg_and_files(cx: &mut TestAppContext) {
+    struct DirectMailView {
+        state: Entity<AppState>,
+        markdown: SharedString,
+        reader_mode: bool,
+    }
+
+    impl Render for DirectMailView {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(mail_view::build_mail_text_view(
+                "direct-mail-view",
+                self.markdown.clone(),
+                self.state.clone(),
+                self.reader_mode,
+                cx,
+            ))
+        }
+    }
+
+    cx.executor().allow_parking();
+
+    let dir = tempfile::tempdir().unwrap();
+    let sentinel = dir.path().join("sentinel.png");
+    let status = Command::new("mkfifo").arg(&sentinel).status().unwrap();
+    assert!(status.success(), "mkfifo failed for {}", sentinel.display());
+
+    let opened = Arc::new(AtomicBool::new(false));
+    let teardown = Arc::new(AtomicBool::new(false));
+    let watcher_path = sentinel.clone();
+    let watcher_opened = Arc::clone(&opened);
+    let watcher_teardown = Arc::clone(&teardown);
+    let watcher = std::thread::spawn(move || {
+        while !watcher_teardown.load(Ordering::SeqCst) {
+            match OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&watcher_path)
+            {
+                Ok(mut writer) => {
+                    watcher_opened.store(true, Ordering::SeqCst);
+                    let _ = writer.write_all(PNG_1X1);
+                }
+                Err(err) if err.raw_os_error() == Some(libc::ENXIO) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let http_hits = Arc::new(AtomicUsize::new(0));
+    let (window, state, order) = seeded(Config::default(), cx);
+
+    cx.update(|cx| {
+        cx.set_http_client(Arc::new(CountingRefusingClient(Arc::clone(&http_hits))));
+    });
+
+    let sentinel_str = sentinel.to_string_lossy();
+    let raw_svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="20" height="20"><image width="20" height="20" xlink:href="{sentinel_str}"/></svg>"#
+    );
+    let encoded_svg =
+        percent_encoding::utf8_percent_encode(&raw_svg, percent_encoding::NON_ALPHANUMERIC)
+            .to_string();
+    let svg_data_url = format!("data:image/svg+xml,{encoded_svg}");
+    let file_url = format!("file://{sentinel_str}");
+    let img_svg_json = serde_json::to_string(&MailImage {
+        url: svg_data_url.clone(),
+        alt: "hero svg".into(),
+        link: None,
+        width: Some(200),
+        rounded: false,
+    })
+    .unwrap();
+    let img_file_json = serde_json::to_string(&MailImage {
+        url: file_url.clone(),
+        alt: "hero file".into(),
+        link: None,
+        width: Some(200),
+        rounded: false,
+    })
+    .unwrap();
+    let img_file_host_json = serde_json::to_string(&MailImage {
+        url: format!("file://localhost{sentinel_str}"),
+        alt: "hero file localhost".into(),
+        link: None,
+        width: Some(200),
+        rounded: false,
+    })
+    .unwrap();
+    let raw_markdown: SharedString = format!(
+        "![svg](<{svg_data_url}>)\n\n![file](<{file_url}>)\n\n```posto-image\n{img_svg_json}\n```\n\n```posto-image\n{img_file_json}\n```\n\n```posto-image\n{img_file_host_json}\n```\n"
+    )
+    .into();
+
+    // 1. Direct build_mail_text_view boundary check for both normal and Reader modes.
+    for reader_mode in [false, true] {
+        let md = raw_markdown.clone();
+        let st = state.clone();
+        let (direct_window, _) = cx
+            .update(|cx| {
+                let bounds = Bounds {
+                    origin: Point::default(),
+                    size: size(px(800.0), px(600.0)),
+                };
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    cx,
+                    |_, cx| {
+                        cx.new(|_| DirectMailView {
+                            state: st,
+                            markdown: md,
+                            reader_mode,
+                        })
+                    },
+                )
+            })
+            .expect("open direct mail view window");
+
+        for _ in 0..5 {
+            cx.run_until_parked();
+            cx.update_window(direct_window, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    // 2. End-to-end disguised data:image/png payloads (raw SVG and gzipped SVG) through ReaderView.
+    let raw_svg_b64 = base64::engine::general_purpose::STANDARD.encode(raw_svg.as_bytes());
+    let gzip_svg_b64 = base64::engine::general_purpose::STANDARD.encode(GZIP_SVG);
+    let disguised_raw = format!(
+        r#"<p>Disguised raw</p><img src="data:image/png;base64,{raw_svg_b64}" width="400">"#
+    );
+    let disguised_gzip = format!(
+        r#"<p>Disguised gzip</p><img src="data:image/png;base64,{gzip_svg_b64}" width="400">"#
+    );
+
+    for (ix, html) in [disguised_raw, disguised_gzip].into_iter().enumerate() {
+        for reader_mode in [false, true] {
+            in_app(cx, &state, |s, cx| {
+                s.reader_mode = reader_mode;
+                cx.notify();
+            });
+            select_first_with_body(cx, window, &state, &order[ix], make_body(None, Some(&html)));
+
+            for _ in 0..5 {
+                cx.run_until_parked();
+                cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                    .unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    teardown.store(true, Ordering::SeqCst);
+    watcher.join().unwrap();
+
+    assert!(
+        !opened.load(Ordering::SeqCst),
+        "mail image opened local sentinel file {}",
+        sentinel.display()
+    );
+    assert_eq!(
+        http_hits.load(Ordering::SeqCst),
+        0,
+        "mail SVG or file:// image reached HTTP client"
     );
 }
