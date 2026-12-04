@@ -300,7 +300,7 @@ async fn disabling_an_account_clears_its_selection_and_reader(cx: &mut TestAppCo
     let reload = in_app(cx, &state, |s, cx| {
         s.selection
             .click(std::slice::from_ref(&key), &key, Click::Plain);
-        s.body = Some((
+        s.set_body(
             MsgRef::parse(&key).unwrap(),
             EmailBody {
                 email_id: "fx-01".into(),
@@ -313,7 +313,7 @@ async fn disabling_an_account_clears_its_selection_and_reader(cx: &mut TestAppCo
                 reply_to: vec![],
                 unsubscribe: None,
             },
-        ));
+        );
         s.backend.cfg.accounts[0].enabled = false;
         s.reload_mailboxes(cx);
         s.reload_list(cx)
@@ -629,12 +629,15 @@ fn unsubscribe_posts_once_or_writes_to_the_list(cx: &mut TestAppContext) {
 
     // Without one-click, a mailto link becomes a draft from that account.
     in_app(cx, &state, |s, cx| {
-        if let Some((_, body)) = s.body.as_mut() {
-            body.unsubscribe = Some(unsubscribe::Unsubscribe {
+        if let Some((key, body)) = s.body.clone() {
+            let mut updated = (*body).clone();
+
+            updated.unsubscribe = Some(unsubscribe::Unsubscribe {
                 https: None,
                 mailto: Some("mailto:leave@sundaylongread.example".into()),
                 one_click: false,
             });
+            s.set_body(key, updated);
         }
 
         s.unsubscribe_focused(cx).detach();
@@ -2721,4 +2724,343 @@ fn confirmed_permanent_delete_does_not_reenter_state(cx: &mut TestAppContext) {
         assert!(s.emails.is_empty());
         assert_eq!(s.status, "Permanently deleted 1");
     });
+}
+
+#[gpui_kit::test]
+fn prefetch_caches_next_body_and_guards_stale_commit(cx: &mut TestAppContext) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    cx.executor().allow_parking();
+
+    let fetched_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let fetched_for_srv = Arc::clone(&fetched_ids);
+    let (base_url, server_handle) = runtime().block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let base_for_srv = base_url.clone();
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let base_for_conn = base_for_srv.clone();
+                let fetched = Arc::clone(&fetched_for_srv);
+
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let (is_session, content_len) = {
+                        let head = String::from_utf8_lossy(&buf[..header_end]);
+                        let first_line = head.lines().next().unwrap_or_default();
+                        let content_len: usize = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+
+                        (first_line.starts_with("GET /session"), content_len)
+                    };
+
+                    while buf.len() < header_end + content_len {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+
+                    let body_json = if is_session {
+                        include_str!("../../../posto-core/tests/fixtures/session.json")
+                            .replace("{{base}}", &base_for_conn)
+                    } else {
+                        let req_json: serde_json::Value =
+                            serde_json::from_slice(&buf[header_end..header_end + content_len])
+                                .unwrap();
+                        let call = &req_json["methodCalls"][0];
+                        let name = call[0].as_str().unwrap();
+                        assert_eq!(name, "Email/get", "unexpected JMAP call {name}");
+                        let id = call[1]["ids"][0].as_str().unwrap().to_string();
+
+                        fetched.lock().unwrap().push(id.clone());
+
+                        serde_json::json!({
+                            "methodResponses": [[
+                                "Email/get",
+                                {
+                                    "list": [{
+                                        "id": id,
+                                        "textBody": [{ "partId": "p1", "type": "text/plain" }],
+                                        "htmlBody": [],
+                                        "bodyValues": {
+                                            "p1": { "value": format!("Prefetched body for {id}") }
+                                        },
+                                        "attachments": []
+                                    }]
+                                },
+                                "0"
+                            ]]
+                        })
+                        .to_string()
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_json}",
+                        body_json.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        (base_url, handle)
+    });
+
+    let client = runtime().block_on(async {
+        Connection::connect_jmap(&format!("{base_url}/session"), "tok")
+            .await
+            .unwrap()
+    });
+
+    let mut cfg = Config::default();
+
+    cfg.sync.refresh_minutes = 0;
+
+    let mut ui = backend_with(cfg);
+
+    ui.ui_test = false;
+    ui.clients.insert("default".into(), Arc::new(client));
+
+    ui.store
+        .upsert_mailboxes(&[Mailbox {
+            account_id: "default".into(),
+            id: "mb-inbox".into(),
+            name: "Inbox".into(),
+            role: Some("inbox".into()),
+            parent_id: None,
+            sort_order: 0,
+            total: 3,
+            unread: 0,
+        }])
+        .unwrap();
+
+    let make_email = |id: &str, ts: &str| EmailSummary {
+        account_id: "default".into(),
+        id: id.into(),
+        thread_id: format!("t-{id}"),
+        received_at: ts.into(),
+        from: vec![Address {
+            name: Some("Alice".into()),
+            email: "alice@example.com".into(),
+        }],
+        to: vec![],
+        cc: vec![],
+        subject: format!("Subject {id}"),
+        preview: String::new(),
+        size: 100,
+        has_attachment: false,
+        mailbox_ids: vec!["mb-inbox".into()],
+        keywords: vec!["$seen".into()],
+    };
+    let make_body = |id: &str, text: &str| EmailBody {
+        email_id: id.into(),
+        html: None,
+        text: Some(text.into()),
+        attachments: vec![],
+        in_reply_to: vec![],
+        references: vec![],
+        message_id: vec![],
+        reply_to: vec![],
+        unsubscribe: None,
+    };
+
+    ui.store
+        .upsert_emails(&[
+            make_email("e1", "2026-10-12T12:00:00Z"),
+            make_email("e2", "2026-10-12T11:00:00Z"),
+            make_email("e3", "2026-10-12T10:00:00Z"),
+        ])
+        .unwrap();
+    ui.store
+        .put_body("default", &make_body("e1", "Cached body for e1"))
+        .unwrap();
+
+    let (window, state) = setup(ui, cx);
+    let store = cx.read(|cx| state.read(cx).backend.store.clone());
+
+    assert!(store.body("default", "e2").unwrap().is_none());
+
+    // Part A: Focusing e1 (cached body) triggers live read-only prefetch of e2.
+    in_app(cx, &state, |s, cx| {
+        s.click_email("default/e1", Click::Plain, cx);
+    });
+
+    drive(cx, window, &state, |s| {
+        s.prefetch_task.is_none() && store.body("default", "e2").unwrap().is_some()
+    });
+
+    let prefetched = store.body("default", "e2").unwrap().expect("e2 cached");
+
+    assert_eq!(prefetched.text.as_deref(), Some("Prefetched body for e2"));
+    assert_eq!(fetched_ids.lock().unwrap().as_slice(), ["e2"]);
+    cx.read(|cx| {
+        let s = state.read(cx);
+
+        assert!(s.body_error.is_none(), "{:?}", s.body_error);
+        assert!(s.status.is_empty(), "{:?}", s.status);
+    });
+
+    // Part B: Direct non-masked single-update guard checks on `commit_prefetch`.
+    // Seed uncached rows b1, b2, b3, b4 so each of the 6 guards is exercised in
+    // isolation without cancellation masking.
+    let b1 = make_email("b1", "2026-10-12T12:00:00Z");
+    let b2 = make_email("b2", "2026-10-12T11:00:00Z");
+    let b3 = make_email("b3", "2026-10-12T10:00:00Z");
+    let b4 = make_email("b4", "2026-10-12T09:00:00Z");
+
+    store
+        .upsert_emails(&[b1.clone(), b2.clone(), b3.clone(), b4])
+        .unwrap();
+
+    in_app(cx, &state, |s, _| {
+        let inbox = Some(Folder::Mailbox {
+            account_id: "default".into(),
+            id: "mb-inbox".into(),
+        });
+
+        s.selected_mailbox = inbox.clone();
+        s.emails = vec![b1, b2, b3];
+        s.selection = Selection {
+            anchor: Some("default/b2".into()),
+            focus: Some("default/b2".into()),
+            ids: vec!["default/b2".into()],
+        };
+        s.prefetch_gen = 42;
+        s.prefetch_task = Some(gpui_kit::Task::ready(()));
+
+        let rev = s.backend.conn_rev;
+        let gen_cur = s.prefetch_gen;
+        let list_gen = s.list_gen;
+        let r_b1 = MsgRef::new("default", "b1");
+        let r_b2 = MsgRef::new("default", "b2");
+        let r_b3 = MsgRef::new("default", "b3");
+        let r_b4 = MsgRef::new("default", "b4");
+
+        // 1. Stale conn_rev
+        s.commit_prefetch(
+            rev + 1,
+            gen_cur,
+            &inbox,
+            list_gen,
+            &r_b2,
+            &r_b3,
+            Ok(Ok(Some(make_body("b3", "stale rev")))),
+        );
+        assert!(store.body("default", "b3").unwrap().is_none());
+
+        // 2. Stale prefetch_gen must NOT write AND must NOT clear a newer prefetch_task.
+        s.prefetch_task = Some(gpui_kit::Task::ready(()));
+        s.commit_prefetch(
+            rev,
+            gen_cur - 1,
+            &inbox,
+            list_gen,
+            &r_b2,
+            &r_b3,
+            Ok(Ok(Some(make_body("b3", "stale gen")))),
+        );
+        assert!(store.body("default", "b3").unwrap().is_none());
+        assert!(
+            s.prefetch_task.is_some(),
+            "stale prefetch_gen must not clear a newer prefetch_task"
+        );
+
+        // 3. Changed selected_mailbox
+        s.commit_prefetch(
+            rev,
+            gen_cur,
+            &Some(Folder::Unsure),
+            list_gen,
+            &r_b2,
+            &r_b3,
+            Ok(Ok(Some(make_body("b3", "stale folder")))),
+        );
+        assert!(store.body("default", "b3").unwrap().is_none());
+
+        // 4. Changed list_gen
+        s.commit_prefetch(
+            rev,
+            gen_cur,
+            &inbox,
+            list_gen + 1,
+            &r_b2,
+            &r_b3,
+            Ok(Ok(Some(make_body("b3", "stale list_gen")))),
+        );
+        assert!(store.body("default", "b3").unwrap().is_none());
+
+        // 5. Changed focus (focused = b1, next = b2 matches next_prefetch_target(&emails, Some(b1)),
+        //    so ONLY the focus guard rejects this write).
+        s.commit_prefetch(
+            rev,
+            gen_cur,
+            &inbox,
+            list_gen,
+            &r_b1,
+            &r_b2,
+            Ok(Ok(Some(make_body("b2", "stale focus")))),
+        );
+        assert!(store.body("default", "b2").unwrap().is_none());
+
+        // 6. Changed next row (focus == b2 matches, but next = b4 != b3, so ONLY the next-row
+        //    guard rejects this write).
+        s.commit_prefetch(
+            rev,
+            gen_cur,
+            &inbox,
+            list_gen,
+            &r_b2,
+            &r_b4,
+            Ok(Ok(Some(make_body("b4", "stale next")))),
+        );
+        assert!(store.body("default", "b4").unwrap().is_none());
+
+        // Error completion with matching guards logs silently (no toast, no body_error) and clears task.
+        s.prefetch_task = Some(gpui_kit::Task::ready(()));
+        s.commit_prefetch(
+            rev,
+            gen_cur,
+            &inbox,
+            list_gen,
+            &r_b2,
+            &r_b3,
+            Ok(Err(Error::Other("network down".into()))),
+        );
+        assert!(s.prefetch_task.is_none());
+        assert!(store.body("default", "b3").unwrap().is_none());
+        assert!(s.body_error.is_none());
+        assert!(s.status.is_empty());
+    });
+
+    server_handle.abort();
 }

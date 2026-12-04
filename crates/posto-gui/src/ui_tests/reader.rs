@@ -338,13 +338,13 @@ fn a_replaced_body_recomputes_the_remote_bar(cx: &mut TestAppContext) {
 
     // Replace the body under the same MsgRef with one containing a remote image.
     in_app(cx, &state, |s, cx| {
-        s.body = Some((
+        s.set_body(
             msg_ref.clone(),
             make_body(
                 None,
                 Some(r#"<p>Now remote</p><img src="http://127.0.0.1:9/p.png">"#),
             ),
-        ));
+        );
         cx.notify();
     });
     cx.run_until_parked();
@@ -357,7 +357,7 @@ fn a_replaced_body_recomputes_the_remote_bar(cx: &mut TestAppContext) {
 
     // Replace back to a body without remote content.
     in_app(cx, &state, |s, cx| {
-        s.body = Some((msg_ref, make_body(None, Some("<p>Clean again</p>"))));
+        s.set_body(msg_ref, make_body(None, Some("<p>Clean again</p>")));
         cx.notify();
     });
     settle_absence(cx, window);
@@ -1032,5 +1032,111 @@ fn context_menu_stays_inside_the_window(cx: &mut TestAppContext) {
     assert!(
         bounds.bottom() <= px(900.0),
         "bottom overflow past 900: {bounds:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn reader_cache_skips_recompute_on_unrelated_state_notify(cx: &mut TestAppContext) {
+    let (window, state, order) = seeded(Config::default(), cx);
+    let key = order[0].clone();
+    let msg_ref = MsgRef::parse(&key).unwrap();
+    let store = cx.read(|cx| state.read(cx).backend.store.clone());
+
+    let mut remote_body = make_body(
+        None,
+        Some(r#"<p style="color:red">Hello</p><img src="http://127.0.0.1:9/pixel.png">"#),
+    );
+    remote_body.email_id = msg_ref.id.clone();
+    store.put_body(&msg_ref.account_id, &remote_body).unwrap();
+
+    // 1. Select an HTML message with remote image in Mail mode and render -> 1 clean pass.
+    let (has_remote_bar, cleans) = posto_core::html::count_cleans_on_thread(|| {
+        in_app(cx, &state, |s, cx| s.click_email(&key, Click::Plain, cx));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("remote-bar").is_some()
+        })
+        .unwrap()
+    });
+    assert!(cx.read(|cx| {
+        state
+            .read(cx)
+            .body
+            .as_ref()
+            .is_some_and(|(r, _)| *r == msg_ref)
+    }));
+    assert_eq!(
+        cleans, 1,
+        "Mail mode render must perform a single ammonia clean pass"
+    );
+    assert!(has_remote_bar, "remote-bar should appear for remote image");
+
+    // 2. Unrelated AppState update -> 0 cleans on re-render.
+    let ((), cleans) = posto_core::html::count_cleans_on_thread(|| {
+        in_app(cx, &state, |s, cx| s.set_status("hi", cx));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    });
+    assert_eq!(
+        cleans, 0,
+        "unrelated state notification must not re-sanitise the body"
+    );
+
+    // 3. Toggle reader_mode = true -> 1 clean pass.
+    let ((), cleans) = posto_core::html::count_cleans_on_thread(|| {
+        in_app(cx, &state, |s, cx| {
+            s.reader_mode = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    });
+    assert_eq!(
+        cleans, 1,
+        "reader mode render must perform a single ammonia clean pass"
+    );
+
+    // Return to Mail mode so remote-bar is visible before replacing the body.
+    let (has_remote_bar, cleans) = posto_core::html::count_cleans_on_thread(|| {
+        in_app(cx, &state, |s, cx| {
+            s.reader_mode = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("remote-bar").is_some()
+        })
+        .unwrap()
+    });
+    assert_eq!(cleans, 1);
+    assert!(has_remote_bar);
+
+    // 4. Replace body under the same MsgRef via set_body -> 1 clean pass and remote-bar disappears.
+    let (has_remote_bar, cleans) = posto_core::html::count_cleans_on_thread(|| {
+        in_app(cx, &state, |s, cx| {
+            s.set_body(
+                msg_ref.clone(),
+                make_body(None, Some("<p>No remote content now</p>")),
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("remote-bar").is_some()
+        })
+        .unwrap()
+    });
+    assert_eq!(
+        cleans, 1,
+        "set_body for same MsgRef must invalidate cache via body_gen"
+    );
+    assert!(
+        !has_remote_bar,
+        "remote-bar must disappear after replacing with a local-only body"
     );
 }

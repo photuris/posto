@@ -15,22 +15,22 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Action as GpuiAction, App, AppContext as _, AsyncApp, Context, Entity, FocusHandle, Global,
     InteractiveElement as _, IntoElement, KeyBinding, KeyBindingContextPredicate,
-    ParentElement as _, Render, ScrollHandle, Styled as _, Subscription, Task, TestSupportExt as _,
-    WeakEntity, Window, div, px,
+    ParentElement as _, Render, Styled as _, Subscription, Task, TestSupportExt as _, WeakEntity,
+    Window, div, px,
 };
 use posto_core::classify::{self, Classifier, ClassifyReport, JEV_BASE_URL, JevClient, Tray};
 use posto_core::config::{Account, Config, Secrets};
 use posto_core::provider::{Connection, Identity, MaskedEmail};
 use posto_core::shortcuts::{Action, Keymap};
 use posto_core::store::{
-    Attachment, EmailBody, EmailSummary, ListQuery, Mailbox, MailboxGroup, MsgRef, Store,
-    mailbox_groups, mailbox_path,
+    Attachment, Classified, EmailBody, EmailSummary, ListQuery, Mailbox, MailboxGroup, MsgRef,
+    Store, mailbox_groups, mailbox_path,
 };
 use posto_core::theme::{self, Theme};
 use posto_core::unsubscribe::{self, Method};
 use posto_core::{Error, Result, actions, body, compose, sync};
 
-use crate::bridge::{Gated, Tokio};
+use crate::bridge::{Gated, Panicked, Tokio};
 use crate::format;
 use crate::selection::{Click, Selection};
 use crate::state::{self, Backend, Folder, group_by_account, row_key};
@@ -742,6 +742,14 @@ fn query_list(
     }
 }
 
+/// The message immediately following `focused` in `emails`, if any.
+pub fn next_prefetch_target(emails: &[EmailSummary], focused: Option<&MsgRef>) -> Option<MsgRef> {
+    let focused = focused?;
+    let ix = emails.iter().position(|e| e.msg_ref() == *focused)?;
+
+    emails.get(ix + 1).map(EmailSummary::msg_ref)
+}
+
 /// Central window state entity shared by the root shell and its views.
 pub struct AppState {
     /// Store, cached provider connections, and configuration.
@@ -770,11 +778,21 @@ pub struct AppState {
     pub masked: BTreeMap<String, Vec<MaskedEmail>>,
     /// Emails currently shown in the message list.
     pub emails: Vec<EmailSummary>,
+    /// Monotonic revision bumped whenever list inputs (`emails`, `mailboxes`,
+    /// `classified`, `selected_mailbox`, `search_query`, `triage`, `has_more`,
+    /// or `backend.cfg`) change.
+    pub(crate) list_rev: u64,
     /// The selected messages, as row keys (`<account>/<id>`); the focused one is
     /// shown in the reader.
     pub selection: Selection,
+    /// Cached summary for the currently focused message (avoids render-time SQLite reads).
+    pub focused_email: Option<EmailSummary>,
+    /// Cached classification for the currently focused message (both applied and unapplied).
+    pub focused_classification: Option<Classified>,
     /// The body of the focused message, with the message it belongs to.
-    pub body: Option<(MsgRef, EmailBody)>,
+    pub body: Option<(MsgRef, Arc<EmailBody>)>,
+    /// Monotonic counter bumped on every [`Self::set_body`] or [`Self::clear_body`].
+    pub body_gen: u64,
     /// Error shown in the reader when loading the body failed.
     pub body_error: Option<String>,
     /// Whether remote content is allowed for the focused message.
@@ -853,7 +871,11 @@ pub struct AppState {
     /// True while `drain_jobs` runs.
     pub(crate) draining: bool,
     /// Bumped by every `reload_list`; an older load never overwrites a newer one.
-    list_gen: u64,
+    pub(crate) list_gen: u64,
+    /// Monotonic generation for single-flight background body prefetching.
+    pub(crate) prefetch_gen: u64,
+    /// Active background body prefetch task, cancelled when replaced or cleared.
+    pub(crate) prefetch_task: Option<Task<()>>,
     /// Mirror of `conn_rev`, queued pushes, and in-flight push for reconcile callbacks.
     pub(crate) live: Arc<Mutex<Live>>,
     /// Serialises foreground optimistic writes against bridged reconcile polls.
@@ -891,8 +913,12 @@ impl AppState {
             identities: BTreeMap::new(),
             masked: BTreeMap::new(),
             emails: Vec::new(),
+            list_rev: 0,
             selection: Selection::default(),
+            focused_email: None,
+            focused_classification: None,
             body: None,
+            body_gen: 0,
             body_error: None,
             allow_remote: false,
             reader_mode: false,
@@ -931,6 +957,8 @@ impl AppState {
             in_flight: None,
             draining: false,
             list_gen: 0,
+            prefetch_gen: 0,
+            prefetch_task: None,
             live,
             gate: Arc::new(Mutex::new(())),
             #[cfg(test)]
@@ -991,12 +1019,67 @@ impl AppState {
         }
     }
 
-    /// Drops every cached provider connection, increments `conn_rev`, and mirrors
-    /// the new revision into `self.live`.
+    /// Drops every cached provider connection, increments `conn_rev`, cancels any
+    /// in-flight body prefetch, and mirrors the new revision into `self.live`.
     pub fn reset_clients(&mut self, cx: &mut Context<Self>) {
         self.backend.reset_client();
+        self.cancel_prefetch();
         self.sync_live();
         cx.notify();
+    }
+
+    /// Bumps [`Self::list_rev`] so [`crate::views::message_list::MessageListView`]
+    /// rebuilds its cached row metadata and item sizes.
+    fn bump_list_rev(&mut self) {
+        self.list_rev = self.list_rev.wrapping_add(1);
+    }
+
+    /// Stores `body` for `r` and advances [`Self::body_gen`].
+    pub fn set_body(&mut self, r: MsgRef, body: EmailBody) {
+        self.body = Some((r, Arc::new(body)));
+        self.body_gen = self.body_gen.wrapping_add(1);
+    }
+
+    /// Clears the loaded body and advances [`Self::body_gen`].
+    pub fn clear_body(&mut self) {
+        self.body = None;
+        self.body_gen = self.body_gen.wrapping_add(1);
+    }
+
+    /// Cancels any in-flight background body prefetch.
+    fn cancel_prefetch(&mut self) {
+        self.prefetch_gen = self.prefetch_gen.wrapping_add(1);
+        self.prefetch_task = None;
+    }
+
+    /// Refreshes [`Self::focused_email`] from `self.emails`, falling back to the
+    /// local store only when the focused message is absent from `self.emails`.
+    fn refresh_focused_email(&mut self) {
+        self.focused_email = self.focus_ref().and_then(|r| {
+            self.emails
+                .iter()
+                .find(|e| e.msg_ref() == r)
+                .cloned()
+                .or_else(|| {
+                    self.backend
+                        .store
+                        .email(&r.account_id, &r.id)
+                        .ok()
+                        .flatten()
+                })
+        });
+    }
+
+    /// Refreshes [`Self::focused_classification`] directly from the store
+    /// (returning both applied and unapplied classifications).
+    fn refresh_focused_classification(&mut self) {
+        self.focused_classification = self.focus_ref().and_then(|r| {
+            self.backend
+                .store
+                .classification(&r.account_id, &r.id)
+                .ok()
+                .flatten()
+        });
     }
 
     /// Runs what an accepted [`Confirm`] asked for.
@@ -1286,6 +1369,8 @@ impl AppState {
     /// Writes the current config to disk, reporting a failure in the toast.
     /// Does nothing in UI test mode.
     pub fn save_config(&mut self, cx: &mut Context<Self>) {
+        self.bump_list_rev();
+
         #[cfg(test)]
         if let Some(writer) = self.config_writer.clone() {
             let result = match self.backend.config_for_save() {
@@ -1421,6 +1506,7 @@ impl AppState {
             Error::NotConfigured(_) => self.set_status("Not signed in — open Settings", cx),
             Error::Auth => {
                 self.backend.reset_client();
+                self.cancel_prefetch();
                 self.sync_live();
                 self.set_status(format!("{what}: the server rejected the credentials"), cx);
             }
@@ -1441,7 +1527,7 @@ impl AppState {
     }
 
     /// Requests the message list to scroll the row with `key` into view.
-    fn scroll_to_row(&mut self, key: &str, cx: &mut Context<Self>) {
+    pub(crate) fn scroll_to_row(&mut self, key: &str, cx: &mut Context<Self>) {
         self.scroll_request = Some(key.to_string());
         cx.notify();
     }
@@ -1499,6 +1585,8 @@ impl AppState {
         self.selected_mailbox = Some(folder);
         self.search_query.clear();
         self.list_limit = PAGE;
+        self.bump_list_rev();
+        self.cancel_prefetch();
         self.change_selection(|s| *s = Selection::default(), cx);
         self.reload_list(cx).detach();
     }
@@ -1513,6 +1601,7 @@ impl AppState {
     pub fn search_input(&mut self, query: String, cx: &mut Context<Self>) {
         self.search_query = query.clone();
         self.list_limit = PAGE;
+        self.bump_list_rev();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -1557,10 +1646,14 @@ impl AppState {
             return;
         }
 
+        self.cancel_prefetch();
+        self.refresh_focused_email();
+        self.refresh_focused_classification();
+
         let focus = after.as_deref().and_then(MsgRef::parse);
 
         self.allow_remote = focus.as_ref().is_some_and(|r| self.remote_trusted(r));
-        self.body = None;
+        self.clear_body();
         self.body_error = None;
 
         if let Some(r) = focus {
@@ -1572,12 +1665,18 @@ impl AppState {
     /// True when the policy lets the sender of the message load remote content.
     fn remote_trusted(&self, r: &MsgRef) -> bool {
         let from = self
-            .backend
-            .store
-            .email(&r.account_id, &r.id)
-            .ok()
-            .flatten()
+            .emails
+            .iter()
+            .find(|e| e.msg_ref() == *r)
             .and_then(|e| e.from.first().map(|a| a.email.clone()))
+            .or_else(|| {
+                self.backend
+                    .store
+                    .email(&r.account_id, &r.id)
+                    .ok()
+                    .flatten()
+                    .and_then(|e| e.from.first().map(|a| a.email.clone()))
+            })
             .unwrap_or_default();
 
         state::remote_allowed(&self.backend.cfg, &from)
@@ -1652,7 +1751,10 @@ impl AppState {
                 }
 
                 match result {
-                    Ok(body) => s.body = Some((r, body)),
+                    Ok(body) => {
+                        s.set_body(r.clone(), body);
+                        s.maybe_prefetch_next(&r, cx);
+                    }
                     Err(Error::NotFound(_)) => {
                         s.body_error = Some("This message body is not available offline.".into());
                     }
@@ -1662,6 +1764,112 @@ impl AppState {
                 cx.notify();
             });
         })
+    }
+
+    /// Starts a read-only single-flight background fetch for the message after
+    /// `focused` when it is not cached and its account already has a live client.
+    fn maybe_prefetch_next(&mut self, focused: &MsgRef, cx: &mut Context<Self>) {
+        if self.backend.ui_test {
+            return;
+        }
+
+        let Some(next) = next_prefetch_target(&self.emails, Some(focused)) else {
+            return;
+        };
+
+        if !matches!(
+            self.backend.store.body(&next.account_id, &next.id),
+            Ok(None)
+        ) {
+            return;
+        }
+
+        let Some(client) = self.backend.clients.get(&next.account_id).cloned() else {
+            return;
+        };
+
+        let rev = self.backend.conn_rev;
+
+        self.prefetch_gen = self.prefetch_gen.wrapping_add(1);
+
+        let generation = self.prefetch_gen;
+        let folder = self.selected_mailbox.clone();
+        let list_gen = self.list_gen;
+        let focused = focused.clone();
+        let next_id = next.id.clone();
+        let tokio = self.tokio.clone();
+
+        self.prefetch_task = Some(cx.spawn(async move |this, cx| {
+            let result = tokio.run(async move { client.body(&next_id).await }).await;
+
+            let _ = this.update(cx, |s, _| {
+                s.commit_prefetch(rev, generation, &folder, list_gen, &focused, &next, result);
+            });
+        }));
+    }
+
+    /// Commits a background prefetch result into the store only if every captured
+    /// guard still matches the current state.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_prefetch(
+        &mut self,
+        rev: u64,
+        generation: u64,
+        folder: &Option<Folder>,
+        list_gen: u64,
+        focused: &MsgRef,
+        next: &MsgRef,
+        result: std::result::Result<Result<Option<EmailBody>>, Panicked>,
+    ) {
+        if self.prefetch_gen == generation {
+            self.prefetch_task = None;
+        }
+
+        if self.same_rev(rev).is_err()
+            || self.prefetch_gen != generation
+            || self.selected_mailbox != *folder
+            || self.list_gen != list_gen
+            || self.focus_ref().as_ref() != Some(focused)
+            || next_prefetch_target(&self.emails, Some(focused)).as_ref() != Some(next)
+        {
+            return;
+        }
+
+        match result {
+            Ok(Ok(Some(body))) => {
+                if let Err(e) = self.backend.store.put_body(&next.account_id, &body) {
+                    tracing::debug!(
+                        account = %next.account_id,
+                        email = %next.id,
+                        error = %e,
+                        "prefetch store write failed"
+                    );
+                }
+            }
+            Ok(Ok(None)) => {
+                tracing::debug!(
+                    account = %next.account_id,
+                    email = %next.id,
+                    "prefetch returned no body"
+                );
+            }
+            Ok(Err(e)) => {
+                tracing::debug!(
+                    account = %next.account_id,
+                    email = %next.id,
+                    error = %e,
+                    "prefetch failed"
+                );
+            }
+            Err(e) => {
+                tracing::debug!(
+                    account = %next.account_id,
+                    email = %next.id,
+                    error = %e,
+                    "prefetch task panicked"
+                );
+            }
+        }
     }
 
     /// Marks `r` as read after one second if it is still focused and unread.
@@ -2123,9 +2331,21 @@ impl AppState {
         let Ok(Some(fresh)) = self.backend.store.email(&r.account_id, &r.id) else {
             return;
         };
+        let mut changed = false;
 
         if let Some(row) = self.emails.iter_mut().find(|e| e.msg_ref() == *r) {
-            *row = fresh;
+            *row = fresh.clone();
+            self.bump_list_rev();
+            changed = true;
+        }
+
+        if self.focus_ref().as_ref() == Some(r) {
+            self.focused_email = Some(fresh);
+            self.refresh_focused_classification();
+            changed = true;
+        }
+
+        if changed {
             cx.notify();
         }
     }
@@ -2207,6 +2427,7 @@ impl AppState {
         }
 
         self.mailboxes = all;
+        self.bump_list_rev();
         self.reload_unsure_counts(cx);
         self.reload_triage_counts(cx);
         cx.notify();
@@ -2249,6 +2470,7 @@ impl AppState {
 
         if self.triage != total {
             self.triage = total;
+            self.bump_list_rev();
             cx.notify();
         }
     }
@@ -2269,6 +2491,8 @@ impl AppState {
                         (key, (c.effective_tray().to_string(), c.unsure))
                     })
                     .collect();
+                self.bump_list_rev();
+                self.refresh_focused_classification();
                 cx.notify();
             }
             Err(e) => self.set_status(format!("Could not read classifications: {e}"), cx),
@@ -2280,6 +2504,7 @@ impl AppState {
         let generation = self.list_gen + 1;
 
         self.list_gen = generation;
+        self.cancel_prefetch();
 
         let query = self.search_query.trim().to_string();
         let folder = self.selected_mailbox.clone();
@@ -2327,6 +2552,8 @@ impl AppState {
                     })
                     .collect();
 
+                self.bump_list_rev();
+                self.refresh_focused_email();
                 self.reload_classified(cx);
                 self.drop_disabled_accounts_from_selection(cx);
                 cx.notify();
@@ -2647,6 +2874,7 @@ impl AppState {
                     Err(e) => {
                         if matches!(e, Error::Auth) {
                             self.backend.reset_client();
+                            self.cancel_prefetch();
                             self.sync_live();
                         }
 
@@ -2679,6 +2907,7 @@ impl AppState {
                             .update(cx, |s, _| {
                                 if matches!(e, Error::Auth) {
                                     s.backend.reset_client();
+                                    s.cancel_prefetch();
                                     s.sync_live();
                                 }
 
@@ -3087,9 +3316,9 @@ impl AppState {
         };
         let cached = self
             .body
-            .clone()
+            .as_ref()
             .filter(|(key, _)| *key == r)
-            .map(|(_, body)| body);
+            .map(|(_, body)| Arc::clone(body));
         let fetch = cached.is_none().then(|| self.body_for(r.clone(), cx));
 
         cx.spawn(async move |this, cx| {
@@ -3101,7 +3330,7 @@ impl AppState {
                     };
 
                     match fetch.await {
-                        Ok(body) => body,
+                        Ok(body) => Arc::new(body),
                         Err(e) => {
                             let _ = this.update(cx, |s, cx| {
                                 s.fail("Could not load the message to reply to", e, cx);
@@ -3363,6 +3592,7 @@ impl AppState {
                         if matches!(&res, Err(Error::Auth)) {
                             let _ = this_cb.update(&mut async_cx, |s, _| {
                                 s.backend.reset_client();
+                                s.cancel_prefetch();
                                 s.sync_live();
                             });
                         }
@@ -3570,6 +3800,7 @@ impl AppState {
 
                 if auth_failed {
                     s.backend.reset_client();
+                    s.cancel_prefetch();
                     s.sync_live();
                 }
             });
@@ -3881,6 +4112,8 @@ pub struct Shell {
     focus: FocusHandle,
     /// Sidebar view entity, present only while `sidebar_open` is true.
     sidebar: Option<Entity<crate::views::sidebar::SidebarView>>,
+    /// Virtualised message-list pane entity.
+    message_list: Entity<crate::views::message_list::MessageListView>,
     /// Message reader pane entity.
     reader: Entity<crate::views::reader::ReaderView>,
     /// Settings view entity, present only while `show_settings` is true.
@@ -3901,8 +4134,6 @@ pub struct Shell {
     confirm: Option<Entity<crate::views::confirm::ConfirmView>>,
     /// Right-click context menu entity, present while `menu` is `Some`.
     context_menu: Option<Entity<crate::views::context_menu::ContextMenuView>>,
-    /// Scroll handle for the message list pane.
-    list_scroll: ScrollHandle,
     /// Last logical window width reported to [`AppState::set_window_width`].
     last_width: Option<f64>,
     /// Whether the first-frame log callback has been scheduled.
@@ -3987,6 +4218,8 @@ impl Shell {
         let sidebar = state.read(cx).sidebar_open.then(|| {
             cx.new(|cx| crate::views::sidebar::SidebarView::new(state.clone(), window, cx))
         });
+        let message_list =
+            cx.new(|cx| crate::views::message_list::MessageListView::new(state.clone(), cx));
         let reader = cx.new(|cx| crate::views::reader::ReaderView::new(state.clone(), cx));
 
         window.focus(&focus, cx);
@@ -3995,6 +4228,7 @@ impl Shell {
             state,
             focus,
             sidebar,
+            message_list,
             reader,
             settings: None,
             settings_opening: None,
@@ -4005,7 +4239,6 @@ impl Shell {
             classify_picker: None,
             confirm: None,
             context_menu: None,
-            list_scroll: ScrollHandle::new(),
             last_width: Some(initial_width),
             first_frame_logged: false,
             _theme_watcher: theme_watcher,
@@ -4023,6 +4256,18 @@ impl Shell {
     #[cfg(test)]
     pub fn settings(&self) -> Option<Entity<crate::views::settings::Settings>> {
         self.settings.clone()
+    }
+
+    /// Returns the message-list view entity owned by this shell.
+    #[cfg(test)]
+    pub fn message_list(&self) -> Entity<crate::views::message_list::MessageListView> {
+        self.message_list.clone()
+    }
+
+    /// Returns the reader view entity owned by this shell.
+    #[cfg(test)]
+    pub fn reader(&self) -> Entity<crate::views::reader::ReaderView> {
+        self.reader.clone()
     }
 
     /// Forwards the current logical window width to [`AppState::set_window_width`]
@@ -4365,8 +4610,6 @@ impl Render for Shell {
             settings.into_any_element()
         } else {
             let state_for_list_resize = self.state.clone();
-            let list_view =
-                crate::views::message_list::render(self.state.clone(), &self.list_scroll, cx);
             let toolbar_view = crate::views::toolbar::render(self.state.clone(), cx);
             let right_column = v_flex()
                 .size_full()
@@ -4389,7 +4632,7 @@ impl Render for Shell {
                             px(crate::views::LIST_MIN_WIDTH)..px(crate::views::LIST_MAX_WIDTH),
                         )
                         .fixed()
-                        .child(list_view),
+                        .child(self.message_list.clone()),
                 )
                 .child(resizable_panel().child(right_column))
                 .into_any_element()
@@ -5015,5 +5258,26 @@ mod tests {
                 member("b", "b-r", "Work"),
             ]
         );
+    }
+
+    #[test]
+    fn next_prefetch_target_handles_empty_last_and_middle() {
+        let e1 = labelled("e1", &["in"]);
+        let e2 = labelled("e2", &["in"]);
+        let r1 = e1.msg_ref();
+        let r2 = e2.msg_ref();
+        let missing = MsgRef::new("default", "missing");
+
+        assert_eq!(next_prefetch_target(&[], Some(&r1)), None);
+        assert_eq!(next_prefetch_target(&[e1.clone(), e2.clone()], None), None);
+        assert_eq!(
+            next_prefetch_target(&[e1.clone(), e2.clone()], Some(&missing)),
+            None
+        );
+        assert_eq!(
+            next_prefetch_target(&[e1.clone(), e2.clone()], Some(&r2)),
+            None
+        );
+        assert_eq!(next_prefetch_target(&[e1, e2], Some(&r1)), Some(r2));
     }
 }

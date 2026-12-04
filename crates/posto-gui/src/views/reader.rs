@@ -169,21 +169,24 @@ pub enum BodyView {
     MailHtml(String),
 }
 
-/// Chooses the body branch and transformed HTML/text for the message reader.
-pub fn body_view(
+/// Resolves the body presentation and whether remote content was dropped,
+/// running at most a single HTML sanitisation pass.
+pub fn resolve_body(
     body: Option<&EmailBody>,
     body_error: Option<&str>,
     reader_mode: bool,
     allow_remote: bool,
-) -> BodyView {
+) -> (BodyView, bool) {
     if let Some(error) = body_error {
-        return BodyView::Error(error.to_string());
+        return (BodyView::Error(error.to_string()), false);
     }
 
     let html_src = body.and_then(|b| b.html.as_deref());
 
     if reader_mode && let Some(h) = html_src {
-        return BodyView::ReaderHtml(html::reader(h, allow_remote).html);
+        let sanitised = html::reader(h, allow_remote);
+
+        return (BodyView::ReaderHtml(sanitised.html), sanitised.had_remote);
     }
 
     if reader_mode || html_src.is_none() {
@@ -196,15 +199,29 @@ pub fn body_view(
         });
 
         return match plain {
-            Some(t) => BodyView::Text(t),
-            None => BodyView::Loading,
+            Some(t) => (BodyView::Text(t), false),
+            None => (BodyView::Loading, false),
         };
     }
 
     match html_src {
-        Some(h) => BodyView::MailHtml(html::sanitize(h, allow_remote).html),
-        None => BodyView::Loading,
+        Some(h) => {
+            let sanitised = html::sanitize(h, allow_remote);
+
+            (BodyView::MailHtml(sanitised.html), sanitised.had_remote)
+        }
+        None => (BodyView::Loading, false),
     }
+}
+
+/// Chooses the body branch and transformed HTML/text for the message reader.
+pub fn body_view(
+    body: Option<&EmailBody>,
+    body_error: Option<&str>,
+    reader_mode: bool,
+    allow_remote: bool,
+) -> BodyView {
+    resolve_body(body, body_error, reader_mode, allow_remote).0
 }
 
 /// Formats a list of email addresses into a comma-separated recipient line.
@@ -226,15 +243,14 @@ fn serif_font_family(cx: &App) -> SharedString {
     }
 }
 
-/// Cache key for [`body_view`] so transformations only run when inputs change.
+/// Cache key for [`resolve_body`] so transformations only run when inputs change.
 #[derive(Clone, PartialEq, Eq)]
-struct BodyCacheKey {
+struct ReaderCacheKey {
     /// Focused message reference for the loaded body.
     msg_ref: Option<MsgRef>,
-    /// Raw HTML part of the loaded body.
-    html: Option<String>,
-    /// Raw plain-text part of the loaded body.
-    text: Option<String>,
+    /// Monotonic generation of `AppState::body` so replacing a body for the
+    /// same `MsgRef` invalidates the cache without cloning raw HTML/text.
+    body_gen: u64,
     /// Current body fetch error, if any.
     body_error: Option<String>,
     /// Whether reader mode is active.
@@ -249,14 +265,17 @@ pub struct ReaderView {
     state: Entity<AppState>,
     /// Focus handle for the scrollable `reader-body` container.
     body_focus: FocusHandle,
-    /// Key for `sanitised`: `(msg_ref, allow_remote, raw_html)`.
-    sanitised_key: Option<(MsgRef, bool, String)>,
-    /// Cached `(sanitised_html, had_remote)` computed once per body/consent change.
-    sanitised: Option<(String, bool)>,
-    /// Key for `cached_body`.
-    body_key: Option<BodyCacheKey>,
-    /// Cached output of [`body_view`].
+    /// Key for `cached_body` and `cached_had_remote`.
+    cache_key: Option<ReaderCacheKey>,
+    /// Cached output of [`resolve_body`].
     cached_body: BodyView,
+    /// Cached `had_remote` flag from [`resolve_body`].
+    cached_had_remote: bool,
+    /// Lazily resolved serif font family for reader mode.
+    serif_font: Option<SharedString>,
+    /// Test-only counter of [`resolve_body`] recomputations.
+    #[cfg(test)]
+    resolve_calls: usize,
     /// Subscription observing `state`.
     _sub: Subscription,
 }
@@ -269,10 +288,12 @@ impl ReaderView {
         Self {
             state,
             body_focus: cx.focus_handle(),
-            sanitised_key: None,
-            sanitised: None,
-            body_key: None,
+            cache_key: None,
             cached_body: BodyView::Loading,
+            cached_had_remote: false,
+            serif_font: None,
+            #[cfg(test)]
+            resolve_calls: 0,
             _sub: sub,
         }
     }
@@ -282,43 +303,52 @@ impl ReaderView {
         &self.body_focus
     }
 
-    /// Updates cached sanitised HTML and [`BodyView`] only when their inputs
-    /// have changed.
+    /// Returns the number of times [`resolve_body`] has been invoked by this view.
+    #[cfg(test)]
+    pub fn resolve_calls(&self) -> usize {
+        self.resolve_calls
+    }
+
+    /// Returns the lazily cached serif font family for reader mode.
+    fn serif_font(&mut self, cx: &App) -> SharedString {
+        self.serif_font
+            .get_or_insert_with(|| serif_font_family(cx))
+            .clone()
+    }
+
+    /// Updates cached [`BodyView`] and `had_remote` in a single pass when the
+    /// [`ReaderCacheKey`] changes.
     fn sync_cache(
         &mut self,
-        body: Option<&(MsgRef, EmailBody)>,
+        body: Option<&(MsgRef, Arc<EmailBody>)>,
+        body_gen: u64,
         body_error: Option<&str>,
         reader_mode: bool,
         allow_remote: bool,
     ) {
-        let sanitised_key = body.and_then(|(msg_ref, b)| {
-            b.html
-                .as_ref()
-                .map(|raw_html| (msg_ref.clone(), allow_remote, raw_html.clone()))
-        });
-
-        if sanitised_key != self.sanitised_key {
-            self.sanitised = sanitised_key.as_ref().map(|(_, allow, raw_html)| {
-                let result = html::sanitize(raw_html, *allow);
-
-                (result.html, result.had_remote)
-            });
-            self.sanitised_key = sanitised_key;
-        }
-
-        let body_key = BodyCacheKey {
+        let key = ReaderCacheKey {
             msg_ref: body.map(|(r, _)| r.clone()),
-            html: body.and_then(|(_, b)| b.html.clone()),
-            text: body.and_then(|(_, b)| b.text.clone()),
+            body_gen,
             body_error: body_error.map(String::from),
             reader_mode,
             allow_remote,
         };
 
-        if self.body_key.as_ref() != Some(&body_key) {
-            self.cached_body =
-                body_view(body.map(|(_, b)| b), body_error, reader_mode, allow_remote);
-            self.body_key = Some(body_key);
+        if self.cache_key.as_ref() != Some(&key) {
+            let (view, had_remote) = resolve_body(
+                body.map(|(_, b)| b.as_ref()),
+                body_error,
+                reader_mode,
+                allow_remote,
+            );
+
+            self.cached_body = view;
+            self.cached_had_remote = had_remote;
+            self.cache_key = Some(key);
+            #[cfg(test)]
+            {
+                self.resolve_calls += 1;
+            }
         }
     }
 
@@ -666,7 +696,7 @@ impl ReaderView {
 
     /// Renders the message body from `self.cached_body` inside the scrollable
     /// `reader-body` region.
-    fn render_body(&self, cx: &App) -> impl IntoElement {
+    fn render_body(&mut self, cx: &App) -> impl IntoElement {
         let link_handler = {
             let state = self.state.clone();
 
@@ -682,6 +712,9 @@ impl ReaderView {
             }
         };
 
+        let serif =
+            matches!(self.cached_body, BodyView::ReaderHtml(_)).then(|| self.serif_font(cx));
+
         let content = match &self.cached_body {
             BodyView::Error(err) => v_flex()
                 .flex_1()
@@ -694,7 +727,7 @@ impl ReaderView {
                 .child(text::text(err.clone()))
                 .into_any_element(),
             BodyView::ReaderHtml(html_doc) => {
-                let serif = serif_font_family(cx);
+                let serif = serif.expect("serif font resolved for ReaderHtml");
 
                 div()
                     .w_full()
@@ -856,20 +889,30 @@ impl ReaderView {
 
 impl Render for ReaderView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (picked, selected_ref, email, body, body_error, allow_remote, reader_mode, chips) = {
+        let (
+            picked,
+            selected_ref,
+            email,
+            body,
+            body_gen,
+            body_error,
+            allow_remote,
+            reader_mode,
+            chips,
+        ) = {
             let s = self.state.read(cx);
             let picked = s.selection.len();
 
             if picked > 1 {
-                (picked, None, None, None, None, false, false, Vec::new())
+                (picked, None, None, None, 0, None, false, false, Vec::new())
             } else {
                 let selected_ref = s.selected_ref();
                 let email = selected_ref.as_ref().and_then(|r| {
-                    s.emails
-                        .iter()
-                        .find(|e| e.msg_ref() == *r)
+                    s.focused_email
+                        .as_ref()
+                        .filter(|e| e.msg_ref() == *r)
+                        .or_else(|| s.emails.iter().find(|e| e.msg_ref() == *r))
                         .cloned()
-                        .or_else(|| s.backend.store.email(&r.account_id, &r.id).ok().flatten())
                 });
                 let chips = email
                     .as_ref()
@@ -889,6 +932,7 @@ impl Render for ReaderView {
                     selected_ref,
                     email,
                     s.body.clone(),
+                    s.body_gen,
                     s.body_error.clone(),
                     s.allow_remote,
                     s.reader_mode,
@@ -918,12 +962,13 @@ impl Render for ReaderView {
 
         self.sync_cache(
             body.as_ref(),
+            body_gen,
             body_error.as_deref(),
             reader_mode,
             allow_remote,
         );
 
-        let had_remote = self.sanitised.as_ref().is_some_and(|(_, remote)| *remote);
+        let had_remote = self.cached_had_remote;
         let can_unsubscribe = body.as_ref().is_some_and(|(_, b)| b.unsubscribe.is_some());
         let domain = email
             .from
@@ -936,7 +981,10 @@ impl Render for ReaderView {
                     .to_lowercase()
             })
             .unwrap_or_default();
-        let attachments = body.map(|(_, b)| b.attachments).unwrap_or_default();
+        let attachments = body
+            .as_ref()
+            .map(|(_, b)| b.attachments.clone())
+            .unwrap_or_default();
 
         v_flex()
             .id("reader")
@@ -1062,6 +1110,93 @@ mod tests {
             body_view(Some(&text_only), None, true, false),
             BodyView::Text("Plain hello".into())
         );
+    }
+
+    #[test]
+    fn resolve_body_reports_had_remote_in_one_pass() {
+        let remote_html = make_body(
+            None,
+            Some(r#"<p style="color:red">Hello</p><img src="https://example.com/pixel.png">"#),
+        );
+        let local_html = make_body(None, Some(r#"<p style="color:red">Local only</p>"#));
+        let text_only = make_body(Some("Plain text"), None);
+
+        // MailHtml with remote blocked: 1 clean pass, had_remote == true, remote stripped.
+        let ((view, had_remote), cleans) =
+            html::count_cleans_on_thread(|| resolve_body(Some(&remote_html), None, false, false));
+        assert_eq!(cleans, 1);
+        assert!(had_remote);
+        match view {
+            BodyView::MailHtml(out) => {
+                assert!(out.contains("Hello"), "{out}");
+                assert!(!out.contains("pixel.png"), "{out}");
+            }
+            other => panic!("expected MailHtml, got {other:?}"),
+        }
+
+        // MailHtml with remote allowed: 1 clean pass, had_remote == false, remote kept.
+        let ((view, had_remote), cleans) =
+            html::count_cleans_on_thread(|| resolve_body(Some(&remote_html), None, false, true));
+        assert_eq!(cleans, 1);
+        assert!(!had_remote);
+        match view {
+            BodyView::MailHtml(out) => assert!(out.contains("pixel.png"), "{out}"),
+            other => panic!("expected MailHtml, got {other:?}"),
+        }
+
+        // MailHtml without remote: 1 clean pass, had_remote == false.
+        let ((view, had_remote), cleans) =
+            html::count_cleans_on_thread(|| resolve_body(Some(&local_html), None, false, false));
+        assert_eq!(cleans, 1);
+        assert!(!had_remote);
+        assert!(matches!(view, BodyView::MailHtml(_)));
+
+        // ReaderHtml with remote blocked: 1 clean pass, had_remote == true, presentation & remote stripped.
+        let ((view, had_remote), cleans) =
+            html::count_cleans_on_thread(|| resolve_body(Some(&remote_html), None, true, false));
+        assert_eq!(cleans, 1);
+        assert!(had_remote);
+        match view {
+            BodyView::ReaderHtml(out) => {
+                assert!(out.contains("Hello"), "{out}");
+                assert!(!out.contains("style="), "{out}");
+                assert!(!out.contains("pixel.png"), "{out}");
+            }
+            other => panic!("expected ReaderHtml, got {other:?}"),
+        }
+
+        // ReaderHtml with remote allowed and without remote: 1 clean pass, had_remote == false.
+        let ((view, had_remote), cleans) =
+            html::count_cleans_on_thread(|| resolve_body(Some(&remote_html), None, true, true));
+        assert_eq!(cleans, 1);
+        assert!(!had_remote);
+        assert!(matches!(view, BodyView::ReaderHtml(_)));
+
+        let ((view, had_remote), cleans) =
+            html::count_cleans_on_thread(|| resolve_body(Some(&local_html), None, true, false));
+        assert_eq!(cleans, 1);
+        assert!(!had_remote);
+        assert!(matches!(view, BodyView::ReaderHtml(_)));
+
+        // Text, Loading, and Error perform 0 ammonia cleans and report had_remote == false.
+        let ((view, had_remote), cleans) =
+            html::count_cleans_on_thread(|| resolve_body(Some(&text_only), None, false, false));
+        assert_eq!(cleans, 0);
+        assert!(!had_remote);
+        assert_eq!(view, BodyView::Text("Plain text".into()));
+
+        let ((view, had_remote), cleans) =
+            html::count_cleans_on_thread(|| resolve_body(None, None, false, false));
+        assert_eq!(cleans, 0);
+        assert!(!had_remote);
+        assert_eq!(view, BodyView::Loading);
+
+        let ((view, had_remote), cleans) = html::count_cleans_on_thread(|| {
+            resolve_body(Some(&remote_html), Some("offline"), false, false)
+        });
+        assert_eq!(cleans, 0);
+        assert!(!had_remote);
+        assert_eq!(view, BodyView::Error("offline".into()));
     }
 
     #[test]

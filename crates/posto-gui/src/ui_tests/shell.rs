@@ -5,13 +5,18 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use gpui_kit::base::Root;
 use gpui_kit::component::{ActiveTheme as _, try_parse_color};
-use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Point, TestAppContext, px};
+use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, ElementId, Entity, Point, SharedString, TestAppContext, px,
+    size,
+};
 use posto_core::config::Config;
+use posto_core::store::{Address, EmailSummary, Mailbox};
 use posto_core::theme::Theme;
 
-use crate::app::AppState;
+use crate::app::{AppState, PAGE, Shell};
 use crate::selection::Click;
 use crate::ui_tests::{WAIT, backend_with, in_app, setup, setup_with_theme_path, value_of};
 
@@ -380,5 +385,238 @@ fn each_divider_resizes_only_its_pane(cx: &mut TestAppContext) {
     assert_eq!(
         saved.borrow().last().unwrap().ui.list_width,
         after_list_left
+    );
+}
+
+#[gpui_kit::test]
+fn virtual_list_renders_only_visible_window_for_large_folder(cx: &mut TestAppContext) {
+    let mut cfg = Config::default();
+
+    cfg.sync.refresh_minutes = 0;
+
+    let mut ui = backend_with(cfg);
+
+    ui.ui_test = true;
+
+    let long_labels = [
+        ("lb-0", "Very Long Label Alpha Quarterly Reports"),
+        ("lb-1", "Very Long Label Beta Engineering Reviews"),
+        ("lb-2", "Very Long Label Gamma Customer Feedback"),
+        ("lb-3", "Very Long Label Delta Billing Statements"),
+        ("lb-4", "Very Long Label Epsilon Security Notices"),
+    ];
+    let mut mailboxes = vec![Mailbox {
+        account_id: "default".into(),
+        id: "inbox".into(),
+        name: "Inbox".into(),
+        role: Some("inbox".into()),
+        parent_id: None,
+        sort_order: 0,
+        total: 250,
+        unread: 125,
+    }];
+
+    for (ix, (id, name)) in long_labels.iter().enumerate() {
+        mailboxes.push(Mailbox {
+            account_id: "default".into(),
+            id: (*id).into(),
+            name: (*name).into(),
+            role: None,
+            parent_id: None,
+            sort_order: (ix + 1) as i64,
+            total: 0,
+            unread: 0,
+        });
+    }
+
+    ui.store.upsert_mailboxes(&mailboxes).unwrap();
+
+    let emails: Vec<EmailSummary> = (0..250)
+        .map(|i| {
+            let received_at = chrono::DateTime::from_timestamp(1_760_000_000 - i * 60, 0)
+                .unwrap()
+                .to_rfc3339();
+            let (mailbox_ids, preview) = match i % 3 {
+                0 => (vec!["inbox".into()], String::new()),
+                1 => (
+                    vec!["inbox".into(), "lb-0".into()],
+                    "Single-line preview snippet for a regular message.".into(),
+                ),
+                _ => (
+                    vec![
+                        "inbox".into(),
+                        "lb-0".into(),
+                        "lb-1".into(),
+                        "lb-2".into(),
+                        "lb-3".into(),
+                        "lb-4".into(),
+                    ],
+                    "Multi-line preview text that is deliberately long enough to wrap across several lines inside the list pane at both wide and narrow window widths without overflowing its row container.".into(),
+                ),
+            };
+
+            EmailSummary {
+                account_id: "default".into(),
+                id: format!("e-{i}"),
+                thread_id: format!("t-{i}"),
+                received_at,
+                from: vec![Address {
+                    name: Some(format!("Sender {i}")),
+                    email: format!("sender{i}@example.com"),
+                }],
+                to: vec![],
+                cc: vec![],
+                subject: format!("Message number {i} with a descriptive subject line"),
+                preview,
+                size: 1024,
+                has_attachment: i % 5 == 0,
+                mailbox_ids,
+                keywords: if i % 2 == 0 {
+                    vec![]
+                } else {
+                    vec!["$seen".into()]
+                },
+            }
+        })
+        .collect();
+
+    ui.store.upsert_emails(&emails).unwrap();
+
+    let (window, state) = setup(ui, cx);
+    let message_list = cx
+        .update_window(window, |_, window, cx| {
+            Root::read(window, cx)
+                .view()
+                .clone()
+                .downcast::<Shell>()
+                .expect("window root view is Shell")
+                .read(cx)
+                .message_list()
+        })
+        .unwrap();
+
+    // 1. First page has 200 rows and `has_more` is true.
+    cx.read(|cx| {
+        let s = state.read(cx);
+
+        assert_eq!(s.emails.len(), PAGE as usize);
+        assert!(s.has_more);
+    });
+
+    let is_row_el = |el: &gpui_kit::test::ElementSnapshot| {
+        matches!(
+            el.path().last(),
+            Some(ElementId::NamedChild(parent, _)) if **parent == ElementId::from("row")
+        )
+    };
+    let row_id =
+        |key: &str| ElementId::from((ElementId::from("row"), SharedString::from(key.to_string())));
+
+    // Reset build count and render one frame at 1400×900.
+    cx.update(|cx| message_list.read(cx).reset_row_build_count());
+
+    let (registered_rows, has_row_150_before, wide_bounds) = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+
+            let elements = window.elements();
+            let rows: Vec<_> = elements.into_iter().filter(is_row_el).collect();
+            let target_150 = row_id("default/e-150");
+            let has_150 = rows.iter().any(|el| el.path().last() == Some(&target_150));
+            let bounds: Vec<_> = rows.iter().map(|el| el.bounds()).collect();
+
+            (rows.len(), has_150, bounds)
+        })
+        .unwrap();
+    let built_rows = cx.read(|cx| message_list.read(cx).row_build_count());
+
+    // 2. Only visible window is built and registered (< 40 out of 200).
+    assert!(
+        registered_rows > 0 && registered_rows < 40,
+        "expected visible subset of rows in window.elements(), got {registered_rows}"
+    );
+    assert!(
+        built_rows > 0 && built_rows < 40,
+        "expected visible subset of rows built per frame, got {built_rows}"
+    );
+
+    // 3. Row 150 is absent before scrolling, then present after scroll_to_row.
+    assert!(
+        !has_row_150_before,
+        "row 150 must not be mounted before scrolling"
+    );
+
+    // 4a. Adjacent rendered rows must not overlap vertically at wide (1400px) width.
+    assert!(wide_bounds.len() >= 2, "expected at least 2 rendered rows");
+    for pair in wide_bounds.windows(2) {
+        assert!(
+            pair[0].bottom() <= pair[1].top(),
+            "wide rows overlapped: {:?} vs {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+
+    // 4b. Resize to narrow (760px) width and verify non-overlapping vertical bounds.
+    let narrow_bounds = cx
+        .update_window(window, |_, window, cx| {
+            window.resize(size(px(760.0), px(900.0)));
+            window.render_frame(cx);
+
+            window
+                .elements()
+                .into_iter()
+                .filter(is_row_el)
+                .map(|el| el.bounds())
+                .collect::<Vec<_>>()
+        })
+        .unwrap();
+
+    assert!(narrow_bounds.len() >= 2, "expected at least 2 narrow rows");
+    for pair in narrow_bounds.windows(2) {
+        assert!(
+            pair[0].bottom() <= pair[1].top(),
+            "narrow rows overlapped: {:?} vs {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+
+    // Scroll to row 150 and verify it is mounted.
+    in_app(cx, &state, |s, cx| s.scroll_to_row("default/e-150", cx));
+    cx.run_until_parked();
+
+    let has_row_150_after = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+
+            let target_150 = row_id("default/e-150");
+
+            window
+                .elements()
+                .into_iter()
+                .any(|el| el.path().last() == Some(&target_150))
+        })
+        .unwrap();
+
+    assert!(
+        has_row_150_after,
+        "row 150 must be present after scroll_to_row"
+    );
+
+    // 5. Scrolling to the end makes "load-more" reachable.
+    cx.update(|cx| message_list.read(cx).scroll_handle().scroll_to_bottom());
+    cx.run_until_parked();
+
+    let load_more_present = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("load-more").is_some()
+        })
+        .unwrap();
+
+    assert!(
+        load_more_present,
+        "load-more button must be reachable after scrolling to bottom"
     );
 }
