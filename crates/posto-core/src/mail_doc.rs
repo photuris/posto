@@ -602,7 +602,7 @@ impl Dom {
                         Some(
                             "p" | "div" | "tr" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
                             | "blockquote" | "section" | "article" | "header" | "footer" | "main"
-                            | "address",
+                            | "center" | "address",
                         ) => {
                             out.push(' ');
                             self.collect_plain_text(child, out);
@@ -835,9 +835,24 @@ fn parse_inline_style(raw: &str) -> InlineStyle {
         }
 
         match prop.as_str() {
-            "display" => style.display.set(val.to_ascii_lowercase(), important),
-            "visibility" => style.visibility.set(val.to_ascii_lowercase(), important),
-            "mso-hide" => style.mso_hide.set(val.to_ascii_lowercase(), important),
+            "display" => {
+                let kw = val.to_ascii_lowercase();
+                if is_display_keyword(&kw) {
+                    style.display.set(kw, important);
+                }
+            }
+            "visibility" => {
+                let kw = val.to_ascii_lowercase();
+                if is_visibility_keyword(&kw) {
+                    style.visibility.set(kw, important);
+                }
+            }
+            "mso-hide" => {
+                let kw = val.to_ascii_lowercase();
+                if is_mso_hide_keyword(&kw) {
+                    style.mso_hide.set(kw, important);
+                }
+            }
             "opacity" => {
                 if let Some(op) = parse_opacity(val) {
                     style.opacity.set(op, important);
@@ -1084,8 +1099,67 @@ fn css_tokens(val: &str) -> Vec<&str> {
     out
 }
 
+fn is_display_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "none"
+            | "block"
+            | "inline"
+            | "inline-block"
+            | "flex"
+            | "inline-flex"
+            | "grid"
+            | "inline-grid"
+            | "flow-root"
+            | "contents"
+            | "table"
+            | "inline-table"
+            | "table-row"
+            | "table-cell"
+            | "table-column"
+            | "table-column-group"
+            | "table-row-group"
+            | "table-header-group"
+            | "table-footer-group"
+            | "table-caption"
+            | "list-item"
+            | "run-in"
+            | "ruby"
+            | "ruby-base"
+            | "ruby-text"
+            | "ruby-base-container"
+            | "ruby-text-container"
+            | "inherit"
+            | "initial"
+            | "unset"
+            | "revert"
+            | "revert-layer"
+    )
+}
+
+fn is_visibility_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "visible"
+            | "hidden"
+            | "collapse"
+            | "inherit"
+            | "initial"
+            | "unset"
+            | "revert"
+            | "revert-layer"
+    )
+}
+
+fn is_mso_hide_keyword(s: &str) -> bool {
+    matches!(s, "all" | "none")
+}
+
 fn is_overflow_keyword(s: &str) -> bool {
-    matches!(s, "visible" | "hidden" | "clip" | "scroll" | "auto")
+    matches!(
+        s,
+        "visible" | "hidden" | "clip" | "scroll" | "auto" | "inherit" | "initial" | "unset"
+    )
 }
 
 fn is_valid_radius_tok(tok: &str) -> bool {
@@ -1139,7 +1213,8 @@ fn parse_px(v: &str) -> Option<f32> {
     if t.is_empty() {
         return None;
     }
-    let num = if t.len() >= 2 && t[t.len() - 2..].eq_ignore_ascii_case("px") {
+    let bytes = t.as_bytes();
+    let num = if bytes.len() >= 2 && bytes[bytes.len() - 2..].eq_ignore_ascii_case(b"px") {
         &t[..t.len() - 2]
     } else {
         t
@@ -2697,7 +2772,9 @@ impl<'a> RenderCtx<'a> {
                     "input" => {
                         // Standalone checkbox inputs outside list items are omitted.
                     }
-                    "p" | "div" => {
+                    "p" | "div" | "section" | "article" | "header" | "footer" | "main"
+                    | "center" | "address" | "blockquote" | "h1" | "h2" | "h3" | "h4" | "h5"
+                    | "h6" | "li" | "tr" => {
                         // Occurs inside data-table cells; separate from neighbours by a break.
                         if !out.is_empty() {
                             out.push(InlineItem::LineBreak);
@@ -2837,7 +2914,15 @@ fn flatten_line_breaks(items: &mut [InlineItem]) {
 }
 
 fn normalize_inline_items(raw: Vec<InlineItem>) -> Vec<InlineItem> {
-    // Step 1: recurse into links, drop empty text/code, merge adjacent identical marks/code.
+    let mut coalesced = normalize_inline_inner(raw);
+    // Trim spaces around LineBreaks and at actual block edges.
+    trim_around_breaks(&mut coalesced);
+    coalesced
+}
+
+fn normalize_inline_inner(raw: Vec<InlineItem>) -> Vec<InlineItem> {
+    // Step 1: recurse into links (hoisting boundary spaces outside the link),
+    // drop empty text/code, merge adjacent identical marks/code.
     let mut merged: Vec<InlineItem> = Vec::with_capacity(raw.len());
     for item in raw {
         match item {
@@ -2871,12 +2956,27 @@ fn normalize_inline_items(raw: Vec<InlineItem>) -> Vec<InlineItem> {
                 }
             }
             InlineItem::Link { url, children } => {
-                let norm = normalize_inline_items(children);
-                if has_visible_inline_content(&norm) {
+                let mut inner = normalize_inline_inner(children);
+                let had_leading = inner.first().is_some_and(|item| {
+                    matches!(item, InlineItem::Text { text, .. } if text.starts_with(' '))
+                        || matches!(item, InlineItem::LineBreak)
+                });
+                let had_trailing = inner.last().is_some_and(|item| {
+                    matches!(item, InlineItem::Text { text, .. } if text.ends_with(' '))
+                        || matches!(item, InlineItem::LineBreak)
+                });
+                trim_around_breaks(&mut inner);
+                if has_visible_inline_content(&inner) {
+                    if had_leading {
+                        push_plain_space(&mut merged);
+                    }
                     merged.push(InlineItem::Link {
                         url,
-                        children: norm,
+                        children: inner,
                     });
+                    if had_trailing {
+                        push_plain_space(&mut merged);
+                    }
                 }
             }
             other => merged.push(other),
@@ -2948,8 +3048,6 @@ fn normalize_inline_items(raw: Vec<InlineItem>) -> Vec<InlineItem> {
         }
     }
 
-    // Step 4: trim spaces around LineBreaks and at start/end; trim leading/trailing LineBreaks.
-    trim_around_breaks(&mut coalesced);
     coalesced
 }
 
@@ -3596,51 +3694,64 @@ mod tests {
         );
 
         let rich = html::render_mail(newsletter, true).markdown;
-        assert!(!rich.contains("Preheader secret"), "{rich}");
-        assert!(!rich.contains("Hidden note"), "{rich}");
-        assert!(!rich.contains("pixel.gif"), "{rich}");
-        assert!(
-            !rich.contains("| --- |"),
-            "layout tables must not emit pipe tables:\n{rich}"
+        let expected_rich = concat!(
+            "```posto-image\n",
+            r#"{"url":"https://cdn.example/hero.jpg","alt":"Hero Banner","link":"https://news.example/story","width":650,"rounded":true}"#,
+            "\n```\n\n",
+            "# Weekly Dispatch\n\n",
+            r"Plans start at **\$29\.99** today\.",
+            "\n\n",
+            "```posto-button\n",
+            r##"{"label":"Subscribe","url":"https://news.example/subscribe","bg":"#16745e"}"##,
+            "\n```\n\n",
+            "> [!card]\n",
+            ">\n",
+            "> ### Card One\n",
+            ">\n",
+            r"> Read the [full report](<https://news.example/a>)\.",
+            "\n\n",
+            "---\n\n",
+            "## Featured Offer\n\n",
+            "```posto-button\n",
+            r##"{"label":"Explore","url":"https://news.example/offer","bg":"#0f62fe"}"##,
+            "\n```\n\n",
+            "> [!card]\n",
+            ">\n",
+            "> ### Card Two\n",
+            ">\n",
+            r"> Limited release\.",
+            "\n>\n",
+            "> ```posto-button\n",
+            r##"> {"label":"Claim Seat","url":"https://news.example/claim","bg":"#16745e"}"##,
+            "\n> ```\n\n",
+            "---\n\n",
+            "> [!footnote]\n",
+            ">\n",
+            r"> You received this email\. [Unsubscribe](<https://news.example/unsub>)",
         );
-        assert!(rich.contains("# Weekly Dispatch"), "{rich}");
-        assert!(rich.contains(r"**\$29\.99**"), "{rich}");
-        assert!(rich.contains("```posto-image\n"), "{rich}");
-        assert_eq!(
-            rich.matches("```posto-button\n").count(),
-            3,
-            "three buttons total:\n{rich}"
-        );
-        assert_eq!(
-            rich.matches("> ```posto-button\n").count(),
-            1,
-            "button inside Card 2:\n{rich}"
-        );
-        assert_eq!(rich.matches("> [!card]\n").count(), 2, "two cards:\n{rich}");
-        assert!(rich.contains("\n\n---\n\n"), "{rich}");
-        assert_eq!(rich.matches("> [!footnote]\n").count(), 1, "{rich}");
-        assert!(rich.contains("Unsubscribe"), "{rich}");
+        assert_eq!(rich, expected_rich);
 
         let reader = html::render_reader(newsletter, true).markdown;
-        assert!(!reader.contains("Preheader secret"), "{reader}");
-        assert!(!reader.contains("Hidden note"), "{reader}");
-        assert!(!reader.contains("pixel.gif"), "{reader}");
-        assert!(!reader.contains("posto-button"), "{reader}");
-        assert!(!reader.contains("posto-image"), "{reader}");
-        assert!(!reader.contains("[!card]"), "{reader}");
-        assert!(!reader.contains("[!footnote]"), "{reader}");
-        assert!(reader.contains("# Weekly Dispatch"), "{reader}");
-        assert!(reader.contains("## Featured Offer"), "{reader}");
-        assert!(reader.contains("### Card One"), "{reader}");
-        assert!(reader.contains("### Card Two"), "{reader}");
-        assert!(
-            reader.contains("[Claim Seat](<https://news.example/claim>)"),
-            "{reader}"
+        let expected_reader = concat!(
+            "[![Hero Banner](<https://cdn.example/hero.jpg>)](<https://news.example/story>)\n\n",
+            "# Weekly Dispatch\n\n",
+            r"Plans start at **\$29\.99** today\.",
+            "\n\n",
+            "[Subscribe](<https://news.example/subscribe>)\n\n",
+            "### Card One\n\n",
+            r"Read the [full report](<https://news.example/a>)\.",
+            "\n\n",
+            "---\n\n",
+            "## Featured Offer\n\n",
+            "[Explore](<https://news.example/offer>)\n\n",
+            "### Card Two\n\n",
+            r"Limited release\.",
+            "\n\n",
+            "[Claim Seat](<https://news.example/claim>)\n\n",
+            "---\n\n",
+            r"You received this email\. [Unsubscribe](<https://news.example/unsub>)",
         );
-        assert!(
-            reader.contains("[Unsubscribe](<https://news.example/unsub>)"),
-            "{reader}"
-        );
+        assert_eq!(reader, expected_reader);
     }
 
     #[test]
@@ -3949,5 +4060,100 @@ mod tests {
             md,
             "| Key | Value | Note |\n| --- | --- | --- |\n| a\\|b | `x\\|y` line2 |  |"
         );
+    }
+
+    #[test]
+    fn unicode_css_dimensions_do_not_panic() {
+        assert_eq!(parse_px("€"), None);
+        assert_eq!(parse_px("12€"), None);
+        assert_eq!(parse_px("12PX"), Some(12.0));
+
+        let rendered = html::render_mail(r#"<p style="font-size:€">Body</p>"#, true);
+        assert_eq!(rendered.markdown, "Body");
+        assert!(!rendered.had_remote);
+
+        let mixed = html::render_mail(
+            r#"<div style="padding:€;border-radius:10€;width:€"><p>Safe</p></div>"#,
+            false,
+        );
+        assert_eq!(mixed.markdown, "Safe");
+    }
+
+    #[test]
+    fn invalid_css_declaration_does_not_override_valid_hidden_value() {
+        assert_eq!(
+            html::render_mail(
+                r#"<div style="display:none;display:garbage">Secret</div><p>Body</p>"#,
+                false
+            )
+            .markdown,
+            "Body"
+        );
+        assert_eq!(
+            html::render_mail(
+                r#"<div style="visibility:hidden;visibility:bogus">Secret</div><p>Body</p>"#,
+                false
+            )
+            .markdown,
+            "Body"
+        );
+        assert_eq!(
+            html::render_mail(
+                r#"<div style="mso-hide:all;mso-hide:bogus">Secret</div><p>Body</p>"#,
+                false
+            )
+            .markdown,
+            "Body"
+        );
+        // Valid later overrides still work unless earlier was !important.
+        assert_eq!(
+            html::render_mail(
+                r#"<div style="display:none;display:block">Shown</div>"#,
+                false
+            )
+            .markdown,
+            "Shown"
+        );
+        assert_eq!(
+            html::render_mail(
+                r#"<div style="display:none !important;display:block">Hidden</div><p>Body</p>"#,
+                false
+            )
+            .markdown,
+            "Body"
+        );
+    }
+
+    #[test]
+    fn link_boundary_whitespace_is_preserved() {
+        let md = to_markdown(
+            r#"<p>Hello<a href="https://example.com"> world </a>today</p>"#,
+            MailRenderMode::Rich,
+        );
+        assert_eq!(md, "Hello [world](<https://example.com>) today");
+        assert_eq!(md_plain_text(&md), "Hello world today");
+
+        let bold_link = to_markdown(
+            r#"<p>Hello<a href="https://example.com"><strong> world </strong></a>today</p>"#,
+            MailRenderMode::Rich,
+        );
+        assert_eq!(bold_link, "Hello [**world**](<https://example.com>) today");
+        assert_eq!(md_plain_text(&bold_link), "Hello world today");
+
+        // Spaces at actual block boundaries are still trimmed.
+        assert_eq!(
+            to_markdown(
+                r#"<p><a href="https://example.com"> world </a></p>"#,
+                MailRenderMode::Rich
+            ),
+            "[world](<https://example.com>)"
+        );
+    }
+
+    #[test]
+    fn data_table_semantic_block_boundaries_preserve_spacing() {
+        let html = "<table><tr><th>A</th><th>B</th></tr><tr><td><section>one</section><section>two</section></td><td><article>foo</article><address>bar</address></td></tr></table>";
+        let md = to_markdown(html, MailRenderMode::Rich);
+        assert_eq!(md, "| A | B |\n| --- | --- |\n| one two | foo bar |");
     }
 }
