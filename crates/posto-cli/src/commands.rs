@@ -29,6 +29,10 @@ fn open_store() -> Result<Store> {
     Store::open(&Config::db_path())
 }
 
+fn open_store_ro() -> Result<Store> {
+    Store::open_read_only(&Config::db_path())
+}
+
 /// The account a command acts on: `--account`, else the first enabled one.
 fn pick_account<'a>(cfg: &'a Config, flag: Option<&str>) -> Result<&'a Account> {
     match flag {
@@ -966,7 +970,7 @@ pub async fn classify_run(
 
     if dry_run {
         // Read-only: no cache is created, rebuilt or written.
-        let store = Store::open_read_only(&Config::db_path())?;
+        let store = open_store_ro()?;
 
         return classify_dry_run(&cfg, &store, &targets, account, limit, backfill);
     }
@@ -1104,6 +1108,24 @@ pub fn classify_key() -> Result<Value> {
     Secrets::set_typesafe_key(key)?;
 
     Ok(json!({ "has_key": true }))
+}
+
+pub fn classify_senders() -> Result<Value> {
+    to_json(&open_store_ro()?.sender_trays()?)
+}
+
+pub fn classify_forget_sender(sender: &str) -> Result<Value> {
+    let normalized = sender.trim().to_lowercase();
+
+    if normalized.is_empty() {
+        crate::cli::Cli::command()
+            .error(ErrorKind::InvalidValue, "sender address must not be empty")
+            .exit();
+    }
+
+    let removed = open_store()?.forget_sender_tray(&normalized)?;
+
+    Ok(json!({ "sender": normalized, "removed": removed }))
 }
 
 pub fn dev_seed() -> Result<Value> {

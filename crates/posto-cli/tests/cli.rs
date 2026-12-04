@@ -1250,3 +1250,60 @@ fn credentialed_accounts_connect_with_their_own_provider() {
         "not configured: proton session for this account is unreadable; sign in again"
     );
 }
+
+#[test]
+fn classify_senders_and_forget_sender() {
+    use posto_core::store::Address;
+
+    let sb = Sandbox::seeded();
+    let store = Store::open(&sb.0.join("posto.db")).unwrap();
+    let make_email = |id: &str, sender: &str| EmailSummary {
+        account_id: "default".into(),
+        id: id.into(),
+        thread_id: format!("t-{id}"),
+        received_at: "2026-10-10T10:00:00Z".into(),
+        from: vec![Address {
+            name: None,
+            email: sender.into(),
+        }],
+        to: vec![],
+        cc: vec![],
+        subject: format!("Subject {id}"),
+        preview: String::new(),
+        size: 10,
+        has_attachment: false,
+        mailbox_ids: vec!["mb-inbox".into()],
+        keywords: vec![],
+    };
+
+    store
+        .upsert_emails(&[
+            make_email("sm-1", "news@example.com"),
+            make_email("sm-2", "news@example.com"),
+            make_email("sm-3", "once@example.com"),
+        ])
+        .unwrap();
+    drop(store);
+
+    sb.json(&["classify", "correct", "sm-1", "receipts"]);
+    sb.json(&["classify", "correct", "sm-2", "receipts"]);
+    sb.json(&["classify", "correct", "sm-3", "receipts"]);
+
+    assert_eq!(
+        sb.json(&["classify", "senders"]),
+        json!([{"sender": "news@example.com", "tray": "receipts", "streak": 2}])
+    );
+
+    assert_eq!(
+        sb.json(&["classify", "forget-sender", "  NEWS@EXAMPLE.COM "]),
+        json!({"sender": "news@example.com", "removed": true})
+    );
+    assert_eq!(
+        sb.json(&["classify", "forget-sender", "  NEWS@EXAMPLE.COM "]),
+        json!({"sender": "news@example.com", "removed": false})
+    );
+    assert_eq!(sb.json(&["classify", "senders"]), json!([]));
+
+    let bad = sb.run_with(&["classify", "forget-sender", "   "], None);
+    assert_eq!(bad.status.code(), Some(2));
+}

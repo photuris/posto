@@ -423,6 +423,17 @@ pub enum ClassifyCmd {
         #[arg(long, required = true)]
         key_stdin: bool,
     },
+    /// List remembered sender-to-tray streaks learned from user corrections.
+    ///
+    /// Output: [{"sender": string, "tray": string, "streak": number}]
+    Senders,
+    /// Forget any remembered sender-to-tray streak for a sender address.
+    ///
+    /// Output: {"sender": string, "removed": bool}
+    ForgetSender {
+        /// Sender email address to forget.
+        sender: String,
+    },
 }
 
 #[derive(Subcommand)]

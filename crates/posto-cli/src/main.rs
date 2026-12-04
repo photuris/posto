@@ -148,6 +148,8 @@ async fn run(cli: Cli) -> Result<serde_json::Value> {
             ClassifyCmd::Show { id } => c::classify_show(account, &id),
             ClassifyCmd::Correct { id, tray } => c::classify_correct(account, &id, &tray).await,
             ClassifyCmd::Key { .. } => c::classify_key(),
+            ClassifyCmd::Senders => c::classify_senders(),
+            ClassifyCmd::ForgetSender { sender } => c::classify_forget_sender(&sender),
         },
         Noun::Theme(ThemeCmd::Show) => c::theme_show(),
         Noun::Shortcuts(ShortcutsCmd::List) => c::shortcuts_list(),

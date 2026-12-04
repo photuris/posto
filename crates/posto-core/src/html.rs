@@ -1,8 +1,28 @@
 //! HTML sanitising and conversion for message bodies.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+thread_local! {
+    static CLEAN_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn clean_html(builder: &ammonia::Builder<'_>, html: &str) -> String {
+    CLEAN_CALLS.with(|calls| calls.set(calls.get() + 1));
+    builder.clean(html).to_string()
+}
+
+/// Runs `f` and returns its result alongside the number of ammonia clean passes
+/// performed on the current thread.
+#[doc(hidden)]
+pub fn count_cleans_on_thread<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    let before = CLEAN_CALLS.with(Cell::get);
+    let result = f();
+    let after = CLEAN_CALLS.with(Cell::get);
+    (result, after - before)
+}
 
 /// Sanitised HTML plus whether remote content was removed.
 pub struct Sanitised {
@@ -72,21 +92,24 @@ const GENERIC_ATTRIBUTES: &[&str] = &[
 /// Attributes that load a resource when the browser renders them.
 const RESOURCE_ATTRIBUTES: &[&str] = &["src", "srcset", "background", "poster"];
 
-/// Removes active content, event handlers and (unless `allow_remote`)
-/// remote resources from `html`. Links open in a new window. `del`, `s` and
-/// inert (always `disabled`) checkbox `input`s survive so GFM strikethrough
-/// and task lists render.
-pub fn sanitize(html: &str, allow_remote: bool) -> Sanitised {
+/// Shared single-pass ammonia sanitiser for [`sanitize`] and [`reader`].
+fn clean_with(
+    html: &str,
+    allow_remote: bool,
+    tags: HashSet<&'static str>,
+    generic_attributes: HashSet<&'static str>,
+) -> Sanitised {
     // Ammonia drops disallowed attributes and schemes before the filter below
     // runs, so look for resource references in the raw input first.
     let had_remote = Arc::new(AtomicBool::new(!allow_remote && has_remote_resource(html)));
     let flag = Arc::clone(&had_remote);
+    let keep_style = generic_attributes.contains("style");
 
     let mut builder = ammonia::Builder::default();
     builder
-        .tags(TAGS.iter().copied().collect())
+        .tags(tags)
         .clean_content_tags(["script", "style"].into_iter().collect())
-        .generic_attributes(GENERIC_ATTRIBUTES.iter().copied().collect())
+        .generic_attributes(generic_attributes)
         .tag_attributes(HashMap::from([
             ("a", HashSet::from(["href"])),
             ("img", HashSet::from(["src"])),
@@ -115,7 +138,7 @@ pub fn sanitize(html: &str, allow_remote: bool) -> Sanitised {
                 flag.store(true, Ordering::Relaxed);
                 return None;
             }
-            if attribute == "style" {
+            if keep_style && attribute == "style" {
                 let (kept, dropped) = strip_style_urls(value);
                 if dropped {
                     flag.store(true, Ordering::Relaxed);
@@ -127,10 +150,7 @@ pub fn sanitize(html: &str, allow_remote: bool) -> Sanitised {
 
     // `attribute_filter` cannot add attributes, so add the target afterwards.
     // Text can't contain a literal "<a " (it is escaped), so this only hits tags.
-    let html = builder
-        .clean(html)
-        .to_string()
-        .replace("<a ", "<a target=\"_top\" ");
+    let html = clean_html(&builder, html).replace("<a ", "<a target=\"_top\" ");
 
     Sanitised {
         html,
@@ -138,40 +158,36 @@ pub fn sanitize(html: &str, allow_remote: bool) -> Sanitised {
     }
 }
 
-/// Reader-mode variant: `sanitize`, then strip the sender's presentation
+/// Removes active content, event handlers and (unless `allow_remote`)
+/// remote resources from `html`. Links open in a new window. `del`, `s` and
+/// inert (always `disabled`) checkbox `input`s survive so GFM strikethrough
+/// and task lists render.
+pub fn sanitize(html: &str, allow_remote: bool) -> Sanitised {
+    clean_with(
+        html,
+        allow_remote,
+        TAGS.iter().copied().collect(),
+        GENERIC_ATTRIBUTES.iter().copied().collect(),
+    )
+}
+
+/// Reader-mode variant: single-pass sanitisation that strips active content,
+/// remote resources (unless `allow_remote`), and the sender's presentation
 /// (inline styles, classes, colours, sizes, alignment, `font`/`center`) so
 /// the viewer's own stylesheet governs typography while the document
 /// structure (headings, lists, tables, links, images) survives intact.
 pub fn reader(html: &str, allow_remote: bool) -> Sanitised {
-    let safe = sanitize(html, allow_remote);
-    let mut builder = ammonia::Builder::default();
-    builder
-        .tags(
-            TAGS.iter()
-                .copied()
-                .filter(|t| !matches!(*t, "font" | "center"))
-                .collect(),
-        )
-        .generic_attributes(
-            ["colspan", "rowspan", "title", "alt", "dir"]
-                .into_iter()
-                .collect(),
-        )
-        .tag_attributes(HashMap::from([
-            ("a", HashSet::from(["href", "target"])),
-            ("img", HashSet::from(["src"])),
-            ("input", HashSet::from(["type", "checked", "disabled"])),
-        ]))
-        .url_schemes(
-            ["http", "https", "mailto", "cid", "data"]
-                .into_iter()
-                .collect(),
-        )
-        .link_rel(Some("noopener noreferrer"));
-    Sanitised {
-        html: builder.clean(&safe.html).to_string(),
-        had_remote: safe.had_remote,
-    }
+    clean_with(
+        html,
+        allow_remote,
+        TAGS.iter()
+            .copied()
+            .filter(|t| !matches!(*t, "font" | "center"))
+            .collect(),
+        ["colspan", "rowspan", "title", "alt", "dir"]
+            .into_iter()
+            .collect(),
+    )
 }
 
 /// True when a tag in `html` has a resource attribute whose value is not
@@ -242,6 +258,10 @@ fn has_remote_resource(html: &str) -> bool {
             if RESOURCE_ATTRIBUTES.contains(&name.as_str())
                 && !is_local_resource(&decode_char_refs(value))
             {
+                return true;
+            }
+
+            if name == "style" && strip_style_urls(&decode_char_refs(value)).1 {
                 return true;
             }
         }
@@ -574,5 +594,51 @@ mod tests {
         assert!(lines.contains(&"there"), "{text:?}");
         assert_eq!(escape("<a&b>"), "&lt;a&amp;b&gt;");
         assert_eq!(escape(r#""it's""#), "&quot;it&#39;s&quot;");
+    }
+
+    #[test]
+    fn reader_single_pass_detects_remote_css_and_strips_presentation() {
+        let input = r#"<font style="background:url(https://x/a.png)">Hi</font><center style="color:red"><p style="color:blue"><a href="https://x">go</a><input type="checkbox" checked onclick="bad()"></p></center>"#;
+        let (res, cleans) = count_cleans_on_thread(|| reader(input, false));
+
+        assert_eq!(cleans, 1, "reader must perform a single ammonia clean pass");
+        assert!(
+            res.had_remote,
+            "remote CSS on dropped <font> tag must set had_remote"
+        );
+        assert!(
+            !res.html.contains("<font")
+                && !res.html.contains("<center")
+                && !res.html.contains("style=")
+                && !res.html.contains("onclick"),
+            "{}",
+            res.html
+        );
+        assert!(
+            res.html.contains(r#"target="_top""#) && res.html.contains("disabled"),
+            "{}",
+            res.html
+        );
+
+        let center_remote = reader(
+            r#"<center style="background:url(https://x/b.png)">x</center>"#,
+            false,
+        );
+        assert!(center_remote.had_remote);
+
+        let para_remote = reader(r#"<p style="background:url(https://x/c.png)">x</p>"#, false);
+        assert!(para_remote.had_remote);
+
+        let font_local = reader(r#"<font style="color:red">x</font>"#, false);
+        assert!(!font_local.had_remote);
+
+        let allowed = reader(
+            r#"<font style="background:url(https://x/a.png)">Hi</font>"#,
+            true,
+        );
+        assert!(!allowed.had_remote);
+
+        assert!(!reader("", false).had_remote);
+        assert!(!reader("   ", false).had_remote);
     }
 }

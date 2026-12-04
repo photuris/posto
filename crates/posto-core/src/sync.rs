@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use futures_util::future::join_all;
 use serde::Serialize;
 
 use crate::config::{Config, data_dir};
@@ -118,27 +119,23 @@ pub async fn sync_all_with_lock(
 ) -> Result<Vec<SyncReport>> {
     let mut lock = open_lock(lock_path)?;
     let _guard = try_lock(&mut lock)?;
-    let mut reports = Vec::new();
-
-    for account in cfg.accounts_enabled() {
+    let futs = cfg.accounts_enabled().map(|account| async move {
         let failed = |error: String| SyncReport {
             account_id: account.id.clone(),
             error: Some(error),
             ..SyncReport::default()
         };
         let Some(client) = clients.get(&account.id) else {
-            reports.push(failed("no token".into()));
-
-            continue;
+            return failed("no token".into());
         };
 
-        reports.push(match sync_one(cfg, &account.id, store, client).await {
+        match sync_one(cfg, &account.id, store, client).await {
             Ok(report) => report,
             Err(e) => failed(e.to_string()),
-        });
-    }
+        }
+    });
 
-    Ok(reports)
+    Ok(join_all(futs).await)
 }
 
 /// One account's sync, under a lock the caller holds.
@@ -174,7 +171,9 @@ async fn sync_one(
     report.account_id = account.to_string();
     report.mailboxes = store.mailboxes(account)?.len();
 
-    match conn.identities().await {
+    let (identities, masked) = tokio::join!(conn.identities(), conn.masked_emails());
+
+    match identities {
         Ok(identities) => {
             store.set_identities(account, &identities)?;
             report.identities = identities.len();
@@ -182,7 +181,7 @@ async fn sync_one(
         Err(e) => tracing::warn!("identity sync failed: {e}"),
     }
 
-    match conn.masked_emails().await {
+    match masked {
         Ok(masked) => {
             store.set_masked_emails(account, &masked)?;
             report.masked_emails = masked.len();
@@ -200,15 +199,35 @@ pub(crate) fn get_state(store: &Store, account: &str, key: &str) -> Result<Optio
 
 /// Counts how many of `emails` the store already knows: `(added, updated)`.
 fn count_known(store: &Store, emails: &[EmailSummary]) -> Result<(usize, usize)> {
-    let (mut added, mut updated) = (0, 0);
+    if emails.is_empty() {
+        return Ok((0, 0));
+    }
+
+    let mut ids_by_account: HashMap<&str, Vec<String>> = HashMap::new();
 
     for e in emails {
-        if store.email(&e.account_id, &e.id)?.is_some() {
-            updated += 1;
-        } else {
-            added += 1;
-        }
+        ids_by_account
+            .entry(e.account_id.as_str())
+            .or_default()
+            .push(e.id.clone());
     }
+
+    let mut known_by_account: HashMap<&str, HashMap<String, Vec<String>>> =
+        HashMap::with_capacity(ids_by_account.len());
+
+    for (account, ids) in ids_by_account {
+        known_by_account.insert(account, store.email_mailbox_ids_for(account, &ids)?);
+    }
+
+    let updated = emails
+        .iter()
+        .filter(|e| {
+            known_by_account
+                .get(e.account_id.as_str())
+                .is_some_and(|known| known.contains_key(&e.id))
+        })
+        .count();
+    let added = emails.len() - updated;
 
     Ok((added, updated))
 }
@@ -218,12 +237,23 @@ fn newly_in_inbox(store: &Store, account: &str, emails: &[EmailSummary]) -> Resu
     let Some(inbox) = store.mailbox_by_role(account, "inbox")? else {
         return Ok(Vec::new());
     };
+    let candidates: Vec<&EmailSummary> = emails
+        .iter()
+        .filter(|e| e.mailbox_ids.iter().any(|m| m == &inbox.id))
+        .collect();
+
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let ids: Vec<String> = candidates.iter().map(|e| e.id.clone()).collect();
+    let existing = store.email_mailbox_ids_for(account, &ids)?;
     let mut added = Vec::new();
 
-    for e in emails.iter().filter(|e| e.mailbox_ids.contains(&inbox.id)) {
-        let was = store
-            .email(account, &e.id)?
-            .is_some_and(|old| old.mailbox_ids.contains(&inbox.id));
+    for e in candidates {
+        let was = existing
+            .get(&e.id)
+            .is_some_and(|mailboxes| mailboxes.iter().any(|m| m == &inbox.id));
 
         if !was {
             added.push(e.id.clone());
@@ -307,4 +337,126 @@ async fn sync_emails_initial(
     report.emails_updated += updated;
 
     store.set_account_state(account, "email_state", &s0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Mailbox;
+
+    fn email(account: &str, id: &str, mailboxes: &[&str]) -> EmailSummary {
+        EmailSummary {
+            account_id: account.into(),
+            id: id.into(),
+            thread_id: format!("t-{id}"),
+            received_at: "2026-10-01T10:00:00Z".into(),
+            from: Vec::new(),
+            to: Vec::new(),
+            cc: Vec::new(),
+            subject: format!("Subject {id}"),
+            preview: String::new(),
+            size: 10,
+            has_attachment: false,
+            mailbox_ids: mailboxes.iter().map(|m| (*m).to_owned()).collect(),
+            keywords: Vec::new(),
+        }
+    }
+
+    fn mailbox(account: &str, id: &str, role: Option<&str>) -> Mailbox {
+        Mailbox {
+            account_id: account.into(),
+            id: id.into(),
+            name: id.into(),
+            role: role.map(str::to_owned),
+            parent_id: None,
+            sort_order: 1,
+            total: 0,
+            unread: 0,
+        }
+    }
+
+    #[test]
+    fn batch_helpers_preserve_occurrences_order_and_empty_mailboxes() -> Result<()> {
+        let store = Store::open_memory()?;
+
+        // Empty slice and missing inbox mailbox.
+        assert_eq!(count_known(&store, &[])?, (0, 0));
+        assert!(newly_in_inbox(&store, "a", &[])?.is_empty());
+        assert!(newly_in_inbox(&store, "a", &[email("a", "e0", &["mb-inbox"])])?.is_empty());
+
+        store.upsert_mailboxes(&[
+            mailbox("a", "mb-inbox", Some("inbox")),
+            mailbox("a", "mb-archive", Some("archive")),
+            mailbox("b", "mb-inbox", Some("inbox")),
+        ])?;
+
+        // Singleton unknown vs known.
+        assert_eq!(
+            count_known(&store, &[email("a", "e1", &["mb-inbox"])])?,
+            (1, 0)
+        );
+        assert_eq!(
+            newly_in_inbox(&store, "a", &[email("a", "e1", &["mb-inbox"])])?,
+            ["e1"]
+        );
+
+        // Seed existing emails:
+        // - e1 in archive (not in inbox)
+        // - e_empty with zero mailboxes (must still count as known/updated!)
+        // - e_inbox already in inbox (excluded from newly_in_inbox)
+        // - shared in account a only; b_only in account b only
+        store.upsert_emails(&[
+            email("a", "e1", &["mb-archive"]),
+            email("a", "e_empty", &[]),
+            email("a", "e_inbox", &["mb-inbox"]),
+            email("a", "shared", &["mb-archive"]),
+            email("b", "b_only", &["mb-inbox"]),
+        ])?;
+
+        // Singleton known.
+        assert_eq!(
+            count_known(&store, &[email("a", "e1", &["mb-archive"])])?,
+            (0, 1)
+        );
+
+        // Duplicated id in input: BOTH occurrences counted as updated and emitted in order.
+        let dup_batch = [
+            email("a", "e1", &["mb-inbox"]),
+            email("a", "e_new", &["mb-inbox"]),
+            email("a", "e1", &["mb-inbox"]),
+        ];
+        assert_eq!(count_known(&store, &dup_batch)?, (1, 2));
+        assert_eq!(
+            newly_in_inbox(&store, "a", &dup_batch)?,
+            ["e1", "e_new", "e1"]
+        );
+
+        // Two accounts in one slice (including an id present in one account but not the other).
+        let multi_account = [
+            email("a", "shared", &["mb-inbox"]),
+            email("b", "shared", &["mb-inbox"]),
+            email("b", "b_only", &["mb-inbox"]),
+            email("a", "a_new", &["mb-inbox"]),
+        ];
+        assert_eq!(count_known(&store, &multi_account)?, (2, 2));
+
+        // Existing email with zero mailboxes: updated (not added) and newly in inbox when inbox added.
+        let empty_box_incoming = [email("a", "e_empty", &["mb-inbox"])];
+        assert_eq!(count_known(&store, &empty_box_incoming)?, (0, 1));
+        assert_eq!(
+            newly_in_inbox(&store, "a", &empty_box_incoming)?,
+            ["e_empty"]
+        );
+
+        // Existing email already in inbox is excluded; non-inbox incoming is excluded.
+        let mixed = [
+            email("a", "e_inbox", &["mb-inbox"]),
+            email("a", "e_other", &["mb-archive"]),
+            email("a", "e1", &["mb-inbox"]),
+        ];
+        assert_eq!(count_known(&store, &mixed)?, (1, 2));
+        assert_eq!(newly_in_inbox(&store, "a", &mixed)?, ["e1"]);
+
+        Ok(())
+    }
 }

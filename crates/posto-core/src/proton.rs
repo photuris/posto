@@ -5,6 +5,7 @@ use std::fmt;
 use std::future::Future;
 use std::sync::Mutex;
 
+use futures_util::stream::{self, StreamExt};
 use proton_mail_api::compose::BodyType;
 use proton_mail_api::error::Error as PmError;
 use proton_mail_api::events::{EventAction, MessageEvent};
@@ -22,6 +23,9 @@ use crate::unsubscribe;
 
 /// Messages per page of the initial sync (the API maximum).
 const PAGE_SIZE: usize = 150;
+
+/// How many message fetches run at once.
+const IN_FLIGHT: usize = 4;
 
 /// Extra requests for a page the server flags as stale, before giving up.
 const STALE_RETRIES: usize = 3;
@@ -806,6 +810,33 @@ impl Session {
         .await
     }
 
+    /// Fetches summaries of `ids`, at most [`IN_FLIGHT`] at once, preserving
+    /// request order. A missing message comes back with `None`.
+    async fn fetch_summaries(
+        &self,
+        account: &str,
+        ids: Vec<String>,
+    ) -> Result<Vec<(String, Option<EmailSummary>)>> {
+        // Owned items: a stream of borrowed ids makes the future not provably
+        // `Send` for every lifetime, which breaks a caller that spawns a sync.
+        let mut results = Vec::with_capacity(ids.len());
+        let mut fetches = stream::iter(ids)
+            .map(|id| async move {
+                match self.inner.message(&id).await {
+                    Ok(m) => Ok((id, Some(summary_from(account, &m.meta)))),
+                    Err(e) if is_gone(&e) => Ok((id, None)),
+                    Err(e) => Err(map_err(e)),
+                }
+            })
+            .buffered(IN_FLIGHT);
+
+        while let Some(item) = fetches.next().await {
+            results.push(item?);
+        }
+
+        Ok(results)
+    }
+
     /// The changes after the event id `since`.
     ///
     /// # Errors
@@ -831,11 +862,10 @@ impl Session {
 
             // The event's inline message is partial for flag updates, so every
             // changed message is fetched whole.
-            for id in changed {
-                match self.inner.message(&id).await {
-                    Ok(m) => emails.push(summary_from(account, &m.meta)),
-                    Err(e) if is_gone(&e) => add_id(&mut destroyed, &id),
-                    Err(e) => return Err(map_err(e)),
+            for (id, summary) in self.fetch_summaries(account, changed).await? {
+                match summary {
+                    Some(email) => emails.push(email),
+                    None => add_id(&mut destroyed, &id),
                 }
             }
 
@@ -859,11 +889,10 @@ impl Session {
         self.tracked(async {
             let mut fetched = Fetched::default();
 
-            for id in ids {
-                match self.inner.message(&id).await {
-                    Ok(m) => fetched.emails.push(summary_from(account, &m.meta)),
-                    Err(e) if is_gone(&e) => fetched.gone.push(id),
-                    Err(e) => return Err(map_err(e)),
+            for (id, summary) in self.fetch_summaries(account, ids).await? {
+                match summary {
+                    Some(email) => fetched.emails.push(email),
+                    None => fetched.gone.push(id),
                 }
             }
 

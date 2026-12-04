@@ -80,7 +80,7 @@ const B64_ANY: GeneralPurpose = GeneralPurpose::new(
 const FOLDERS: [&str; 3] = ["INBOX", "SPAM", "TRASH"];
 
 /// How many metadata requests run at once.
-const IN_FLIGHT: usize = 4;
+const IN_FLIGHT: usize = 6;
 
 /// The most ids Gmail returns per list page.
 const PAGE_MAX: usize = 500;
@@ -858,7 +858,7 @@ impl Session {
         self.call(Method::GET, &path, &query, None, true).await
     }
 
-    /// Fetches the metadata of `ids`, four at a time, in order. An id the
+    /// Fetches the metadata of `ids`, at most [`IN_FLIGHT`] at a time, in order. An id the
     /// server no longer knows, or one that is a chat, comes back with `None`.
     async fn summaries(
         &self,

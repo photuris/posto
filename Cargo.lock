@@ -6515,7 +6515,6 @@ dependencies = [
 name = "posto-cli"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "clap",
  "posto-core",
  "serde",

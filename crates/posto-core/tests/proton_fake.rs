@@ -1355,3 +1355,270 @@ async fn connect_baseline_is_the_supplied_blob_and_the_user_lookup_persists() {
         );
     }
 }
+
+/// Reads an HTTP/1.1 request line and headers (returning method, path, and
+/// Authorization header value if present).
+async fn read_proton_request(
+    stream: &mut tokio::net::TcpStream,
+) -> Option<(String, String, Option<String>)> {
+    use tokio::io::AsyncReadExt;
+
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+
+    let head = String::from_utf8_lossy(&buf[..header_end]);
+    let mut lines = head.lines();
+    let mut req_line = lines.next()?.split_whitespace();
+    let method = req_line.next()?.to_owned();
+    let path = req_line.next()?.to_owned();
+    let mut content_length = 0usize;
+    let mut auth = None;
+
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().unwrap_or(0);
+            } else if name.trim().eq_ignore_ascii_case("authorization") {
+                auth = Some(value.trim().to_owned());
+            }
+        }
+    }
+
+    while buf.len() < header_end + content_length {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+
+    Some((method, path, auth))
+}
+
+async fn write_proton_json(stream: &mut tokio::net::TcpStream, status: &str, body: &Value) {
+    use tokio::io::AsyncWriteExt;
+
+    let payload = body.to_string();
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.shutdown().await;
+}
+
+fn proton_session_at(base_url: &str, persist: Option<Persist>) -> Session {
+    let pm_client = Client::builder()
+        .app_version("posto-test@0")
+        .base_url(base_url)
+        .max_retries(0)
+        .build()
+        .expect("valid config");
+    let blob: PersistedSession = serde_json::from_value(blob_json("access-1")).expect("blob");
+    let pm = pm_client.resume(blob).expect("resumes");
+
+    Session::for_tests(pm, empty_keys(), "user-1", persist)
+}
+
+#[tokio::test]
+async fn proton_fetch_emails_and_delta_bound_concurrency_and_preserve_order() {
+    use posto_core::provider::Connection;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let fail_after_rotate = Arc::new(AtomicBool::new(false));
+    let event_reply = Arc::new(Mutex::new(json!({
+        "Code": 1000,
+        "EventID": "ev1",
+        "More": 0,
+        "Refresh": 0,
+        "Labels": [],
+        "Messages": [
+            {"ID": "d1", "Action": 1},
+            {"ID": "d2", "Action": 1},
+            {"ID": "d3", "Action": 1},
+            {"ID": "d_gone", "Action": 1},
+            {"ID": "d4", "Action": 1},
+            {"ID": "d5", "Action": 1},
+        ],
+    })));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+    let active_s = Arc::clone(&active);
+    let max_active_s = Arc::clone(&max_active);
+    let fail_mode_s = Arc::clone(&fail_after_rotate);
+    let event_s = Arc::clone(&event_reply);
+
+    let server_handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let active = Arc::clone(&active_s);
+            let max_active = Arc::clone(&max_active_s);
+            let fail_mode = Arc::clone(&fail_mode_s);
+            let event_reply = Arc::clone(&event_s);
+
+            tokio::spawn(async move {
+                let Some((method, path, auth)) = read_proton_request(&mut stream).await else {
+                    return;
+                };
+
+                if method == "POST" && path == "/auth/v4/refresh" {
+                    write_proton_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "Code": 1000,
+                            "UID": "uid-1",
+                            "AccessToken": "access-new",
+                            "RefreshToken": "refresh-new",
+                        }),
+                    )
+                    .await;
+                    return;
+                }
+
+                if method == "GET" && path == "/core/v4/events/ev0" {
+                    let body = event_reply.lock().unwrap().clone();
+                    write_proton_json(&mut stream, "200 OK", &body).await;
+                    return;
+                }
+
+                if method == "GET"
+                    && let Some(id) = path.strip_prefix("/mail/v4/messages/")
+                {
+                    if fail_mode.load(Ordering::SeqCst) {
+                        let is_rotated_req =
+                            auth.as_deref().is_some_and(|h| h.contains("access-new"));
+                        if !is_rotated_req {
+                            write_proton_json(
+                                &mut stream,
+                                "401 Unauthorized",
+                                &json!({"Code": 401, "Error": "expired"}),
+                            )
+                            .await;
+                        } else {
+                            write_proton_json(
+                                &mut stream,
+                                "500 Internal Server Error",
+                                &json!({"Code": 0, "Error": "boom"}),
+                            )
+                            .await;
+                        }
+                        return;
+                    }
+
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+
+                    if id == "m4" || id == "d_gone" {
+                        write_proton_json(
+                            &mut stream,
+                            "404 Not Found",
+                            &json!({"Code": 2501, "Error": "not found"}),
+                        )
+                        .await;
+                    } else {
+                        write_proton_json(
+                            &mut stream,
+                            "200 OK",
+                            &json!({"Code": 1000, "Message": message_json(id)}),
+                        )
+                        .await;
+                    }
+                    return;
+                }
+
+                write_proton_json(
+                    &mut stream,
+                    "404 Not Found",
+                    &json!({"Code": 404, "Error": "unhandled"}),
+                )
+                .await;
+            });
+        }
+    });
+
+    // Phase 1: Connection::fetch_emails with duplicates and one 404 gone.
+    let conn = Connection::Proton(proton_session_at(&base_url, None));
+    let req_ids: Vec<String> = ["m1", "m2", "m1", "m3", "m4", "m5", "m6"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let fetched = conn.fetch_emails("a", &req_ids).await.unwrap();
+    let phase1_max = max_active.load(Ordering::SeqCst);
+    let email_ids: Vec<&str> = fetched.emails.iter().map(|e| e.id.as_str()).collect();
+
+    assert!(
+        (2..=4).contains(&phase1_max),
+        "fetch_emails max_active={phase1_max} must be in 2..=4"
+    );
+    assert_eq!(email_ids, ["m1", "m2", "m3", "m5", "m6"]);
+    assert_eq!(fetched.gone, ["m4"]);
+
+    // Phase 2: delta returning 5 changed ids + 1 gone id.
+    active.store(0, Ordering::SeqCst);
+    max_active.store(0, Ordering::SeqCst);
+
+    let Delta::Page(page) = conn.delta("a", "ev0").await.unwrap() else {
+        panic!("expected Delta::Page");
+    };
+    let phase2_max = max_active.load(Ordering::SeqCst);
+    let delta_ids: Vec<&str> = page.emails.iter().map(|e| e.id.as_str()).collect();
+
+    assert!(
+        (2..=4).contains(&phase2_max),
+        "delta max_active={phase2_max} must be in 2..=4"
+    );
+    assert_eq!(delta_ids, ["d1", "d2", "d3", "d4", "d5"]);
+    assert_eq!(page.destroyed, ["d_gone"]);
+
+    // Phase 3a: fetch_emails failure after 401 -> refresh -> 500 still persists rotated blob.
+    fail_after_rotate.store(true, Ordering::SeqCst);
+    let (blobs, persist) = collector();
+    let conn = Connection::Proton(proton_session_at(&base_url, Some(persist)));
+    let err = conn
+        .fetch_emails("a", &["f1".to_owned(), "f2".to_owned()])
+        .await;
+    assert!(err.is_err(), "fetch_emails must return Err on 500");
+    let saved = blobs.lock().unwrap().clone();
+    assert_eq!(saved.len(), 1, "rotated blob must be persisted once");
+    assert!(is_rotated(&saved[0]), "persisted blob must be rotated");
+
+    // Phase 3b: delta failure after 401 -> refresh -> 500 still persists rotated blob.
+    *event_reply.lock().unwrap() = json!({
+        "Code": 1000,
+        "EventID": "ev2",
+        "More": 0,
+        "Refresh": 0,
+        "Labels": [],
+        "Messages": [
+            {"ID": "f1", "Action": 1},
+            {"ID": "f2", "Action": 1},
+        ],
+    });
+    let (blobs, persist) = collector();
+    let conn = Connection::Proton(proton_session_at(&base_url, Some(persist)));
+    let err = conn.delta("a", "ev0").await;
+    assert!(err.is_err(), "delta must return Err on 500");
+    let saved = blobs.lock().unwrap().clone();
+    assert_eq!(saved.len(), 1, "rotated blob must be persisted once");
+    assert!(is_rotated(&saved[0]), "persisted blob must be rotated");
+
+    server_handle.abort();
+}

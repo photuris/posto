@@ -2584,3 +2584,282 @@ fn optimistic_marks_stale_before_the_mirror_can_fail() -> Result<()> {
 
     Ok(())
 }
+
+/// Reads one HTTP/1.1 request (method, path, body) from `stream`.
+async fn read_http_request(
+    stream: &mut tokio::net::TcpStream,
+) -> Option<(String, String, Vec<u8>)> {
+    use tokio::io::AsyncReadExt;
+
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+
+    let head = String::from_utf8_lossy(&buf[..header_end]);
+    let mut lines = head.lines();
+    let mut req_line = lines.next()?.split_whitespace();
+    let method = req_line.next()?.to_owned();
+    let path = req_line.next()?.to_owned();
+    let content_length: usize = lines
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+
+    while buf.len() < header_end + content_length {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+
+    let body = buf[header_end..header_end + content_length.min(buf.len() - header_end)].to_vec();
+    Some((method, path, body))
+}
+
+async fn write_http_json(stream: &mut tokio::net::TcpStream, status: &str, body: &str) {
+    use tokio::io::AsyncWriteExt;
+
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.shutdown().await;
+}
+
+/// Spawns an async loopback JMAP server handling each connection in its own
+/// task. When `barrier` is set, non-empty `Email/get` calls await it with a
+/// 2-second timeout so sequential execution fails cleanly instead of hanging.
+async fn spawn_jmap_loopback(
+    barrier: Option<Arc<tokio::sync::Barrier>>,
+    overlapped: Arc<std::sync::atomic::AtomicUsize>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let base_for_loop = base.clone();
+
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let base = base_for_loop.clone();
+            let barrier = barrier.clone();
+            let overlapped = Arc::clone(&overlapped);
+
+            tokio::spawn(async move {
+                let Some((method, path, body)) = read_http_request(&mut stream).await else {
+                    return;
+                };
+
+                if method == "GET" && path == "/session" {
+                    let body = SESSION.replace("{{base}}", &base);
+                    write_http_json(&mut stream, "200 OK", &body).await;
+                    return;
+                }
+
+                if method == "POST" && path == "/api" {
+                    let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let call = &req["methodCalls"][0];
+                    let name = call[0].as_str().unwrap_or("");
+                    let args = &call[1];
+
+                    let (status, reply) = match name {
+                        "Mailbox/get" => (
+                            "200 OK",
+                            json!({
+                                "methodResponses": [[
+                                    "Mailbox/get",
+                                    { "state": "m1", "list": [mailbox_json("mb-inbox", "Inbox", Some("inbox"))] },
+                                    "0"
+                                ]]
+                            }),
+                        ),
+                        "Email/get" => {
+                            let req_ids = args["ids"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                            if req_ids.is_empty() {
+                                (
+                                    "200 OK",
+                                    json!({
+                                        "methodResponses": [[
+                                            "Email/get",
+                                            { "state": "s0", "list": [] },
+                                            "0"
+                                        ]]
+                                    }),
+                                )
+                            } else {
+                                if let Some(b) = barrier {
+                                    if tokio::time::timeout(
+                                        std::time::Duration::from_secs(2),
+                                        b.wait(),
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        write_http_json(
+                                            &mut stream,
+                                            "500 Internal Server Error",
+                                            r#"{"error":"barrier timed out"}"#,
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                    overlapped.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                }
+                                let list: Vec<Value> = req_ids
+                                    .iter()
+                                    .filter_map(|v| v.as_str())
+                                    .map(email_json)
+                                    .collect();
+                                (
+                                    "200 OK",
+                                    json!({
+                                        "methodResponses": [[
+                                            "Email/get",
+                                            { "state": "s1", "list": list },
+                                            "0"
+                                        ]]
+                                    }),
+                                )
+                            }
+                        }
+                        "Email/query" => {
+                            let pos = args["position"].as_u64().unwrap_or(0);
+                            let ids = if pos == 0 { json!(["e1"]) } else { json!([]) };
+                            (
+                                "200 OK",
+                                json!({
+                                    "methodResponses": [[
+                                        "Email/query",
+                                        { "queryState": "q1", "ids": ids },
+                                        "0"
+                                    ]]
+                                }),
+                            )
+                        }
+                        "Identity/get" | "MaskedEmail/get" => (
+                            "200 OK",
+                            json!({
+                                "methodResponses": [[name, { "list": [] }, "0"]]
+                            }),
+                        ),
+                        _ => (
+                            "200 OK",
+                            json!({
+                                "methodResponses": [["error", { "type": "unknownMethod" }, "0"]]
+                            }),
+                        ),
+                    };
+
+                    write_http_json(&mut stream, status, &reply.to_string()).await;
+                }
+            });
+        }
+    });
+
+    (base, handle)
+}
+
+#[tokio::test]
+async fn sync_all_runs_enabled_accounts_concurrently_and_preserves_order() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir()?;
+    let lock = dir.path().join("sync.lock");
+
+    // 0 enabled accounts -> empty vec.
+    let store = Store::open_memory()?;
+    let mut disabled = Account::new("off", "off@example.com");
+    disabled.enabled = false;
+    let empty_cfg = Config {
+        accounts: vec![disabled.clone()],
+        ..Config::default()
+    };
+    assert!(
+        sync_all_with_lock(&lock, &empty_cfg, &store, &HashMap::new())
+            .await?
+            .is_empty()
+    );
+
+    // 1 enabled account -> single report in order.
+    let solo_hits = Arc::new(AtomicUsize::new(0));
+    let (solo_base, solo_handle) = spawn_jmap_loopback(None, Arc::clone(&solo_hits)).await;
+    let solo_client = Connection::connect_jmap(&format!("{solo_base}/session"), "tok").await?;
+    let solo_cfg = Config {
+        accounts: vec![Account::new("solo", "solo@example.com"), disabled],
+        ..Config::default()
+    };
+    let solo_reports = sync_all_with_lock(
+        &lock,
+        &solo_cfg,
+        &store,
+        &HashMap::from([("solo".into(), Arc::new(solo_client))]),
+    )
+    .await?;
+    solo_handle.abort();
+    assert_eq!(solo_reports.len(), 1);
+    assert_eq!(solo_reports[0].account_id, "solo");
+    assert_eq!(solo_reports[0].error, None);
+    assert_eq!(solo_reports[0].emails_added, 1);
+
+    // 3 enabled accounts: "a" and "b" rendezvous on a 2-party barrier inside
+    // Email/get; "c" has no client ("no token").
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let overlapped = Arc::new(AtomicUsize::new(0));
+    let (base_a, handle_a) =
+        spawn_jmap_loopback(Some(Arc::clone(&barrier)), Arc::clone(&overlapped)).await;
+    let (base_b, handle_b) =
+        spawn_jmap_loopback(Some(Arc::clone(&barrier)), Arc::clone(&overlapped)).await;
+
+    let client_a = Connection::connect_jmap(&format!("{base_a}/session"), "tok").await?;
+    let client_b = Connection::connect_jmap(&format!("{base_b}/session"), "tok").await?;
+
+    let store = Store::open_memory()?;
+    let cfg = Config {
+        accounts: vec![
+            Account::new("a", "a@example.com"),
+            Account::new("b", "b@example.com"),
+            Account::new("c", "c@example.com"),
+        ],
+        ..Config::default()
+    };
+    let clients = HashMap::from([
+        ("a".to_string(), Arc::new(client_a)),
+        ("b".to_string(), Arc::new(client_b)),
+    ]);
+
+    let reports = sync_all_with_lock(&lock, &cfg, &store, &clients).await?;
+    handle_a.abort();
+    handle_b.abort();
+
+    let account_ids: Vec<&str> = reports.iter().map(|r| r.account_id.as_str()).collect();
+    assert_eq!(account_ids, ["a", "b", "c"], "config order preserved");
+    assert_eq!(
+        overlapped.load(Ordering::SeqCst),
+        2,
+        "accounts a and b must overlap in Email/get"
+    );
+    assert_eq!(reports[0].error, None, "{:?}", reports[0]);
+    assert_eq!(reports[1].error, None, "{:?}", reports[1]);
+    assert_eq!(reports[2].error.as_deref(), Some("no token"));
+    assert_eq!(reports[0].emails_added, 1);
+    assert_eq!(reports[1].emails_added, 1);
+    assert!(store.email("a", "e1")?.is_some());
+    assert!(store.email("b", "e1")?.is_some());
+
+    Ok(())
+}
