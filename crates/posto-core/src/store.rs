@@ -4,12 +4,12 @@
 //! config (not the server's account id). The database is a cache: when the
 //! schema version is not [`SCHEMA_VERSION`], the cache tables are rebuilt.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -18,7 +18,7 @@ use crate::provider::{Identity, MaskedEmail};
 use crate::unsubscribe::Unsubscribe;
 
 /// Version of the table layout below; stored in `sync_state` as `schema_version`.
-const SCHEMA_VERSION: u32 = 8;
+const SCHEMA_VERSION: u32 = 9;
 
 /// Database schema; every statement is idempotent.
 const SCHEMA: &str = "
@@ -26,11 +26,15 @@ CREATE TABLE IF NOT EXISTS sync_state(key TEXT PRIMARY KEY, value TEXT NOT NULL)
 CREATE TABLE IF NOT EXISTS mailboxes(account_id TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, role TEXT, parent_id TEXT, sort_order INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account_id, id));
 CREATE TABLE IF NOT EXISTS emails(account_id TEXT NOT NULL, id TEXT NOT NULL, thread_id TEXT NOT NULL, received_at TEXT NOT NULL, from_json TEXT NOT NULL, to_json TEXT NOT NULL, cc_json TEXT NOT NULL, subject TEXT NOT NULL, preview TEXT NOT NULL, size INTEGER NOT NULL, has_attachment INTEGER NOT NULL, mailbox_ids_json TEXT NOT NULL, keywords_json TEXT NOT NULL, PRIMARY KEY(account_id, id));
 CREATE INDEX IF NOT EXISTS emails_received ON emails(received_at DESC);
+CREATE INDEX IF NOT EXISTS emails_account_received ON emails(account_id, received_at DESC, id);
+CREATE INDEX IF NOT EXISTS emails_account_thread ON emails(account_id, thread_id, received_at);
 CREATE TABLE IF NOT EXISTS email_mailboxes(account_id TEXT NOT NULL, email_id TEXT NOT NULL, mailbox_id TEXT NOT NULL, PRIMARY KEY(account_id, email_id, mailbox_id));
 CREATE INDEX IF NOT EXISTS email_mailboxes_box ON email_mailboxes(account_id, mailbox_id);
 CREATE TABLE IF NOT EXISTS bodies(account_id TEXT NOT NULL, email_id TEXT NOT NULL, html TEXT, text TEXT, attachments_json TEXT NOT NULL, in_reply_to_json TEXT NOT NULL, references_json TEXT NOT NULL, message_id_json TEXT NOT NULL, reply_to_json TEXT NOT NULL, unsubscribe_json TEXT NOT NULL, PRIMARY KEY(account_id, email_id));
 CREATE VIRTUAL TABLE IF NOT EXISTS emails_fts USING fts5(account_id UNINDEXED, email_id UNINDEXED, subject, from_text, preview, body_text);
 CREATE TABLE IF NOT EXISTS classified(account_id TEXT NOT NULL, email_id TEXT NOT NULL, tray TEXT NOT NULL, probs_json TEXT NOT NULL, urgency INTEGER NOT NULL, personal REAL NOT NULL, unsure INTEGER NOT NULL, model TEXT NOT NULL, input_tokens INTEGER NOT NULL, classified_at TEXT NOT NULL, corrected_tray TEXT, applied INTEGER NOT NULL DEFAULT 0, apply_error TEXT, owned_trays TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 0, action REAL NOT NULL DEFAULT 0, PRIMARY KEY(account_id, email_id));
+CREATE INDEX IF NOT EXISTS classified_unsure ON classified(account_id, email_id) WHERE unsure = 1 AND corrected_tray IS NULL;
+CREATE INDEX IF NOT EXISTS classified_pending ON classified(classified_at, account_id, email_id) WHERE applied = 0;
 CREATE TABLE IF NOT EXISTS classify_queue(account_id TEXT NOT NULL, email_id TEXT NOT NULL, added_at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, PRIMARY KEY(account_id, email_id));
 CREATE TABLE IF NOT EXISTS sender_trays(sender TEXT PRIMARY KEY, tray TEXT NOT NULL, streak INTEGER NOT NULL);
 ";
@@ -59,16 +63,38 @@ const PRAGMAS: &str = "
 PRAGMA busy_timeout=5000;
 PRAGMA foreign_keys=ON;
 PRAGMA synchronous=NORMAL;
+PRAGMA temp_store=MEMORY;
+PRAGMA cache_size=-16000;
 ";
 
 /// Column list matching [`email_from_row`].
-const EMAIL_COLS: &str = "e.account_id, e.id, e.thread_id, e.received_at, e.from_json, \
-     e.to_json, e.cc_json, e.subject, e.preview, e.size, e.has_attachment, \
-     e.mailbox_ids_json, e.keywords_json";
+macro_rules! email_cols {
+    () => {
+        "e.account_id, e.id, e.thread_id, e.received_at, e.from_json, \
+         e.to_json, e.cc_json, e.subject, e.preview, e.size, e.has_attachment, \
+         e.mailbox_ids_json, e.keywords_json"
+    };
+}
 
-/// SQL predicate: true when the email e has no `$seen` keyword.
-const UNREAD_SQL: &str = "NOT EXISTS (SELECT 1 FROM json_each(e.keywords_json) \
-     WHERE value = '$seen')";
+const EMAIL_COLS: &str = email_cols!();
+
+/// SQL predicate: true when the email `e` has no `$seen` keyword.
+macro_rules! unread_sql {
+    () => {
+        "NOT EXISTS (SELECT 1 FROM json_each(e.keywords_json) WHERE value = '$seen')"
+    };
+}
+
+const UNREAD_SQL: &str = unread_sql!();
+
+/// Rowid-keyed delete from `emails_fts`.
+const FTS_DELETE_SQL: &str = "DELETE FROM emails_fts WHERE rowid = ?1";
+
+/// Rowid-keyed body text update in `emails_fts`.
+const FTS_UPDATE_BODY_SQL: &str = "UPDATE emails_fts SET body_text = ?2 WHERE rowid = ?1";
+
+/// Rowid-keyed insert into `emails_fts`.
+const FTS_INSERT_SQL: &str = "INSERT INTO emails_fts(rowid, account_id, email_id, subject, from_text, preview, body_text) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
 
 /// Attempts after which a queued email is left alone until reset.
 pub const CLASSIFY_MAX_ATTEMPTS: u32 = 3;
@@ -288,6 +314,17 @@ pub struct QueueRow {
     pub last_error: Option<String>,
 }
 
+/// One remembered sender-to-tray streak learned from user corrections.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SenderTray {
+    /// Lower-cased sender email address.
+    pub sender: String,
+    /// Tray key the sender's mail is filed under.
+    pub tray: String,
+    /// Number of consecutive corrections to `tray`.
+    pub streak: u32,
+}
+
 /// Parameters of [`Store::list_emails`].
 #[derive(Clone, Debug, Default)]
 pub struct ListQuery {
@@ -309,8 +346,10 @@ type MessageLocks = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
 
 /// Handle to the local database; safe to share between threads.
 pub struct Store {
-    /// The single connection, serialised by a mutex.
+    /// The single write connection, serialised by a mutex.
     conn: Mutex<Connection>,
+    /// Dedicated read-only WAL connection for file-backed stores.
+    read_conn: Option<Mutex<Connection>>,
     /// Locks that keep the mailbox changes of one message in order.
     message_locks: Mutex<MessageLocks>,
 }
@@ -530,17 +569,16 @@ fn write_email_mailboxes(
     email_id: &str,
     mailbox_ids: &[String],
 ) -> rusqlite::Result<()> {
-    conn.execute(
-        "DELETE FROM email_mailboxes WHERE account_id = ?1 AND email_id = ?2",
-        [account, email_id],
+    conn.prepare_cached("DELETE FROM email_mailboxes WHERE account_id = ?1 AND email_id = ?2")?
+        .execute([account, email_id])?;
+
+    let mut insert = conn.prepare_cached(
+        "INSERT OR IGNORE INTO email_mailboxes(account_id, email_id, mailbox_id) \
+         VALUES (?1, ?2, ?3)",
     )?;
 
     for mb in mailbox_ids {
-        conn.execute(
-            "INSERT OR IGNORE INTO email_mailboxes(account_id, email_id, mailbox_id) \
-             VALUES (?1, ?2, ?3)",
-            [account, email_id, mb],
-        )?;
+        insert.execute([account, email_id, mb])?;
     }
 
     Ok(())
@@ -556,7 +594,7 @@ fn from_text(from: &[Address]) -> String {
 
 /// Inserts or updates one email, its mailbox links and its FTS row.
 fn upsert_email(conn: &Connection, m: &EmailSummary) -> Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO emails(account_id, id, thread_id, received_at, from_json, \
          to_json, cc_json, subject, preview, size, has_attachment, \
          mailbox_ids_json, keywords_json) \
@@ -569,64 +607,71 @@ fn upsert_email(conn: &Connection, m: &EmailSummary) -> Result<()> {
          has_attachment = excluded.has_attachment, \
          mailbox_ids_json = excluded.mailbox_ids_json, \
          keywords_json = excluded.keywords_json",
-        params![
-            m.account_id,
-            m.id,
-            m.thread_id,
-            m.received_at,
-            to_json(&m.from)?,
-            to_json(&m.to)?,
-            to_json(&m.cc)?,
-            m.subject,
-            m.preview,
-            m.size,
-            m.has_attachment,
-            to_json(&m.mailbox_ids)?,
-            to_json(&m.keywords)?,
-        ],
-    )?;
+    )?
+    .execute(params![
+        m.account_id,
+        m.id,
+        m.thread_id,
+        m.received_at,
+        to_json(&m.from)?,
+        to_json(&m.to)?,
+        to_json(&m.cc)?,
+        m.subject,
+        m.preview,
+        m.size,
+        m.has_attachment,
+        to_json(&m.mailbox_ids)?,
+        to_json(&m.keywords)?,
+    ])?;
     write_email_mailboxes(conn, &m.account_id, &m.id, &m.mailbox_ids)?;
+
+    let rowid: i64 = conn
+        .prepare_cached("SELECT rowid FROM emails WHERE account_id = ?1 AND id = ?2")?
+        .query_row([&m.account_id, &m.id], |r| r.get(0))?;
 
     // Keep indexed body text if a body is already cached.
     let body_text = conn
-        .query_row(
-            "SELECT text, html FROM bodies WHERE account_id = ?1 AND email_id = ?2",
-            [&m.account_id, &m.id],
-            |r| {
-                Ok(searchable_body(
-                    r.get::<_, Option<String>>(0)?.as_deref(),
-                    r.get::<_, Option<String>>(1)?.as_deref(),
-                ))
-            },
-        )
+        .prepare_cached("SELECT text, html FROM bodies WHERE account_id = ?1 AND email_id = ?2")?
+        .query_row([&m.account_id, &m.id], |r| {
+            Ok(searchable_body(
+                r.get::<_, Option<String>>(0)?.as_deref(),
+                r.get::<_, Option<String>>(1)?.as_deref(),
+            ))
+        })
         .optional()?
         .unwrap_or_default();
 
-    // ponytail: delete by UNINDEXED email_id scans the FTS table;
-    // use rowid-keyed rows if mailboxes reach 100k+ emails.
-    conn.execute(
-        "DELETE FROM emails_fts WHERE account_id = ?1 AND email_id = ?2",
-        [&m.account_id, &m.id],
-    )?;
-    conn.execute(
-        "INSERT INTO emails_fts(account_id, email_id, subject, from_text, preview, \
-         body_text) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            m.account_id,
-            m.id,
-            m.subject,
-            from_text(&m.from),
-            m.preview,
-            body_text
-        ],
-    )?;
+    conn.prepare_cached(FTS_DELETE_SQL)?.execute([rowid])?;
+    conn.prepare_cached(FTS_INSERT_SQL)?.execute(params![
+        rowid,
+        m.account_id,
+        m.id,
+        m.subject,
+        from_text(&m.from),
+        m.preview,
+        body_text
+    ])?;
 
     Ok(())
 }
 
 /// Column list matching [`classified_from_row`].
-const CLASSIFIED_COLS: &str = "account_id, email_id, tray, probs_json, urgency, personal, \
-     unsure, model, input_tokens, classified_at, corrected_tray, applied, apply_error, action";
+macro_rules! classified_cols {
+    () => {
+        "account_id, email_id, tray, probs_json, urgency, personal, \
+         unsure, model, input_tokens, classified_at, corrected_tray, applied, apply_error, action"
+    };
+}
+
+/// Column list matching [`classified_from_row`].
+const CLASSIFIED_COLS: &str = classified_cols!();
+
+/// Indexed batch lookup of `classified` rows for one account.
+const CLASSIFICATIONS_FOR_SQL: &str = concat!(
+    "SELECT ",
+    classified_cols!(),
+    " FROM classified WHERE account_id = ?1 AND email_id IN (SELECT value FROM json_each(?2))"
+);
 
 /// Maps a row selected with [`CLASSIFIED_COLS`] to a [`Classified`].
 fn classified_from_row(row: &Row) -> rusqlite::Result<Classified> {
@@ -665,58 +710,217 @@ fn queue_row_from_row(row: &Row) -> rusqlite::Result<QueueRow> {
 /// Deletes one email and everything hanging off it, including its queue and
 /// classification rows.
 fn delete_email(conn: &Connection, account: &str, id: &str) -> rusqlite::Result<()> {
-    for table in [
-        "emails",
-        "bodies",
-        "emails_fts",
-        "classify_queue",
-        "classified",
-    ] {
-        let key = if table == "emails" { "id" } else { "email_id" };
+    let rowid: Option<i64> = conn
+        .prepare_cached("SELECT rowid FROM emails WHERE account_id = ?1 AND id = ?2")?
+        .query_row([account, id], |r| r.get(0))
+        .optional()?;
 
-        conn.execute(
-            &format!("DELETE FROM {table} WHERE account_id = ?1 AND {key} = ?2"),
-            [account, id],
-        )?;
+    for sql in [
+        "DELETE FROM emails WHERE account_id = ?1 AND id = ?2",
+        "DELETE FROM bodies WHERE account_id = ?1 AND email_id = ?2",
+        "DELETE FROM classify_queue WHERE account_id = ?1 AND email_id = ?2",
+        "DELETE FROM classified WHERE account_id = ?1 AND email_id = ?2",
+        "DELETE FROM email_mailboxes WHERE account_id = ?1 AND email_id = ?2",
+    ] {
+        conn.prepare_cached(sql)?.execute([account, id])?;
     }
 
-    conn.execute(
-        "DELETE FROM email_mailboxes WHERE account_id = ?1 AND email_id = ?2",
-        [account, id],
-    )?;
+    if let Some(rowid) = rowid {
+        conn.prepare_cached(FTS_DELETE_SQL)?.execute([rowid])?;
+    }
 
     Ok(())
 }
+
+/// SQL statement for [`count_email`].
+const COUNT_EMAIL_SQL: &str = concat!(
+    "UPDATE mailboxes SET total = MAX(total + ?3, 0), \
+     unread = MAX(unread + ?3 * COALESCE((SELECT CASE WHEN ",
+    unread_sql!(),
+    " THEN 1 ELSE 0 END \
+     FROM emails e WHERE e.account_id = ?1 AND e.id = ?2), 0), 0) \
+     WHERE account_id = ?1 AND id IN (SELECT mailbox_id FROM email_mailboxes \
+     WHERE account_id = ?1 AND email_id = ?2)"
+);
 
 /// Adds `sign` (1 or -1) for email `id` to the `total` and, when it is unread,
 /// the `unread` of each mailbox it is in, never below 0. Local changes keep the
 /// stored counts in step this way until the next sync replaces them.
 fn count_email(conn: &Connection, account: &str, id: &str, sign: i64) -> rusqlite::Result<()> {
-    conn.execute(
-        &format!(
-            "UPDATE mailboxes SET total = MAX(total + ?3, 0), \
-             unread = MAX(unread + ?3 * COALESCE((SELECT CASE WHEN {UNREAD_SQL} THEN 1 ELSE 0 END \
-                 FROM emails e WHERE e.account_id = ?1 AND e.id = ?2), 0), 0) \
-             WHERE account_id = ?1 AND id IN (SELECT mailbox_id FROM email_mailboxes \
-                 WHERE account_id = ?1 AND email_id = ?2)"
-        ),
-        params![account, id, sign],
-    )?;
+    conn.prepare_cached(COUNT_EMAIL_SQL)?
+        .execute(params![account, id, sign])?;
 
     Ok(())
 }
 
 /// Queues emails for classification; ids already queued keep their attempts.
 fn enqueue(conn: &Connection, account: &str, ids: &[String]) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare_cached(
+        "INSERT OR IGNORE INTO classify_queue(account_id, email_id, added_at) \
+         VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+    )?;
+
     for id in ids {
-        conn.execute(
-            "INSERT OR IGNORE INTO classify_queue(account_id, email_id, added_at) \
-             VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
-            [account, id],
-        )?;
+        stmt.execute([account, id])?;
     }
 
     Ok(())
+}
+
+/// Builds the SQL query for [`Store::triage_email_ids_with`].
+fn triage_email_ids_sql(unread_only: bool) -> String {
+    // `alias` is in a mailbox of its own account with one of `roles`.
+    let in_role = |alias: &str, roles: &str| {
+        format!(
+            "EXISTS (SELECT 1 FROM email_mailboxes em \
+             JOIN mailboxes m ON m.account_id = em.account_id AND m.id = em.mailbox_id \
+             WHERE em.account_id = {alias}.account_id AND em.email_id = {alias}.id \
+             AND m.role IN ({roles}))"
+        )
+    };
+    let has = |kw: &str| {
+        format!("EXISTS (SELECT 1 FROM json_each(e.keywords_json) WHERE value = '{kw}')")
+    };
+    let (inbox, junked, sent) = (
+        in_role("e", "'inbox'"),
+        in_role("e", "'trash', 'junk'"),
+        in_role("r", "'sent'"),
+    );
+    let (draft, flagged, answered) = (has("$draft"), has("$flagged"), has("$answered"));
+    let unread = if unread_only {
+        format!(" AND {UNREAD_SQL}")
+    } else {
+        String::new()
+    };
+
+    format!(
+        "SELECT e.id FROM emails e WHERE e.account_id = ?1 \
+         AND {inbox} AND NOT {junked} AND NOT {draft}{unread} \
+         AND ({flagged} OR (NOT {answered} \
+           AND NOT (e.thread_id <> '' AND EXISTS (SELECT 1 FROM emails r \
+             WHERE r.account_id = e.account_id AND r.thread_id = e.thread_id \
+             AND r.id <> e.id AND r.received_at > e.received_at AND {sent})) \
+           AND EXISTS (SELECT 1 FROM classified c \
+             WHERE c.account_id = e.account_id AND c.email_id = e.id \
+             AND (COALESCE(c.corrected_tray, c.tray) = 'needs_reply' \
+               OR (c.corrected_tray IS NULL AND c.tray <> 'spam' AND c.action >= ?2))))) \
+         ORDER BY e.received_at, e.id"
+    )
+}
+
+/// Builds the SQL query for [`Store::list_emails`].
+fn list_emails_sql(
+    account_scoped: bool,
+    mailbox_filter: Option<bool>,
+    role_filter: bool,
+    unread_only: bool,
+) -> String {
+    let unread = if unread_only {
+        format!(" AND {UNREAD_SQL}")
+    } else {
+        String::new()
+    };
+    let trash_exclusion = " AND NOT EXISTS (SELECT 1 FROM email_mailboxes em2 \
+         JOIN mailboxes m2 ON m2.account_id = em2.account_id AND m2.id = em2.mailbox_id \
+         WHERE em2.account_id = e.account_id AND em2.email_id = e.id \
+         AND m2.role IN ('trash', 'junk'))";
+    let role_exists = |param: usize| {
+        format!(
+            " AND EXISTS (SELECT 1 FROM email_mailboxes emr \
+             JOIN mailboxes mr ON mr.account_id = emr.account_id AND mr.id = emr.mailbox_id \
+             WHERE emr.account_id = e.account_id AND emr.email_id = e.id \
+             AND mr.role = ?{param})"
+        )
+    };
+
+    match (account_scoped, mailbox_filter, role_filter) {
+        (true, Some(has_role), true) => {
+            let hide = if has_role { "" } else { trash_exclusion };
+            let role = role_exists(3);
+
+            format!(
+                "SELECT {EMAIL_COLS} FROM email_mailboxes em \
+                 JOIN emails e ON e.account_id = em.account_id AND e.id = em.email_id \
+                 WHERE em.account_id = ?1 AND em.mailbox_id = ?2{hide}{role}{unread} \
+                 ORDER BY e.received_at DESC, e.account_id, e.id LIMIT ?4 OFFSET ?5"
+            )
+        }
+        (true, Some(has_role), false) => {
+            let hide = if has_role { "" } else { trash_exclusion };
+
+            format!(
+                "SELECT {EMAIL_COLS} FROM email_mailboxes em \
+                 JOIN emails e ON e.account_id = em.account_id AND e.id = em.email_id \
+                 WHERE em.account_id = ?1 AND em.mailbox_id = ?2{hide}{unread} \
+                 ORDER BY e.received_at DESC, e.account_id, e.id LIMIT ?3 OFFSET ?4"
+            )
+        }
+        (false, Some(_), true) => {
+            let role = role_exists(2);
+
+            format!(
+                "SELECT {EMAIL_COLS} FROM emails e \
+                 WHERE EXISTS (SELECT 1 FROM email_mailboxes em \
+                     WHERE em.account_id = e.account_id AND em.email_id = e.id \
+                     AND em.mailbox_id = ?1) \
+                 AND (EXISTS (SELECT 1 FROM mailboxes l \
+                         WHERE l.account_id = e.account_id AND l.id = ?1 AND l.role IS NOT NULL) \
+                     OR NOT EXISTS (SELECT 1 FROM email_mailboxes em2 \
+                         JOIN mailboxes m2 ON m2.account_id = em2.account_id AND m2.id = em2.mailbox_id \
+                         WHERE em2.account_id = e.account_id AND em2.email_id = e.id \
+                         AND m2.role IN ('trash', 'junk'))){role}{unread} \
+                 ORDER BY e.received_at DESC, e.account_id, e.id LIMIT ?3 OFFSET ?4"
+            )
+        }
+        (false, Some(_), false) => {
+            format!(
+                "SELECT {EMAIL_COLS} FROM emails e \
+                 WHERE EXISTS (SELECT 1 FROM email_mailboxes em \
+                     WHERE em.account_id = e.account_id AND em.email_id = e.id \
+                     AND em.mailbox_id = ?1) \
+                 AND (EXISTS (SELECT 1 FROM mailboxes l \
+                         WHERE l.account_id = e.account_id AND l.id = ?1 AND l.role IS NOT NULL) \
+                     OR NOT EXISTS (SELECT 1 FROM email_mailboxes em2 \
+                         JOIN mailboxes m2 ON m2.account_id = em2.account_id AND m2.id = em2.mailbox_id \
+                         WHERE em2.account_id = e.account_id AND em2.email_id = e.id \
+                         AND m2.role IN ('trash', 'junk'))){unread} \
+                 ORDER BY e.received_at DESC, e.account_id, e.id LIMIT ?2 OFFSET ?3"
+            )
+        }
+        (true, None, true) => {
+            let role = role_exists(2);
+
+            format!(
+                "SELECT {EMAIL_COLS} FROM emails e \
+                 WHERE e.account_id = ?1{role}{unread} \
+                 ORDER BY e.received_at DESC, e.account_id, e.id LIMIT ?3 OFFSET ?4"
+            )
+        }
+        (false, None, true) => {
+            format!(
+                "SELECT {EMAIL_COLS} FROM emails e \
+                 WHERE EXISTS (SELECT 1 FROM email_mailboxes em \
+                     JOIN mailboxes m ON m.account_id = em.account_id AND m.id = em.mailbox_id \
+                     WHERE em.account_id = e.account_id AND em.email_id = e.id \
+                     AND m.role = ?1){unread} \
+                 ORDER BY e.received_at DESC, e.account_id, e.id LIMIT ?2 OFFSET ?3"
+            )
+        }
+        (true, None, false) => {
+            format!(
+                "SELECT {EMAIL_COLS} FROM emails e \
+                 WHERE e.account_id = ?1{unread} \
+                 ORDER BY e.received_at DESC, e.account_id, e.id LIMIT ?2 OFFSET ?3"
+            )
+        }
+        (false, None, false) => {
+            format!(
+                "SELECT {EMAIL_COLS} FROM emails e \
+                 WHERE 1=1{unread} \
+                 ORDER BY e.received_at DESC, e.account_id, e.id LIMIT ?1 OFFSET ?2"
+            )
+        }
+    }
 }
 
 /// True when a table of this name exists.
@@ -793,8 +997,20 @@ impl Store {
         conn.execute_batch("PRAGMA journal_mode=WAL;")?;
         init(&conn)?;
 
+        let rc = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+
+        rc.execute_batch(
+            "PRAGMA busy_timeout=5000;
+             PRAGMA temp_store=MEMORY;
+             PRAGMA cache_size=-16000;",
+        )?;
+
         Ok(Store {
             conn: Mutex::new(conn),
+            read_conn: Some(Mutex::new(rc)),
             message_locks: Mutex::default(),
         })
     }
@@ -818,10 +1034,11 @@ impl Store {
 
         let conn = Connection::open_with_flags(
             path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         let store = Store {
             conn: Mutex::new(conn),
+            read_conn: None,
             message_locks: Mutex::default(),
         };
         let version = store.state("schema_version").unwrap_or(None);
@@ -849,13 +1066,23 @@ impl Store {
 
         Ok(Store {
             conn: Mutex::new(conn),
+            read_conn: None,
             message_locks: Mutex::default(),
         })
     }
 
-    /// Locks the connection; a poisoned lock is still usable.
+    /// Locks the write connection; a poisoned lock is still usable.
     fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Locks the dedicated read connection when open, else the main
+    /// connection; a poisoned lock is still usable.
+    fn read_conn(&self) -> MutexGuard<'_, Connection> {
+        match &self.read_conn {
+            Some(rc) => rc.lock().unwrap_or_else(|e| e.into_inner()),
+            None => self.conn(),
+        }
     }
 
     /// Reads a global sync-state value (only `schema_version` is global).
@@ -865,7 +1092,7 @@ impl Store {
     /// Returns an error on database failure.
     pub fn state(&self, key: &str) -> Result<Option<String>> {
         Ok(self
-            .conn()
+            .read_conn()
             .query_row("SELECT value FROM sync_state WHERE key = ?1", [key], |r| {
                 r.get(0)
             })
@@ -939,7 +1166,7 @@ impl Store {
     /// Returns an error on database failure.
     pub fn stale_ids(&self, account: &str) -> Result<Vec<String>> {
         let prefix = format!("{account}/stale/");
-        let conn = self.conn();
+        let conn = self.read_conn();
         let mut stmt =
             conn.prepare("SELECT key FROM sync_state WHERE substr(key, 1, length(?1)) = ?1")?;
         let mut ids = stmt
@@ -1090,7 +1317,7 @@ impl Store {
     ///
     /// Returns an error on database failure.
     pub fn mailboxes(&self, account: &str) -> Result<Vec<Mailbox>> {
-        let conn = self.conn();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT {MAILBOX_COLS} FROM mailboxes WHERE account_id = ?1 \
              ORDER BY {MAILBOX_ORDER}"
@@ -1107,7 +1334,7 @@ impl Store {
     /// Returns an error on database failure.
     pub fn mailbox_by_role(&self, account: &str, role: &str) -> Result<Option<Mailbox>> {
         Ok(self
-            .conn()
+            .read_conn()
             .query_row(
                 &format!(
                     "SELECT {MAILBOX_COLS} FROM mailboxes \
@@ -1221,7 +1448,7 @@ impl Store {
     ///
     /// Returns an error on database failure.
     pub fn classify_queue_len(&self, account: &str) -> Result<usize> {
-        let n: i64 = self.conn().query_row(
+        let n: i64 = self.read_conn().query_row(
             "SELECT COUNT(*) FROM classify_queue WHERE account_id = ?1",
             [account],
             |r| r.get(0),
@@ -1349,7 +1576,7 @@ impl Store {
         addresses: &[String],
     ) -> Result<bool> {
         let wanted: Vec<String> = addresses.iter().map(|a| a.to_lowercase()).collect();
-        let conn = self.conn();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT from_json FROM emails \
              WHERE account_id = ?1 AND thread_id = ?2 AND id <> ?3",
@@ -1429,7 +1656,7 @@ impl Store {
     /// Returns an error on database failure.
     pub fn owned_trays(&self, account: &str, id: &str) -> Result<Vec<String>> {
         let owned: Option<String> = self
-            .conn()
+            .read_conn()
             .query_row(
                 "SELECT owned_trays FROM classified WHERE account_id = ?1 AND email_id = ?2",
                 [account, id],
@@ -1487,7 +1714,7 @@ impl Store {
     ///
     /// Returns an error on database failure.
     pub fn awaits_classification(&self, account: &str, id: &str) -> Result<bool> {
-        Ok(self.conn().query_row(
+        Ok(self.read_conn().query_row(
             "SELECT EXISTS (SELECT 1 FROM classify_queue q \
                  WHERE q.account_id = ?1 AND q.email_id = ?2) \
              AND NOT EXISTS (SELECT 1 FROM classified c \
@@ -1504,7 +1731,7 @@ impl Store {
     /// Returns an error on database failure.
     pub fn classification(&self, account: &str, id: &str) -> Result<Option<Classified>> {
         Ok(self
-            .conn()
+            .read_conn()
             .query_row(
                 &format!(
                     "SELECT {CLASSIFIED_COLS} FROM classified \
@@ -1529,7 +1756,7 @@ impl Store {
         id: &str,
     ) -> Result<Option<(Classified, i64)>> {
         Ok(self
-            .conn()
+            .read_conn()
             .query_row(
                 &format!(
                     "SELECT {CLASSIFIED_COLS}, revision FROM classified \
@@ -1555,7 +1782,7 @@ impl Store {
         limit: u32,
     ) -> Result<Vec<Classified>> {
         let limit = if limit == 0 { -1 } else { i64::from(limit) };
-        let conn = self.conn();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT {CLASSIFIED_COLS} FROM classified \
              WHERE (?1 IS NULL OR account_id = ?1) AND (?2 = 0 OR unsure = 1) \
@@ -1572,13 +1799,69 @@ impl Store {
     ///
     /// Returns an error on database failure.
     pub fn classifications_for(&self, refs: &[MsgRef]) -> Result<Vec<Classified>> {
-        let keys: Vec<String> = refs.iter().map(MsgRef::to_string).collect();
-        let conn = self.conn();
+        if refs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut by_account: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut seen: HashSet<(&str, &str)> = HashSet::new();
+
+        for r in refs {
+            if seen.insert((&r.account_id, &r.id)) {
+                by_account.entry(&r.account_id).or_default().push(&r.id);
+            }
+        }
+
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(CLASSIFICATIONS_FOR_SQL)?;
+        let mut out = Vec::new();
+
+        for (account, ids) in by_account {
+            let rows = stmt.query_map(params![account, to_json(&ids)?], classified_from_row)?;
+
+            for row in rows {
+                out.push(row?);
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// Ids of the cached emails of `account` whose classification is unsure
+    /// and uncorrected, newest first. Once applied, the message must also
+    /// still be in the top-level mailbox `unsure_mailbox` (found as
+    /// [`Store::top_level_mailbox_by_name`] does): taking the label off, here
+    /// or in another client, settles it. When `unread_only` is true, only
+    /// unread emails are returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub fn unsure_email_ids_with(
+        &self,
+        account: &str,
+        unsure_mailbox: &str,
+        unread_only: bool,
+    ) -> Result<Vec<String>> {
+        let label = self
+            .top_level_mailbox_by_name(account, unsure_mailbox)?
+            .map(|m| m.id);
+        let unread = if unread_only {
+            format!(" AND {UNREAD_SQL}")
+        } else {
+            String::new()
+        };
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(&format!(
-            "SELECT {CLASSIFIED_COLS} FROM classified \
-             WHERE account_id || '/' || email_id IN (SELECT value FROM json_each(?1))"
+            "SELECT e.id FROM emails e \
+             JOIN classified c ON c.account_id = e.account_id AND c.email_id = e.id \
+             WHERE e.account_id = ?1 AND c.unsure = 1 AND c.corrected_tray IS NULL{unread} \
+             AND (c.applied = 0 OR EXISTS (SELECT 1 FROM email_mailboxes em \
+                 WHERE em.account_id = e.account_id AND em.email_id = e.id \
+                 AND em.mailbox_id = ?2)) \
+             ORDER BY e.received_at DESC, e.id"
         ))?;
-        let rows = stmt.query_map([to_json(&keys)?], classified_from_row)?;
+        let rows = stmt.query_map(params![account, label], |r| r.get(0))?;
 
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -1593,22 +1876,7 @@ impl Store {
     ///
     /// Returns an error on database failure.
     pub fn unsure_email_ids(&self, account: &str, unsure_mailbox: &str) -> Result<Vec<String>> {
-        let label = self
-            .top_level_mailbox_by_name(account, unsure_mailbox)?
-            .map(|m| m.id);
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT e.id FROM emails e \
-             JOIN classified c ON c.account_id = e.account_id AND c.email_id = e.id \
-             WHERE e.account_id = ?1 AND c.unsure = 1 AND c.corrected_tray IS NULL \
-             AND (c.applied = 0 OR EXISTS (SELECT 1 FROM email_mailboxes em \
-                 WHERE em.account_id = e.account_id AND em.email_id = e.id \
-                 AND em.mailbox_id = ?2)) \
-             ORDER BY e.received_at DESC, e.id",
-        )?;
-        let rows = stmt.query_map(params![account, label], |r| r.get(0))?;
-
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        self.unsure_email_ids_with(account, unsure_mailbox, false)
     }
 
     /// The ids of `account`'s emails the user still owes something, oldest
@@ -1617,47 +1885,66 @@ impl Store {
     /// (effective tray `needs_reply`, or uncorrected, not spam and `action` at
     /// least [`crate::classify::ACTION_AT`]). Answered: `$answered`, or a later
     /// email of the same (non-empty) thread in a sent mailbox of the account.
+    /// When `unread_only` is true, only unread emails are included.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub fn triage_email_ids_with(&self, account: &str, unread_only: bool) -> Result<Vec<String>> {
+        let sql = triage_email_ids_sql(unread_only);
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(params![account, crate::classify::ACTION_AT], |r| r.get(0))?;
+
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The ids of `account`'s emails the user still owes something, oldest
+    /// first (`received_at`, then id); see [`Store::triage_email_ids_with`].
     ///
     /// # Errors
     ///
     /// Returns an error on database failure.
     pub fn triage_email_ids(&self, account: &str) -> Result<Vec<String>> {
-        // `alias` is in a mailbox of its own account with one of `roles`.
-        let in_role = |alias: &str, roles: &str| {
-            format!(
-                "EXISTS (SELECT 1 FROM email_mailboxes em \
-                 JOIN mailboxes m ON m.account_id = em.account_id AND m.id = em.mailbox_id \
-                 WHERE em.account_id = {alias}.account_id AND em.email_id = {alias}.id \
-                 AND m.role IN ({roles}))"
-            )
-        };
-        let has = |kw: &str| {
-            format!("EXISTS (SELECT 1 FROM json_each(e.keywords_json) WHERE value = '{kw}')")
-        };
-        let (inbox, junked, sent) = (
-            in_role("e", "'inbox'"),
-            in_role("e", "'trash', 'junk'"),
-            in_role("r", "'sent'"),
-        );
-        let (draft, flagged, answered) = (has("$draft"), has("$flagged"), has("$answered"));
+        self.triage_email_ids_with(account, false)
+    }
 
-        let conn = self.conn();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT e.id FROM emails e WHERE e.account_id = ?1 \
-             AND {inbox} AND NOT {junked} AND NOT {draft} \
-             AND ({flagged} OR (NOT {answered} \
-               AND NOT (e.thread_id <> '' AND EXISTS (SELECT 1 FROM emails r \
-                 WHERE r.account_id = e.account_id AND r.thread_id = e.thread_id \
-                 AND r.id <> e.id AND r.received_at > e.received_at AND {sent})) \
-               AND EXISTS (SELECT 1 FROM classified c \
-                 WHERE c.account_id = e.account_id AND c.email_id = e.id \
-                 AND (COALESCE(c.corrected_tray, c.tray) = 'needs_reply' \
-                   OR (c.corrected_tray IS NULL AND c.tray <> 'spam' AND c.action >= ?2))))) \
-             ORDER BY e.received_at, e.id"
-        ))?;
-        let rows = stmt.query_map(params![account, crate::classify::ACTION_AT], |r| r.get(0))?;
+    /// The owed emails (see [`Store::triage_email_ids_with`]) of `accounts`,
+    /// merged oldest first: `received_at` ascending, then account id, then
+    /// email id; `offset` rows skipped, at most `limit` (0 means 200). When
+    /// `unread_only` is true, unread filtering happens before sorting and
+    /// paging. Accounts outside the slice are never listed; the slice order
+    /// does not matter.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub fn list_triage_with(
+        &self,
+        accounts: &[String],
+        unread_only: bool,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<EmailSummary>> {
+        let limit = if limit == 0 { DEFAULT_LIMIT } else { limit };
+        let mut rows: Vec<EmailSummary> = Vec::new();
+        let mut seen = HashSet::new();
 
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        for account in accounts.iter().filter(|a| seen.insert(*a)) {
+            let ids = self.triage_email_ids_with(account, unread_only)?;
+
+            rows.extend(self.list_emails_by_ids(account, &ids)?);
+        }
+
+        rows.sort_by(|a, b| {
+            (&a.received_at, &a.account_id, &a.id).cmp(&(&b.received_at, &b.account_id, &b.id))
+        });
+
+        Ok(rows
+            .into_iter()
+            .skip(offset as usize)
+            .take(limit as usize)
+            .collect())
     }
 
     /// The owed emails (see [`Store::triage_email_ids`]) of `accounts`, merged
@@ -1674,25 +1961,7 @@ impl Store {
         limit: u32,
         offset: u32,
     ) -> Result<Vec<EmailSummary>> {
-        let limit = if limit == 0 { DEFAULT_LIMIT } else { limit };
-        let mut rows: Vec<EmailSummary> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-
-        for account in accounts.iter().filter(|a| seen.insert(*a)) {
-            let ids = self.triage_email_ids(account)?;
-
-            rows.extend(self.list_emails_by_ids(account, &ids)?);
-        }
-
-        rows.sort_by(|a, b| {
-            (&a.received_at, &a.account_id, &a.id).cmp(&(&b.received_at, &b.account_id, &b.id))
-        });
-
-        Ok(rows
-            .into_iter()
-            .skip(offset as usize)
-            .take(limit as usize)
-            .collect())
+        self.list_triage_with(accounts, false, limit, offset)
     }
 
     /// Ids of every email of `account` in `mailbox_id`, newest first.
@@ -1701,7 +1970,7 @@ impl Store {
     ///
     /// Returns an error on database failure.
     pub fn email_ids_in_mailbox(&self, account: &str, mailbox_id: &str) -> Result<Vec<String>> {
-        let conn = self.conn();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT e.id FROM emails e \
              JOIN email_mailboxes em ON em.account_id = e.account_id AND em.email_id = e.id \
@@ -1720,7 +1989,11 @@ impl Store {
     ///
     /// Returns an error on database failure.
     pub fn list_emails_by_ids(&self, account: &str, ids: &[String]) -> Result<Vec<EmailSummary>> {
-        let conn = self.conn();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT {EMAIL_COLS} FROM emails e \
              WHERE e.account_id = ?1 AND e.id IN (SELECT value FROM json_each(?2)) \
@@ -1738,7 +2011,7 @@ impl Store {
     ///
     /// Returns an error on database failure.
     pub fn pending_classifications(&self) -> Result<Vec<Classified>> {
-        let conn = self.conn();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT {CLASSIFIED_COLS} FROM classified WHERE applied = 0 \
              ORDER BY classified_at, account_id, email_id"
@@ -1906,7 +2179,7 @@ impl Store {
     /// Returns an error on database failure.
     pub fn remembered_tray(&self, sender: &str) -> Result<Option<String>> {
         Ok(self
-            .conn()
+            .read_conn()
             .query_row(
                 "SELECT tray FROM sender_trays WHERE sender = ?1 AND streak >= ?2",
                 params![sender.to_lowercase(), SENDER_STREAK],
@@ -1915,13 +2188,61 @@ impl Store {
             .optional()?)
     }
 
+    /// Stored sender streaks that have reached [`SENDER_STREAK`], ordered by
+    /// sender ascending.
+    ///
+    /// These are the raw stored sender streaks; `classify::remembered`
+    /// enforces tray eligibility (such as excluding `needs_reply`/`personal`
+    /// and unconfigured trays).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub fn sender_trays(&self) -> Result<Vec<SenderTray>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT sender, tray, streak FROM sender_trays \
+             WHERE streak >= ?1 ORDER BY sender ASC",
+        )?;
+        let rows = stmt.query_map([SENDER_STREAK], |r| {
+            Ok(SenderTray {
+                sender: r.get(0)?,
+                tray: r.get(1)?,
+                streak: r.get(2)?,
+            })
+        })?;
+
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Forgets any stored sender-tray streak for `sender` (trimmed and
+    /// lower-cased), whether below or at/above [`SENDER_STREAK`]. Returns
+    /// whether a row was deleted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub fn forget_sender_tray(&self, sender: &str) -> Result<bool> {
+        let normalized = sender.trim().to_lowercase();
+
+        if normalized.is_empty() {
+            return Ok(false);
+        }
+
+        let deleted = self
+            .conn()
+            .execute("DELETE FROM sender_trays WHERE sender = ?1", [normalized])?;
+
+        Ok(deleted > 0)
+    }
+
     /// Queue rows, oldest first; `account` `None` spans every account.
     ///
     /// # Errors
     ///
     /// Returns an error on database failure.
     pub fn classify_queue(&self, account: Option<&str>) -> Result<Vec<QueueRow>> {
-        let conn = self.conn();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT {QUEUE_COLS} FROM classify_queue \
              WHERE (?1 IS NULL OR account_id = ?1) \
@@ -1940,7 +2261,7 @@ impl Store {
     ///
     /// Returns an error on database failure.
     pub fn next_classify_batch(&self, accounts: &[String], limit: usize) -> Result<Vec<QueueRow>> {
-        let conn = self.conn();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT {QUEUE_COLS} FROM classify_queue q \
              WHERE q.attempts < ?2 \
@@ -2036,7 +2357,7 @@ impl Store {
     ///
     /// Returns an error on database failure.
     pub fn unclassified_inbox_ids(&self, account: &str, n: usize) -> Result<Vec<String>> {
-        let conn = self.conn();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT e.id FROM emails e \
              JOIN email_mailboxes em ON em.account_id = e.account_id AND em.email_id = e.id \
@@ -2064,36 +2385,54 @@ impl Store {
     /// Returns an error on database failure.
     pub fn list_emails(&self, account: Option<&str>, q: &ListQuery) -> Result<Vec<EmailSummary>> {
         let limit = if q.limit == 0 { DEFAULT_LIMIT } else { q.limit };
-        let unread = if q.unread_only {
-            format!("AND {UNREAD_SQL}")
-        } else {
-            String::new()
+        let conn = self.read_conn();
+        let mailbox_filter = match (account, q.mailbox_id.as_deref()) {
+            (Some(acc), Some(mb)) => {
+                let has_role: bool = conn
+                    .prepare_cached(
+                        "SELECT role IS NOT NULL FROM mailboxes \
+                         WHERE account_id = ?1 AND id = ?2",
+                    )?
+                    .query_row([acc, mb], |r| r.get(0))
+                    .optional()?
+                    .unwrap_or(false);
+
+                Some(has_role)
+            }
+            (None, Some(_)) => Some(false),
+            (_, None) => None,
         };
-        let conn = self.conn();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {EMAIL_COLS} FROM emails e \
-             WHERE (?1 IS NULL OR e.account_id = ?1) \
-             AND (?2 IS NULL OR EXISTS (SELECT 1 FROM email_mailboxes em \
-                 WHERE em.account_id = e.account_id AND em.email_id = e.id \
-                 AND em.mailbox_id = ?2)) \
-             AND (?2 IS NULL \
-                 OR EXISTS (SELECT 1 FROM mailboxes l \
-                     WHERE l.account_id = e.account_id AND l.id = ?2 AND l.role IS NOT NULL) \
-                 OR NOT EXISTS (SELECT 1 FROM email_mailboxes em \
-                     JOIN mailboxes m ON m.account_id = em.account_id AND m.id = em.mailbox_id \
-                     WHERE em.account_id = e.account_id AND em.email_id = e.id \
-                     AND m.role IN ('trash', 'junk'))) \
-             AND (?3 IS NULL OR EXISTS (SELECT 1 FROM email_mailboxes em \
-                 JOIN mailboxes m ON m.account_id = em.account_id AND m.id = em.mailbox_id \
-                 WHERE em.account_id = e.account_id AND em.email_id = e.id \
-                 AND m.role = ?3)) \
-             {unread} \
-             ORDER BY e.received_at DESC, e.account_id, e.id LIMIT ?4 OFFSET ?5"
-        ))?;
-        let rows = stmt.query_map(
-            params![account, q.mailbox_id, q.role, limit, q.offset],
-            email_from_row,
-        )?;
+        let sql = list_emails_sql(
+            account.is_some(),
+            mailbox_filter,
+            q.role.is_some(),
+            q.unread_only,
+        );
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let rows = match (account, q.mailbox_id.as_deref(), q.role.as_deref()) {
+            (Some(acc), Some(mb), Some(role)) => {
+                stmt.query_map(params![acc, mb, role, limit, q.offset], email_from_row)?
+            }
+            (Some(acc), Some(mb), None) => {
+                stmt.query_map(params![acc, mb, limit, q.offset], email_from_row)?
+            }
+            (None, Some(mb), Some(role)) => {
+                stmt.query_map(params![mb, role, limit, q.offset], email_from_row)?
+            }
+            (None, Some(mb), None) => {
+                stmt.query_map(params![mb, limit, q.offset], email_from_row)?
+            }
+            (Some(acc), None, Some(role)) => {
+                stmt.query_map(params![acc, role, limit, q.offset], email_from_row)?
+            }
+            (None, None, Some(role)) => {
+                stmt.query_map(params![role, limit, q.offset], email_from_row)?
+            }
+            (Some(acc), None, None) => {
+                stmt.query_map(params![acc, limit, q.offset], email_from_row)?
+            }
+            (None, None, None) => stmt.query_map(params![limit, q.offset], email_from_row)?,
+        };
 
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -2134,7 +2473,7 @@ impl Store {
             (&b.received_at, &a.account_id, &a.id).cmp(&(&a.received_at, &b.account_id, &b.id))
         });
 
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
 
         rows.retain(|e| seen.insert((e.account_id.clone(), e.id.clone())));
 
@@ -2151,17 +2490,54 @@ impl Store {
     ///
     /// Returns an error on database failure.
     pub fn email(&self, account: &str, id: &str) -> Result<Option<EmailSummary>> {
+        const SQL: &str = concat!(
+            "SELECT ",
+            email_cols!(),
+            " FROM emails e WHERE e.account_id = ?1 AND e.id = ?2"
+        );
+
         Ok(self
-            .conn()
-            .query_row(
-                &format!(
-                    "SELECT {EMAIL_COLS} FROM emails e \
-                     WHERE e.account_id = ?1 AND e.id = ?2"
-                ),
-                [account, id],
-                email_from_row,
-            )
+            .read_conn()
+            .prepare_cached(SQL)?
+            .query_row([account, id], email_from_row)
             .optional()?)
+    }
+
+    /// Fetches the `mailbox_ids` of the given emails of `account` in one query;
+    /// unknown ids are omitted, and existing emails with zero mailboxes map to
+    /// an empty vector.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub fn email_mailbox_ids_for(
+        &self,
+        account: &str,
+        ids: &[String],
+    ) -> Result<HashMap<String, Vec<String>>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let mut unique: Vec<&str> = Vec::with_capacity(ids.len());
+        let mut seen = HashSet::with_capacity(ids.len());
+
+        for id in ids {
+            if seen.insert(id.as_str()) {
+                unique.push(id.as_str());
+            }
+        }
+
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, mailbox_ids_json FROM emails \
+             WHERE account_id = ?1 AND id IN (SELECT value FROM json_each(?2))",
+        )?;
+        let rows = stmt.query_map(params![account, to_json(&unique)?], |r| {
+            Ok((r.get::<_, String>(0)?, json_col::<Vec<String>>(r, 1)?))
+        })?;
+
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Replaces an email's keywords and moves its mailboxes' unread counts
@@ -2239,14 +2615,19 @@ impl Store {
                 to_json(&b.unsubscribe)?,
             ],
         )?;
-        tx.execute(
-            "UPDATE emails_fts SET body_text = ?3 WHERE account_id = ?1 AND email_id = ?2",
-            params![
-                account,
-                b.email_id,
+
+        let rowid: Option<i64> = tx
+            .prepare_cached("SELECT rowid FROM emails WHERE account_id = ?1 AND id = ?2")?
+            .query_row([account, b.email_id.as_str()], |r| r.get(0))
+            .optional()?;
+
+        if let Some(rowid) = rowid {
+            tx.prepare_cached(FTS_UPDATE_BODY_SQL)?.execute(params![
+                rowid,
                 searchable_body(b.text.as_deref(), b.html.as_deref())
-            ],
-        )?;
+            ])?;
+        }
+
         tx.commit()?;
 
         Ok(())
@@ -2259,7 +2640,7 @@ impl Store {
     /// Returns an error on database failure.
     pub fn body(&self, account: &str, email_id: &str) -> Result<Option<EmailBody>> {
         Ok(self
-            .conn()
+            .read_conn()
             .query_row(
                 "SELECT email_id, html, text, attachments_json, \
                  in_reply_to_json, references_json, message_id_json, reply_to_json, \
@@ -2284,15 +2665,17 @@ impl Store {
     }
 
     /// Full-text search, newest first; `account` `None` searches every
-    /// account. Unparseable queries match nothing.
+    /// account. When `unread_only` is true, unread filtering is applied in SQL
+    /// before `limit`. Unparseable queries match nothing.
     ///
     /// # Errors
     ///
     /// Returns an error on database failure other than a bad query.
-    pub fn search(
+    pub fn search_with(
         &self,
         account: Option<&str>,
         query: &str,
+        unread_only: bool,
         limit: u32,
     ) -> Result<Vec<EmailSummary>> {
         let fts = fts_query(query);
@@ -2302,12 +2685,16 @@ impl Store {
         }
 
         let limit = if limit == 0 { DEFAULT_LIMIT } else { limit };
-        let conn = self.conn();
+        let unread = if unread_only {
+            format!(" AND {UNREAD_SQL}")
+        } else {
+            String::new()
+        };
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT {EMAIL_COLS} FROM emails_fts \
-             JOIN emails e ON e.account_id = emails_fts.account_id \
-                 AND e.id = emails_fts.email_id \
-             WHERE emails_fts MATCH ?1 AND (?3 IS NULL OR e.account_id = ?3) \
+             JOIN emails e ON e.rowid = emails_fts.rowid \
+             WHERE emails_fts MATCH ?1 AND (?3 IS NULL OR e.account_id = ?3){unread} \
              ORDER BY e.received_at DESC, e.account_id, e.id LIMIT ?2"
         ))?;
         let rows = stmt
@@ -2321,13 +2708,28 @@ impl Store {
         }
     }
 
+    /// Full-text search, newest first; `account` `None` searches every
+    /// account. Unparseable queries match nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure other than a bad query.
+    pub fn search(
+        &self,
+        account: Option<&str>,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<EmailSummary>> {
+        self.search_with(account, query, false, limit)
+    }
+
     /// Per-mailbox `(id, total, unread)` of `account`, computed from the emails table.
     ///
     /// # Errors
     ///
     /// Returns an error on database failure.
     pub fn counts(&self, account: &str) -> Result<Vec<(String, i64, i64)>> {
-        let conn = self.conn();
+        let conn = self.read_conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT em.mailbox_id, COUNT(*), \
              COALESCE(SUM(CASE WHEN {UNREAD_SQL} THEN 1 ELSE 0 END), 0) \
@@ -2793,7 +3195,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(store.state("schema_version").unwrap().as_deref(), Some("8"));
+        assert_eq!(store.state("schema_version").unwrap().as_deref(), Some("9"));
         assert_eq!(store.account_state("a", "email_state").unwrap(), None);
         assert_eq!(store.state("email_state").unwrap(), None);
         assert_eq!(store.state("identities").unwrap(), None);
@@ -3335,7 +3737,7 @@ mod tests {
             store.account_state("b", "email_state").unwrap().as_deref(),
             Some("s1")
         );
-        assert_eq!(store.state("schema_version").unwrap().as_deref(), Some("8"));
+        assert_eq!(store.state("schema_version").unwrap().as_deref(), Some("9"));
         assert_eq!(store.search(None, "subject", 0).unwrap().len(), 1);
     }
 
@@ -3931,5 +4333,874 @@ mod tests {
         assert_eq!(MsgRef::parse("no-slash"), None);
         assert_eq!(MsgRef::parse("/e1"), None);
         assert!("x".parse::<MsgRef>().is_err());
+    }
+
+    /// Runs `EXPLAIN QUERY PLAN` on `sql` and joins all detail lines.
+    fn explain_plan(conn: &Connection, sql: &str) -> String {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let n = stmt.parameter_count();
+        let rows = stmt
+            .query_map(
+                rusqlite::params_from_iter(std::iter::repeat_n(1i64, n)),
+                |r| r.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+
+        rows.join("\n")
+    }
+
+    #[test]
+    fn fts_uses_rowid_and_stays_in_sync() {
+        let store = Store::open_memory().unwrap();
+
+        {
+            let conn = store.conn();
+            let delete_plan = explain_plan(&conn, FTS_DELETE_SQL);
+            let update_plan = explain_plan(&conn, FTS_UPDATE_BODY_SQL);
+
+            assert!(
+                delete_plan.contains("VIRTUAL TABLE INDEX 0:="),
+                "expected rowid-equality index in FTS_DELETE_SQL plan:\n{delete_plan}"
+            );
+            assert!(
+                update_plan.contains("VIRTUAL TABLE INDEX 0:="),
+                "expected rowid-equality index in FTS_UPDATE_BODY_SQL plan:\n{update_plan}"
+            );
+        }
+
+        store
+            .upsert_emails(&[
+                email_in("a", "e1", "2026-10-01T10:00:00Z", "alpha subj", &["m1"]),
+                email_in("b", "e1", "2026-10-01T10:00:00Z", "bravo subj", &["m1"]),
+            ])
+            .unwrap();
+
+        let email_rowid = |account: &str, id: &str| -> i64 {
+            store
+                .conn()
+                .query_row(
+                    "SELECT rowid FROM emails WHERE account_id = ?1 AND id = ?2",
+                    [account, id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        let fts_rows = || -> Vec<(i64, String, String, String, String)> {
+            let conn = store.conn();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT rowid, account_id, email_id, subject, body_text \
+                     FROM emails_fts ORDER BY rowid",
+                )
+                .unwrap();
+
+            stmt.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+        };
+
+        let a_rowid = email_rowid("a", "e1");
+        let b_rowid = email_rowid("b", "e1");
+
+        assert_eq!(
+            fts_rows(),
+            vec![
+                (
+                    a_rowid,
+                    "a".into(),
+                    "e1".into(),
+                    "alpha subj".into(),
+                    "".into()
+                ),
+                (
+                    b_rowid,
+                    "b".into(),
+                    "e1".into(),
+                    "bravo subj".into(),
+                    "".into()
+                ),
+            ]
+        );
+
+        // Caching a body updates only account `a`'s rowid and is searchable.
+        store
+            .put_body("a", &body("e1", "platypus body content"))
+            .unwrap();
+
+        assert_eq!(
+            fts_rows(),
+            vec![
+                (
+                    a_rowid,
+                    "a".into(),
+                    "e1".into(),
+                    "alpha subj".into(),
+                    "platypus body content".into()
+                ),
+                (
+                    b_rowid,
+                    "b".into(),
+                    "e1".into(),
+                    "bravo subj".into(),
+                    "".into()
+                ),
+            ]
+        );
+        assert_eq!(
+            store
+                .search(None, "platypus", 0)
+                .unwrap()
+                .iter()
+                .map(|e| e.msg_ref().to_string())
+                .collect::<Vec<_>>(),
+            ["a/e1"]
+        );
+
+        // Updating subject keeps count = 2, same rowid, new subject + cached body.
+        store
+            .upsert_emails(&[email_in(
+                "a",
+                "e1",
+                "2026-10-01T10:00:00Z",
+                "updated subj",
+                &["m1"],
+            )])
+            .unwrap();
+
+        let a_rowid_after = email_rowid("a", "e1");
+
+        assert_eq!(a_rowid_after, a_rowid);
+        assert_eq!(
+            fts_rows(),
+            vec![
+                (
+                    a_rowid,
+                    "a".into(),
+                    "e1".into(),
+                    "updated subj".into(),
+                    "platypus body content".into()
+                ),
+                (
+                    b_rowid,
+                    "b".into(),
+                    "e1".into(),
+                    "bravo subj".into(),
+                    "".into()
+                ),
+            ]
+        );
+
+        // Deleting ("a", "e1") drops its FTS row without touching ("b", "e1").
+        store.delete_emails("a", &["e1".into()]).unwrap();
+        assert_eq!(
+            fts_rows(),
+            vec![(
+                b_rowid,
+                "b".into(),
+                "e1".into(),
+                "bravo subj".into(),
+                "".into()
+            )]
+        );
+
+        // Deleting an unknown id is a no-op.
+        store.delete_emails("a", &["nope".into()]).unwrap();
+        assert_eq!(fts_rows().len(), 1);
+
+        // Reinserting ("a", "e1") restores count = 2 with matching rowid.
+        store
+            .upsert_emails(&[email_in(
+                "a",
+                "e1",
+                "2026-10-01T10:00:00Z",
+                "reborn subj",
+                &["m1"],
+            )])
+            .unwrap();
+
+        let a_reborn_rowid = email_rowid("a", "e1");
+        let rows = fts_rows();
+
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|(rid, acc, id, subj, _)| {
+            *rid == a_reborn_rowid && acc == "a" && id == "e1" && subj == "reborn subj"
+        }));
+    }
+
+    #[test]
+    fn query_plans_use_indexes() {
+        let store = Store::open_memory().unwrap();
+
+        store
+            .upsert_mailboxes(&[
+                mailbox_of("a", "in", "Inbox", Some("inbox")),
+                mailbox_of("a", "snt", "Sent", Some("sent")),
+                mailbox_of("b", "in", "Inbox", Some("inbox")),
+            ])
+            .unwrap();
+        store
+            .upsert_emails(&[
+                email_in("a", "e1", "2026-10-01T10:00:00Z", "s1", &["in"]),
+                email_in("a", "e2", "2026-10-02T10:00:00Z", "s2", &["snt"]),
+                email_in("b", "e1", "2026-10-01T10:00:00Z", "s3", &["in"]),
+            ])
+            .unwrap();
+        store
+            .put_classification(&classified("a", "e1", true, false))
+            .unwrap();
+        store
+            .put_classification(&classified("b", "e1", false, true))
+            .unwrap();
+
+        let conn = store.read_conn();
+
+        let triage_plan = explain_plan(&conn, &triage_email_ids_sql(false));
+
+        assert!(
+            triage_plan.contains("emails_account_thread"),
+            "expected emails_account_thread in triage plan:\n{triage_plan}"
+        );
+
+        let class_plan = explain_plan(&conn, CLASSIFICATIONS_FOR_SQL);
+
+        assert!(
+            class_plan.contains("SEARCH classified USING"),
+            "expected indexed SEARCH on classified:\n{class_plan}"
+        );
+        assert!(
+            !class_plan.contains("SCAN classified"),
+            "unexpected full SCAN on classified:\n{class_plan}"
+        );
+
+        let list_plan = explain_plan(&conn, &list_emails_sql(true, None, false, false));
+
+        assert!(
+            list_plan.contains("emails_account_received"),
+            "expected emails_account_received in list_emails plan:\n{list_plan}"
+        );
+        assert!(
+            !list_plan.contains("USE TEMP B-TREE FOR ORDER BY"),
+            "unexpected temp B-tree in list_emails plan:\n{list_plan}"
+        );
+    }
+
+    #[test]
+    fn list_emails_preserves_all_filter_shapes_and_deduplicates() {
+        let store = Store::open_memory().unwrap();
+
+        store
+            .upsert_mailboxes(&[
+                mailbox_of("a", "in1", "Inbox 1", Some("inbox")),
+                mailbox_of("a", "in2", "Inbox 2", Some("inbox")),
+                mailbox_of("a", "l1", "Receipts", None),
+                mailbox_of("a", "trash", "Trash", Some("trash")),
+                mailbox_of("a", "junk", "Spam", Some("junk")),
+                mailbox_of("a", "shared_id", "Work Folder", Some("folder")),
+                mailbox_of("b", "bin", "Inbox", Some("inbox")),
+                mailbox_of("b", "btrash", "Trash", Some("trash")),
+                mailbox_of("b", "shared_id", "Shared Label", None),
+            ])
+            .unwrap();
+
+        let mut e_read = email_in(
+            "a",
+            "e_both_in",
+            "2026-10-05T10:00:00Z",
+            "s",
+            &["in1", "in2", "l1"],
+        );
+        e_read.keywords = vec!["$seen".into()];
+
+        let e_tie_a2 = email_in("a", "e_tie2", "2026-10-04T10:00:00Z", "s", &["in1"]);
+        let e_tie_a1 = email_in("a", "e_tie1", "2026-10-04T10:00:00Z", "s", &["in1"]);
+        let e_tie_b = email_in("b", "e_tie0", "2026-10-04T10:00:00Z", "s", &["bin"]);
+        let e_l1_only = email_in("a", "e_l1_only", "2026-10-03T10:00:00Z", "s", &["l1"]);
+        let e_l1_trash = email_in(
+            "a",
+            "e_l1_trash",
+            "2026-10-02T10:00:00Z",
+            "s",
+            &["l1", "trash"],
+        );
+        let e_ghost_ok = email_in("a", "e_ghost_ok", "2026-10-01T12:00:00Z", "s", &["ghost"]);
+        let e_ghost_junk = email_in(
+            "a",
+            "e_ghost_junk",
+            "2026-10-01T11:00:00Z",
+            "s",
+            &["ghost", "junk"],
+        );
+        let e_shared_a = email_in(
+            "a",
+            "e_shared_a",
+            "2026-10-01T10:00:00Z",
+            "s",
+            &["shared_id", "trash"],
+        );
+        let e_shared_b_trashed = email_in(
+            "b",
+            "e_shared_b_t",
+            "2026-10-01T09:00:00Z",
+            "s",
+            &["shared_id", "btrash"],
+        );
+        let e_shared_b_ok = email_in(
+            "b",
+            "e_shared_b_ok",
+            "2026-10-01T08:00:00Z",
+            "s",
+            &["shared_id"],
+        );
+
+        store
+            .upsert_emails(&[
+                e_read,
+                e_tie_a2,
+                e_tie_a1,
+                e_tie_b,
+                e_l1_only,
+                e_l1_trash,
+                e_ghost_ok,
+                e_ghost_junk,
+                e_shared_a,
+                e_shared_b_trashed,
+                e_shared_b_ok,
+            ])
+            .unwrap();
+
+        let refs = |account: Option<&str>, q: ListQuery| -> Vec<String> {
+            store
+                .list_emails(account, &q)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.msg_ref().to_string())
+                .collect()
+        };
+
+        // 0 matching emails.
+        assert!(
+            refs(
+                Some("nobody"),
+                ListQuery {
+                    ..Default::default()
+                }
+            )
+            .is_empty()
+        );
+
+        // Role query deduplicates email in two inbox mailboxes and pages cleanly.
+        assert_eq!(
+            refs(
+                Some("a"),
+                ListQuery {
+                    role: Some("inbox".into()),
+                    ..Default::default()
+                }
+            ),
+            ["a/e_both_in", "a/e_tie1", "a/e_tie2"]
+        );
+        assert_eq!(
+            refs(
+                Some("a"),
+                ListQuery {
+                    role: Some("inbox".into()),
+                    limit: 2,
+                    offset: 1,
+                    ..Default::default()
+                }
+            ),
+            ["a/e_tie1", "a/e_tie2"]
+        );
+
+        // Unified role query breaks timestamp ties by account_id, then id.
+        assert_eq!(
+            refs(
+                None,
+                ListQuery {
+                    role: Some("inbox".into()),
+                    ..Default::default()
+                }
+            ),
+            ["a/e_both_in", "a/e_tie1", "a/e_tie2", "b/e_tie0"]
+        );
+
+        // Label view hides trashed mail, while Trash mailbox and role show it.
+        assert_eq!(
+            refs(
+                Some("a"),
+                ListQuery {
+                    mailbox_id: Some("l1".into()),
+                    ..Default::default()
+                }
+            ),
+            ["a/e_both_in", "a/e_l1_only"]
+        );
+        assert_eq!(
+            refs(
+                Some("a"),
+                ListQuery {
+                    mailbox_id: Some("trash".into()),
+                    ..Default::default()
+                }
+            ),
+            ["a/e_l1_trash", "a/e_shared_a"]
+        );
+        assert_eq!(
+            refs(
+                Some("a"),
+                ListQuery {
+                    role: Some("trash".into()),
+                    ..Default::default()
+                }
+            ),
+            ["a/e_l1_trash", "a/e_shared_a"]
+        );
+
+        // Intersection of mailbox_id + role returns only mail in both.
+        assert_eq!(
+            refs(
+                Some("a"),
+                ListQuery {
+                    mailbox_id: Some("l1".into()),
+                    role: Some("inbox".into()),
+                    ..Default::default()
+                }
+            ),
+            ["a/e_both_in"]
+        );
+
+        // Missing mailbox metadata still hides trashed/junk mail.
+        assert_eq!(
+            refs(
+                Some("a"),
+                ListQuery {
+                    mailbox_id: Some("ghost".into()),
+                    ..Default::default()
+                }
+            ),
+            ["a/e_ghost_ok"]
+        );
+
+        // account: None + mailbox_id respects per-account role vs label hiding.
+        assert_eq!(
+            refs(
+                None,
+                ListQuery {
+                    mailbox_id: Some("shared_id".into()),
+                    ..Default::default()
+                }
+            ),
+            ["a/e_shared_a", "b/e_shared_b_ok"]
+        );
+
+        // Unread filter works across branches.
+        assert_eq!(
+            refs(
+                Some("a"),
+                ListQuery {
+                    mailbox_id: Some("l1".into()),
+                    unread_only: true,
+                    ..Default::default()
+                }
+            ),
+            ["a/e_l1_only"]
+        );
+        assert!(
+            refs(
+                Some("a"),
+                ListQuery {
+                    mailbox_id: Some("l1".into()),
+                    role: Some("inbox".into()),
+                    unread_only: true,
+                    ..Default::default()
+                }
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            refs(
+                Some("a"),
+                ListQuery {
+                    role: Some("inbox".into()),
+                    unread_only: true,
+                    ..Default::default()
+                }
+            ),
+            ["a/e_tie1", "a/e_tie2"]
+        );
+        assert_eq!(
+            refs(
+                Some("a"),
+                ListQuery {
+                    unread_only: true,
+                    limit: 2,
+                    offset: 0,
+                    ..Default::default()
+                }
+            ),
+            ["a/e_tie1", "a/e_tie2"]
+        );
+        assert_eq!(
+            refs(
+                None,
+                ListQuery {
+                    unread_only: true,
+                    limit: 3,
+                    offset: 0,
+                    ..Default::default()
+                }
+            ),
+            ["a/e_tie1", "a/e_tie2", "b/e_tie0"]
+        );
+    }
+
+    #[test]
+    fn unread_before_limit_finds_unread_past_first_page() {
+        let store = Store::open_memory().unwrap();
+
+        store
+            .upsert_mailboxes(&[
+                mailbox_of("a", "in", "Inbox", Some("inbox")),
+                mailbox_of("a", "u", "Unsure", None),
+                mailbox_of("b", "bin", "Inbox", Some("inbox")),
+            ])
+            .unwrap();
+
+        // 1. Search (newest-first): 5 read emails NEWER than 1 unread email across a & b.
+        let mut search_emails = Vec::new();
+        for i in 1..=5 {
+            let acc = if i % 2 == 0 { "b" } else { "a" };
+            let mut e = email_in(
+                acc,
+                &format!("sr{i}"),
+                &format!("2026-10-1{i}T10:00:00Z"),
+                "needle subject",
+                &[],
+            );
+            e.keywords = vec!["$seen".into()];
+            search_emails.push(e);
+        }
+        search_emails.push(email_in(
+            "b",
+            "su_old",
+            "2026-10-01T10:00:00Z",
+            "needle subject",
+            &[],
+        ));
+        store.upsert_emails(&search_emails).unwrap();
+
+        let unfiltered_search = store.search_with(None, "needle", false, 2).unwrap();
+        assert_eq!(unfiltered_search.len(), 2);
+        assert!(unfiltered_search.iter().all(|e| e.id != "su_old"));
+
+        let unread_search = store.search_with(None, "needle", true, 2).unwrap();
+        assert_eq!(
+            unread_search
+                .iter()
+                .map(|e| e.msg_ref().to_string())
+                .collect::<Vec<_>>(),
+            ["b/su_old"]
+        );
+
+        // 2. Unsure (newest-first): 5 read unsure emails NEWER than 1 unread unsure email.
+        let mut unsure_emails = Vec::new();
+        for i in 1..=5 {
+            let mut e = email_in(
+                "a",
+                &format!("ur{i}"),
+                &format!("2026-10-2{i}T10:00:00Z"),
+                "unsure",
+                &["u"],
+            );
+            e.keywords = vec!["$seen".into()];
+            unsure_emails.push(e);
+        }
+        unsure_emails.push(email_in(
+            "a",
+            "uu_old",
+            "2026-10-01T09:00:00Z",
+            "unsure",
+            &["u"],
+        ));
+        store.upsert_emails(&unsure_emails).unwrap();
+        for e in &unsure_emails {
+            store
+                .put_classification(&classified("a", &e.id, true, true))
+                .unwrap();
+        }
+
+        let unfiltered_unsure = store.unsure_email_ids_with("a", "Unsure", false).unwrap();
+        assert_eq!(unfiltered_unsure.len(), 6);
+        assert!(!unfiltered_unsure[..2].contains(&"uu_old".to_string()));
+        assert_eq!(
+            store.unsure_email_ids_with("a", "Unsure", true).unwrap(),
+            ["uu_old"]
+        );
+
+        // 3. Triage (oldest-first): 5 read flagged inbox emails OLDER than 1 unread flagged inbox email.
+        let mut triage_emails = Vec::new();
+        for i in 1..=5 {
+            let (acc, mb) = if i % 2 == 0 {
+                ("b", "bin")
+            } else {
+                ("a", "in")
+            };
+            let mut e = email_in(
+                acc,
+                &format!("tr{i}"),
+                &format!("2026-09-0{i}T10:00:00Z"),
+                "triage",
+                &[mb],
+            );
+            e.keywords = vec!["$seen".into(), "$flagged".into()];
+            triage_emails.push(e);
+        }
+        let mut tu = email_in("b", "tu_new", "2026-09-20T10:00:00Z", "triage", &["bin"]);
+        tu.keywords = vec!["$flagged".into()];
+        triage_emails.push(tu);
+        store.upsert_emails(&triage_emails).unwrap();
+
+        let accounts = ["a".to_string(), "b".to_string()];
+        let unfiltered_triage = store.list_triage_with(&accounts, false, 2, 0).unwrap();
+        assert_eq!(unfiltered_triage.len(), 2);
+        assert!(unfiltered_triage.iter().all(|e| e.id != "tu_new"));
+
+        let unread_triage = store.list_triage_with(&accounts, true, 2, 0).unwrap();
+        assert_eq!(
+            unread_triage
+                .iter()
+                .map(|e| e.msg_ref().to_string())
+                .collect::<Vec<_>>(),
+            ["b/tu_new"]
+        );
+    }
+
+    #[test]
+    fn wal_read_connection_sees_committed_writes_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal.db");
+        let store = Arc::new(Store::open(&path).unwrap());
+
+        store
+            .upsert_emails(&[email("e0", "2026-10-01T10:00:00Z", "zero", &["m1"])])
+            .unwrap();
+
+        {
+            let mut writer = store.conn();
+            let tx = writer
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+
+            upsert_email(&tx, &email("e1", "2026-10-02T10:00:00Z", "one", &["m1"])).unwrap();
+
+            let reader_store = Arc::clone(&store);
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let listed = reader_store
+                    .list_emails(Some("a"), &ListQuery::default())
+                    .unwrap();
+                let e0 = reader_store.email("a", "e0").unwrap();
+                let e1 = reader_store.email("a", "e1").unwrap();
+                let _ = done_tx.send((listed, e0, e1));
+            });
+
+            match done_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                Ok((listed, e0, e1)) => {
+                    handle.join().unwrap();
+                    assert_eq!(listed.len(), 1);
+                    assert_eq!(listed[0].id, "e0");
+                    assert!(e0.is_some());
+                    assert!(e1.is_none());
+                    tx.commit().unwrap();
+                }
+                Err(_) => {
+                    drop(tx);
+                    drop(writer);
+                    let _ = handle.join();
+                    panic!("read_conn blocked while write transaction was held");
+                }
+            }
+        }
+
+        // Committed write is immediately visible through read_conn.
+        assert!(store.email("a", "e1").unwrap().is_some());
+
+        // Rolled-back write is never visible through read_conn.
+        {
+            let mut writer = store.conn();
+            let tx = writer
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+
+            upsert_email(&tx, &email("e2", "2026-10-03T10:00:00Z", "two", &["m1"])).unwrap();
+            tx.rollback().unwrap();
+        }
+        assert!(store.email("a", "e2").unwrap().is_none());
+
+        // Fallback connections (memory and read-only) read cleanly.
+        let mem = Store::open_memory().unwrap();
+        mem.upsert_emails(&[email("m0", "2026-10-01T10:00:00Z", "mem", &["m1"])])
+            .unwrap();
+        assert!(mem.email("a", "m0").unwrap().is_some());
+
+        let ro = Store::open_read_only(&path).unwrap();
+        assert_eq!(
+            ro.list_emails(Some("a"), &ListQuery::default())
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn email_mailbox_ids_for_batches_and_scopes_by_account() {
+        let store = Store::open_memory().unwrap();
+
+        store
+            .upsert_emails(&[
+                email_in("a", "e1", "2026-10-01T10:00:00Z", "a1", &["in", "l1"]),
+                email_in("b", "e1", "2026-10-01T10:00:00Z", "b1", &["b-in"]),
+                email_in("a", "e2", "2026-10-02T10:00:00Z", "a2", &[]),
+            ])
+            .unwrap();
+
+        assert!(store.email_mailbox_ids_for("a", &[]).unwrap().is_empty());
+        assert!(
+            store
+                .email_mailbox_ids_for("a", &["   ".into()])
+                .unwrap()
+                .is_empty()
+        );
+
+        let got = store
+            .email_mailbox_ids_for(
+                "a",
+                &["e1".into(), "e1".into(), "e2".into(), "missing".into()],
+            )
+            .unwrap();
+
+        assert_eq!(
+            got,
+            HashMap::from([
+                ("e1".to_string(), vec!["in".to_string(), "l1".to_string()]),
+                ("e2".to_string(), Vec::new()),
+            ])
+        );
+    }
+
+    #[test]
+    fn sender_trays_lists_streaks_resets_forgets_and_survives_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sender_trays.db");
+        let store = Store::open(&path).unwrap();
+
+        assert!(store.sender_trays().unwrap().is_empty());
+
+        let from_email = |id: &str, addr: &str| {
+            let mut e = email(id, "2026-10-01T10:00:00Z", id, &["in"]);
+            e.from = vec![Address {
+                name: None,
+                email: addr.into(),
+            }];
+            e
+        };
+
+        store
+            .upsert_emails(&[
+                from_email("o1", "once@example.com"),
+                from_email("o2", "once@example.com"),
+                from_email("m1", "News@Example.com"),
+                from_email("m2", "News@Example.com"),
+                from_email("m3", "alpha@example.com"),
+                from_email("m4", "alpha@example.com"),
+                from_email("m5", "News@Example.com"),
+                from_email("m6", "News@Example.com"),
+            ])
+            .unwrap();
+
+        // 1 correction stays below SENDER_STREAK.
+        store.set_correction("a", "o1", "newsletters").unwrap();
+        assert!(store.sender_trays().unwrap().is_empty());
+
+        // 2 corrections each on distinct messages -> listed ascending by sender.
+        store.set_correction("a", "m1", "newsletters").unwrap();
+        store.set_correction("a", "m2", "newsletters").unwrap();
+        store.set_correction("a", "m3", "receipts").unwrap();
+        store.set_correction("a", "m4", "receipts").unwrap();
+
+        assert_eq!(
+            store.sender_trays().unwrap(),
+            vec![
+                SenderTray {
+                    sender: "alpha@example.com".into(),
+                    tray: "receipts".into(),
+                    streak: 2,
+                },
+                SenderTray {
+                    sender: "news@example.com".into(),
+                    tray: "newsletters".into(),
+                    streak: 2,
+                },
+            ]
+        );
+
+        // Correction to another tray resets streak to 1 and removes from sender_trays().
+        store.set_correction("a", "m5", "receipts").unwrap();
+        assert_eq!(
+            store.sender_trays().unwrap(),
+            vec![SenderTray {
+                sender: "alpha@example.com".into(),
+                tray: "receipts".into(),
+                streak: 2,
+            }]
+        );
+
+        // 2nd correction to new tray restores it with streak 2.
+        store.set_correction("a", "m6", "receipts").unwrap();
+        assert_eq!(
+            store.sender_trays().unwrap(),
+            vec![
+                SenderTray {
+                    sender: "alpha@example.com".into(),
+                    tray: "receipts".into(),
+                    streak: 2,
+                },
+                SenderTray {
+                    sender: "news@example.com".into(),
+                    tray: "receipts".into(),
+                    streak: 2,
+                },
+            ]
+        );
+
+        // forget_sender_tray trims/lowercases and ignores empty/whitespace.
+        assert!(!store.forget_sender_tray("").unwrap());
+        assert!(!store.forget_sender_tray("   ").unwrap());
+        assert!(store.forget_sender_tray("  NEWS@EXAMPLE.COM ").unwrap());
+        assert!(!store.forget_sender_tray("news@example.com").unwrap());
+
+        // Forgetting a below-threshold row also deletes it, so one more correction stays streak 1.
+        assert!(store.forget_sender_tray("once@example.com").unwrap());
+        store.set_correction("a", "o2", "newsletters").unwrap();
+        assert_eq!(store.remembered_tray("once@example.com").unwrap(), None);
+
+        // Lower schema_version to trigger cache rebuild on reopen: sender_trays survives.
+        store.set_state("schema_version", "1").unwrap();
+        drop(store);
+
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(
+            reopened.sender_trays().unwrap(),
+            vec![SenderTray {
+                sender: "alpha@example.com".into(),
+                tray: "receipts".into(),
+                streak: 2,
+            }]
+        );
     }
 }
