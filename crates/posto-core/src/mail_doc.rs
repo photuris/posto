@@ -836,8 +836,7 @@ fn parse_inline_style(raw: &str) -> InlineStyle {
 
         match prop.as_str() {
             "display" => {
-                let kw = val.to_ascii_lowercase();
-                if is_display_keyword(&kw) {
+                if let Some(kw) = parse_display_value(val) {
                     style.display.set(kw, important);
                 }
             }
@@ -898,7 +897,7 @@ fn parse_inline_style(raw: &str) -> InlineStyle {
                         style.overflow_x.set(only.clone(), important);
                         style.overflow_y.set(only.clone(), important);
                     }
-                    [x, y] if is_overflow_keyword(x) && is_overflow_keyword(y) => {
+                    [x, y] if is_overflow_axis_keyword(x) && is_overflow_axis_keyword(y) => {
                         style.overflow_x.set(x.clone(), important);
                         style.overflow_y.set(y.clone(), important);
                     }
@@ -1099,67 +1098,121 @@ fn css_tokens(val: &str) -> Vec<&str> {
     out
 }
 
-fn is_display_keyword(s: &str) -> bool {
+fn is_css_global_keyword(s: &str) -> bool {
     matches!(
         s,
-        "none"
-            | "block"
-            | "inline"
-            | "inline-block"
-            | "flex"
-            | "inline-flex"
-            | "grid"
-            | "inline-grid"
-            | "flow-root"
-            | "contents"
-            | "table"
-            | "inline-table"
-            | "table-row"
-            | "table-cell"
-            | "table-column"
-            | "table-column-group"
-            | "table-row-group"
-            | "table-header-group"
-            | "table-footer-group"
-            | "table-caption"
-            | "list-item"
-            | "run-in"
-            | "ruby"
-            | "ruby-base"
-            | "ruby-text"
-            | "ruby-base-container"
-            | "ruby-text-container"
-            | "inherit"
-            | "initial"
-            | "unset"
-            | "revert"
-            | "revert-layer"
+        "inherit" | "initial" | "unset" | "revert" | "revert-layer"
     )
 }
 
+fn parse_display_value(raw: &str) -> Option<String> {
+    let toks: Vec<String> = raw
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect();
+    match toks.as_slice() {
+        [only] => {
+            if is_css_global_keyword(only)
+                || matches!(
+                    only.as_str(),
+                    "none"
+                        | "contents"
+                        | "block"
+                        | "inline"
+                        | "run-in"
+                        | "flow"
+                        | "flow-root"
+                        | "table"
+                        | "flex"
+                        | "grid"
+                        | "ruby"
+                        | "list-item"
+                        | "inline-block"
+                        | "inline-table"
+                        | "inline-flex"
+                        | "inline-grid"
+                        | "table-row-group"
+                        | "table-header-group"
+                        | "table-footer-group"
+                        | "table-row"
+                        | "table-cell"
+                        | "table-column-group"
+                        | "table-column"
+                        | "table-caption"
+                        | "ruby-base"
+                        | "ruby-text"
+                        | "ruby-base-container"
+                        | "ruby-text-container"
+                )
+            {
+                Some(only.clone())
+            } else {
+                None
+            }
+        }
+        _ if toks.len() == 2 || toks.len() == 3 => {
+            let mut outside: Option<&str> = None;
+            let mut inside: Option<&str> = None;
+            let mut list_item = false;
+            for tok in &toks {
+                match tok.as_str() {
+                    "block" | "inline" | "run-in" => {
+                        if outside.is_some() {
+                            return None;
+                        }
+                        outside = Some(tok.as_str());
+                    }
+                    "flow" | "flow-root" | "table" | "flex" | "grid" | "ruby" => {
+                        if inside.is_some() {
+                            return None;
+                        }
+                        inside = Some(tok.as_str());
+                    }
+                    "list-item" => {
+                        if list_item {
+                            return None;
+                        }
+                        list_item = true;
+                    }
+                    _ => return None,
+                }
+            }
+            if list_item {
+                if let Some(ins) = inside
+                    && !matches!(ins, "flow" | "flow-root")
+                {
+                    return None;
+                }
+                Some(toks.join(" "))
+            } else if let (Some(out), Some(ins)) = (outside, inside) {
+                match (out, ins) {
+                    ("block", "flow") => Some("block".to_string()),
+                    ("inline", "flow") => Some("inline".to_string()),
+                    ("inline", "flow-root") => Some("inline-block".to_string()),
+                    _ => Some(format!("{out} {ins}")),
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 fn is_visibility_keyword(s: &str) -> bool {
-    matches!(
-        s,
-        "visible"
-            | "hidden"
-            | "collapse"
-            | "inherit"
-            | "initial"
-            | "unset"
-            | "revert"
-            | "revert-layer"
-    )
+    matches!(s, "visible" | "hidden" | "collapse") || is_css_global_keyword(s)
 }
 
 fn is_mso_hide_keyword(s: &str) -> bool {
     matches!(s, "all" | "none")
 }
 
+fn is_overflow_axis_keyword(s: &str) -> bool {
+    matches!(s, "visible" | "hidden" | "clip" | "scroll" | "auto")
+}
+
 fn is_overflow_keyword(s: &str) -> bool {
-    matches!(
-        s,
-        "visible" | "hidden" | "clip" | "scroll" | "auto" | "inherit" | "initial" | "unset"
-    )
+    is_overflow_axis_keyword(s) || is_css_global_keyword(s)
 }
 
 fn is_valid_radius_tok(tok: &str) -> bool {
@@ -4155,5 +4208,61 @@ mod tests {
         let html = "<table><tr><th>A</th><th>B</th></tr><tr><td><section>one</section><section>two</section></td><td><article>foo</article><address>bar</address></td></tr></table>";
         let md = to_markdown(html, MailRenderMode::Rich);
         assert_eq!(md, "| A | B |\n| --- | --- |\n| one two | foo bar |");
+    }
+
+    #[test]
+    fn invalid_overflow_global_keyword_pair_preserves_hidden_value() {
+        let html = r#"<div style="max-height:0;overflow:hidden;overflow:inherit initial">Secret</div><p>Body</p>"#;
+        assert_eq!(html::render_mail(html, false).markdown, "Body");
+        assert_eq!(html::render_reader(html, false).markdown, "Body");
+
+        // Mixing a valid axis keyword with a global keyword is also invalid.
+        let mixed = r#"<div style="max-height:0;overflow:hidden;overflow:hidden inherit">Secret</div><p>Body</p>"#;
+        assert_eq!(html::render_mail(mixed, false).markdown, "Body");
+
+        // A valid two-axis pair still overrides hidden.
+        let valid_pair =
+            r#"<div style="max-height:0;overflow:hidden;overflow:hidden visible">Shown</div>"#;
+        assert_eq!(html::render_mail(valid_pair, false).markdown, "Shown");
+    }
+
+    #[test]
+    fn valid_display_multi_keyword_overrides_none() {
+        let html = r#"<div style="display:none;display:inline flow">Body</div>"#;
+        assert_eq!(html::render_mail(html, false).markdown, "Body");
+        assert_eq!(html::render_reader(html, false).markdown, "Body");
+
+        assert_eq!(
+            html::render_mail(
+                r#"<div style="display:none;display:block flow-root">Shown</div>"#,
+                false
+            )
+            .markdown,
+            "Shown"
+        );
+        assert_eq!(
+            html::render_mail(
+                r#"<div style="display:none;display:inline list-item">Item</div>"#,
+                false
+            )
+            .markdown,
+            "Item"
+        );
+
+        // Invalid multi-keyword combinations must not override display:none.
+        for bad in [
+            "none block",
+            "inline garbage",
+            "block block",
+            "inherit block",
+        ] {
+            let input =
+                format!(r#"<div style="display:none;display:{bad}">Secret</div><p>Body</p>"#);
+            assert_eq!(
+                html::render_mail(&input, false).markdown,
+                "Body",
+                "invalid display `{bad}` must not override none"
+            );
+        }
     }
 }
