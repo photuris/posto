@@ -54,17 +54,28 @@ Read `README.md` first. This file holds what the code does not say.
   is the CLI's path; it lists at call time). `Confirm.on_accept` is an
   `Accept`, not only a key action.
 - GUI shell follows the `gpui-desktop-apps` skill: one `Entity<AppState>`
-  holds window state (`Shell` is the root view and observes it), search and
+  holds window state (`Shell` is the root view and observes it), search (with
+  clear button and focused-input/IME protection via `search_replace_rev`) and
   the panel toggle sit in the sidebar's 44px head, Settings sits in its footer
   and renders in the main pane (not a modal), `Ctrl+B`
-  (`Action::ToggleSidebar`), and the sidebar folds below sidebar + list +
-  360px. Because the close chord is remappable, the shell draws every layer
-  (composer, pickers, confirmation, context menu) inside its own element tree
-  from `AppState` fields instead of `Root` dialogs. Async core and network
+  (`Action::ToggleSidebar`), `Ctrl+K` (`Action::CommandPalette`), and the
+  sidebar folds below sidebar + list + 360px. `MessageListView` is a virtualised
+  GPUI entity (`v_virtual_list` + `VirtualListScrollHandle`, deterministic
+  single-line chip heights) cached by `(list_rev, Local date)`; `ReaderView`
+  caches single-pass `resolve_body` output by `ReaderCacheKey` (keyed by
+  `body_gen`, verified with `html::count_cleans_on_thread`), caches `serif_font`
+  once, resets scroll on selection change, and supports `ReaderBody` paging.
+  Body prefetch is two-phase and single-flight (read-only `client.body`, then
+  synchronous `commit_prefetch` checking `conn_rev`, `prefetch_gen`,
+  `selected_mailbox`, `list_gen`, focus, and next row). Because the close chord
+  is remappable, the shell draws every layer (composer, palette, pickers,
+  confirmation, context menu) inside its own element tree from `AppState` fields
+  instead of `Root` dialogs; `CommandPalette` guards delivery against stale
+  `palette_openings`, competing overlays, and focus loss. Async core and network
   work runs through `bridge::Tokio` on a multi-thread Tokio runtime owned by
   `run()`. Core `Keymap` chords translate into GPUI key bindings scoped by
-  contexts `Shell`, `Input`, `Modal` (`Confirm`, `ContextMenu`, `Picker`), and
-  `Composer`.
+  contexts `Shell`, `Input`, `Modal` (`Confirm`, `ContextMenu`, `Picker`),
+  `Composer`, and `ReaderBody`.
 
 - Classifier trays are config, not code: `classify::Tray` is a key of
   `[classify.trays]` or `spam`, validated with `Tray::parse_in`; Jev's
@@ -155,10 +166,14 @@ Read `README.md` first. This file holds what the code does not say.
 ## Rules that bit us
 
 - The database is a cache with a schema version (`schema_version` in
-  `sync_state`, now 8). `Store::open` drops and recreates every cache table,
+  `sync_state`, now 9). `Store::open` drops and recreates every cache table,
   cursor and identity when the version is missing or older, and refuses a newer
   one. A table or column change means bumping `SCHEMA_VERSION`; never write a
-  data migration for the cache. The one exception is `sender_trays` (sender
+  data migration for the cache. On file-backed stores, `Store` keeps a separate
+  WAL read-only connection (`read_conn`) so UI reads do not block behind write
+  transactions; `emails_fts` is keyed directly by `emails.rowid` (`INDEX 0:=`),
+  and `emails_account_thread` indexes `(account_id, thread_id)` for triage.
+  The one exception is `sender_trays` (sender
   memory, learned from corrections): it is not in `CACHE_TABLES`, survives a
   rebuild, and so its layout must never change. Config and secrets are the only files that
   migrate (`Config::load` converts the legacy `[account]`; the first `Secrets`
@@ -177,7 +192,10 @@ Read `README.md` first. This file holds what the code does not say.
 - Proton tokens rotate on 401. Every `proton::Session` operation (success
   and error paths, including `create_mailbox`/`destroy` which make no
   request) ends in `persist_if_changed`; `last_blob` advances only when the
-  callback returned `Ok`. `Secrets::set_proton_session` writes only while the
+  callback returned `Ok`. Concurrent fetches (`fetch_summaries`) must drain
+  already-in-flight siblings on error rather than dropping them, so a sibling
+  completing a single-use `/auth/v4/refresh` exchange still persists its
+  rotated credentials. `Secrets::set_proton_session` writes only while the
   stored `generation` matches the one the connection was opened with
   (`set_proton` issues a fresh one, never reused, high-water kept across
   `clear_account`), and never writes a non-object blob.

@@ -324,13 +324,16 @@ Settings > Classification or with
 **GUI.** After each sync pass the app classifies the queue when at least
 one account has classification on and a key exists; a toast reports
 `Classified N (M unsure)`. Settings > Classification holds the switch, the
-key, the model, the thresholds, the tray mailbox names, keep-in-inbox and
-the per-account opt-in (click cycles follow global, on, off). The message
-list shows a muted chip with the tray's mailbox name and an accent
-`Unsure` chip. The sidebar's `Unsure` entry lists every account's unsure,
-uncorrected messages. `t` (or "Classify as…" in the reader and the bulk
-panel) files the selected messages under a tray by your decision; it moves
-them by the same rules and marks them corrected.
+key, the model, the thresholds, the tray mailbox names, keep-in-inbox,
+the per-account opt-in (click cycles follow global, on, off), and the
+Remembered senders list (where any learned sender rule can be forgotten).
+The message list shows a muted chip with the tray's mailbox name and an accent
+`Unsure` chip, and the reader header shows the classification badge (with a
+tooltip listing the top probabilities, urgency, and action score). The sidebar's
+`Unsure` entry lists every account's unsure, uncorrected messages. `t` (or
+"Classify as…" in the reader, context menu, and bulk panel) files the selected
+messages under a tray by your decision; it moves them by the same rules and
+marks them corrected.
 
 **CLI.**
 
@@ -342,6 +345,8 @@ posto classify run --dry-run --backfill 5   # show the state blocks; changes and
 posto classify status                  # per account: classified, unsure, queued, failed, per tray
 posto classify show <id>
 posto classify correct <id> receipts   # any configured tray, or spam
+posto classify senders                 # list remembered sender rules (streak >= 2)
+posto classify forget-sender <email>   # forget a remembered sender rule
 ```
 
 `classify run` needs the key (exit 3 without it) and a switched-on
@@ -355,10 +360,16 @@ next `classify run` or classifying sync.
 
 `j`/`k` next/previous, `Enter` open, `Esc` close, `Backspace` back,
 `e` archive, `#` delete, `!` junk, `r` reply, `a` reply all, `c` compose,
-`u` toggle read, `s` toggle flag, `m` move, `l` labels, `t` classify as, `/` search, `g` sync,
-`Ctrl+Enter` send, `Ctrl+B` hide or show the sidebar (it also folds away by
-itself when the window gets too narrow for the reader, and comes back when it
-widens). Delete moves a message to Trash; deleting a message that is
+`u` toggle read, `s` toggle flag, `m` move, `l` labels, `t` classify as,
+`/` or `Ctrl+F` search, `Ctrl+K` command palette (actions and folder jump),
+`g` sync, `Ctrl+Enter` send, `Ctrl+B` hide or show the sidebar (it also folds
+away by itself when the window gets too narrow for the reader, and comes back
+when it widens). In the reader body, `Space`/`PageDown` and
+`Shift+Space`/`PageUp` page through long messages. The message list header
+includes an `Unread` filter pill, the toolbar shows `Syncing…` during
+background syncs, the window title tracks total enabled Inbox unread count
+(`(N) Posto`), and right-clicking a message or selection opens a full action
+context menu. Delete moves a message to Trash; deleting a message that is
 already in Trash deletes it permanently, after a confirmation. Right-click Trash or
 Spam in the sidebar for "Empty …", which permanently deletes everything the app
 has synced there, in every account, after a confirmation. Labels are mailboxes;

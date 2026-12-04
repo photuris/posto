@@ -2,7 +2,7 @@
 pkgname=posto-git
 pkgver=r160.080bbc2
 pkgrel=1
-pkgdesc="Email client for Fastmail (JMAP) and Proton Mail, with a GUI and a CLI"
+pkgdesc="Email client for Fastmail (JMAP), Proton Mail, and Gmail, with a GUI and a CLI"
 arch=(x86_64 aarch64)
 url=https://github.com/photuris/posto
 license=(MIT)
