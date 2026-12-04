@@ -229,14 +229,23 @@ Read `README.md` first. This file holds what the code does not say.
 - Never put the bearer token in an error, log, or debug output. The client
   redacts it from server-controlled text; keep it that way and never format
   deserialisation errors that can embed response bodies.
-- Mail HTML reaches the GUI only through `html::sanitize` and
-  `TextView::html`. With `allow_remote == false`, `html::sanitize` drops every
-  resource that is not `cid:` or `data:image/` and sets `had_remote`. Every
-  mail `TextView` resolves images through `views::reader::mail_image_source`,
-  and both it and the remote image client (`bridge::MailImages`) pass only
-  bytes that `image::guess_format` recognises as png, jpeg, gif, webp, bmp or
-  ico: GPUI decodes anything else as SVG, and usvg, which also accepts
-  gzip-compressed SVG, reads local files named in an SVG `<image>`.
+- Mail HTML reaches the GUI through a single `ammonia` pass (`html::sanitize`),
+  is normalised and converted to anti-spoofing CommonMark/GFM Markdown by
+  `posto_core::mail_doc` (`html::render_mail` for normal mail view,
+  `html::render_reader` for Reader Mode), and is rendered by `views::reader` +
+  `views::mail_view` (`build_mail_text_view`) via `TextView::markdown` with
+  `markdown_raw_html(false)`, custom `card`/`footnote` block surfaces, and
+  keyboard-accessible `Button`-backed `posto-button` / `posto-image` custom
+  blocks (`MailButton` key context excluded from `ReaderBody` Space paging).
+  With `allow_remote == false`, `html::sanitize` drops every resource that is
+  not `cid:` or `data:image/` and sets `had_remote`. Both `TextView::markdown`
+  and `posto-image` resolve images exclusively through
+  `views::reader::mail_image_source`, and both it and the remote image client
+  (`bridge::MailImages`) pass only bytes that `image::guess_format` recognises
+  as png, jpeg, gif, webp, bmp or ico: GPUI decodes anything else as SVG, and
+  usvg, which also accepts gzip-compressed SVG, reads local files named in an
+  SVG `<image>`. Every link, CTA button, and linked hero image routes through
+  `views::reader::link_action`.
 - Tests never reach the network. A Proton test builds a `Session` against
   wiremock (`Session::for_tests`, resumed blob) and generates its own PGP
   keys; CLI tests validate `account login` inputs with an account that is

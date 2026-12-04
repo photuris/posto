@@ -435,11 +435,11 @@ The GUI applies a GPUI Kit theme built from Omarchy's `~/.local/state/omarchy/cu
 
 ## Mail rendering
 
-The reader draws HTML structure (paragraphs, headings, lists, tables, links, emphasis, images, blockquotes, and code) with GPUI Kit. It ignores sender CSS, colors, fonts, and backgrounds, so message text follows the app theme in both normal mode and serif reader mode.
+The reader sanitises mail HTML in a single pass, strips hidden preheader text, invisible spacer runs, and 1×1 tracking pixels, and unwraps email layout tables while preserving real data tables. Normal mail view draws structured content (headings, paragraphs, horizontal dividers, callout cards, styled action buttons, muted fine-print footers, lists, blockquotes, code blocks, data tables, and rounded hero images) in a centered column adapted to the app theme. Reader Mode flattens callout cards, button boxes, and footer styling into a calm serif reading column while still hiding preheaders and tracking pixels.
 
 Remote images load only after you allow them ("Load Remote Content", a trusted sender, or the `always` policy). The reader decodes raster images only and never decodes SVG from mail. The reader does not show inline `cid:` images.
 
-Link clicks open `http`, `https`, and `mailto` URLs in your browser and refuse every other scheme.
+Link clicks (and action buttons or linked hero images, via click or keyboard Tab + Enter/Space) open `http`, `https`, and `mailto` URLs in your browser and refuse every other scheme.
 
 ## Not in this proof of concept
 
