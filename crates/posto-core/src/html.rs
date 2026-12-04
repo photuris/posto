@@ -32,6 +32,15 @@ pub struct Sanitised {
     pub had_remote: bool,
 }
 
+/// Rendered mail Markdown plus whether remote content was removed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderedMail {
+    /// Escaped CommonMark/GFM Markdown (with Posto surface/block markers in rich mode).
+    pub markdown: String,
+    /// True when a remote resource reference was dropped.
+    pub had_remote: bool,
+}
+
 const TAGS: &[&str] = &[
     "img",
     "table",
@@ -68,6 +77,13 @@ const TAGS: &[&str] = &[
     "del",
     "s",
     "input",
+    "small",
+    "footer",
+    "section",
+    "article",
+    "header",
+    "main",
+    "address",
 ];
 
 const GENERIC_ATTRIBUTES: &[&str] = &[
@@ -87,6 +103,8 @@ const GENERIC_ATTRIBUTES: &[&str] = &[
     "title",
     "alt",
     "dir",
+    "role",
+    "hidden",
 ];
 
 /// Attributes that load a resource when the browser renders them.
@@ -188,6 +206,89 @@ pub fn reader(html: &str, allow_remote: bool) -> Sanitised {
             .into_iter()
             .collect(),
     )
+}
+
+/// Sanitises `html` in one pass and renders it as structured Markdown for normal mail view.
+pub fn render_mail(html: &str, allow_remote: bool) -> RenderedMail {
+    render_with_mode(html, allow_remote, crate::mail_doc::MailRenderMode::Rich)
+}
+
+/// Sanitises `html` in one pass and renders it as flat Markdown for Reader Mode.
+pub fn render_reader(html: &str, allow_remote: bool) -> RenderedMail {
+    render_with_mode(html, allow_remote, crate::mail_doc::MailRenderMode::Reader)
+}
+
+fn render_with_mode(
+    html: &str,
+    allow_remote: bool,
+    mode: crate::mail_doc::MailRenderMode,
+) -> RenderedMail {
+    let sanitised = sanitize(html, allow_remote);
+    let prepared = preserve_pre_leading_newlines(&sanitised.html);
+    let markdown = crate::mail_doc::to_markdown(&prepared, mode);
+    RenderedMail {
+        markdown,
+        had_remote: sanitised.had_remote,
+    }
+}
+
+/// Preserves any leading newline inside `<pre>` that survived ammonia's
+/// first HTML5 parse so the second `html5ever` parse in `mail_doc` does not
+/// consume it a second time.
+fn preserve_pre_leading_newlines(html: &str) -> String {
+    let bytes = html.as_bytes();
+    if !bytes.contains(&b'<') {
+        return html.to_string();
+    }
+
+    let mut out = String::with_capacity(html.len() + 8);
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let Some(rel_lt) = html[i..].find('<') else {
+            out.push_str(&html[i..]);
+            break;
+        };
+        let lt = i + rel_lt;
+        out.push_str(&html[i..lt]);
+
+        let rest = &bytes[lt..];
+        let is_pre_open = rest.len() >= 5
+            && rest[1..4].eq_ignore_ascii_case(b"pre")
+            && (rest[4] == b'>' || rest[4].is_ascii_whitespace());
+
+        if !is_pre_open {
+            out.push('<');
+            i = lt + 1;
+            continue;
+        }
+
+        // Scan to the closing `>` of the `<pre ...>` open tag, respecting quotes.
+        let mut j = lt + 4;
+        let mut quote: Option<u8> = None;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' {
+                j += 1;
+                break;
+            }
+            j += 1;
+        }
+
+        out.push_str(&html[lt..j]);
+        if j < bytes.len() && bytes[j] == b'\n' {
+            out.push('\n');
+        }
+        i = j;
+    }
+
+    out
 }
 
 /// True when a tag in `html` has a resource attribute whose value is not
@@ -663,5 +764,93 @@ mod tests {
 
         assert!(!reader("", false).had_remote);
         assert!(!reader("   ", false).had_remote);
+    }
+
+    #[test]
+    fn render_mail_single_pass_and_had_remote_contract() {
+        let remote_img = r#"<p>Hi</p><img src="https://x.example/pic.png" width="400">"#;
+        let (res, cleans) = count_cleans_on_thread(|| render_mail(remote_img, false));
+        assert_eq!(cleans, 1, "render_mail must run a single ammonia pass");
+        assert!(res.had_remote);
+        assert_eq!(res.markdown, "Hi");
+
+        let (reader_res, reader_cleans) =
+            count_cleans_on_thread(|| render_reader(remote_img, false));
+        assert_eq!(
+            reader_cleans, 1,
+            "render_reader must run a single ammonia pass"
+        );
+        assert!(reader_res.had_remote);
+        assert_eq!(reader_res.markdown, "Hi");
+
+        // Hidden-only remote image, tracking-only remote image, and remote CSS url(...)
+        // all report had_remote == true when blocked and false when allowed.
+        for snippet in [
+            r#"<div style="display:none"><img src="https://x.example/h.png" width="400"></div><p>Body</p>"#,
+            r#"<img src="https://x.example/t.gif" width="1" height="1"><p>Body</p>"#,
+            r#"<p style="background:url(https://x.example/bg.png)">Body</p>"#,
+        ] {
+            let blocked = render_mail(snippet, false);
+            assert!(blocked.had_remote, "{snippet} must set had_remote");
+            assert_eq!(blocked.markdown, "Body");
+
+            let allowed = render_mail(snippet, true);
+            assert!(
+                !allowed.had_remote,
+                "{snippet} must clear had_remote when allowed"
+            );
+        }
+
+        // Local rejected data:image/svg+xml sets had_remote == false and drops the image.
+        let svg = r#"<p>Safe</p><img src="data:image/svg+xml;base64,PHN2Zy8+" width="400">"#;
+        let svg_res = render_mail(svg, false);
+        assert!(!svg_res.had_remote);
+        assert_eq!(svg_res.markdown, "Safe");
+    }
+
+    #[test]
+    fn render_mail_three_input_contract_and_reader_parity() {
+        assert_eq!(
+            render_mail("", false),
+            RenderedMail {
+                markdown: String::new(),
+                had_remote: false,
+            }
+        );
+        assert_eq!(
+            render_reader("", false),
+            RenderedMail {
+                markdown: String::new(),
+                had_remote: false,
+            }
+        );
+        assert_eq!(
+            render_mail("   \n\t  ", false),
+            RenderedMail {
+                markdown: String::new(),
+                had_remote: false,
+            }
+        );
+        assert_eq!(
+            render_reader("   \n\t  ", false),
+            RenderedMail {
+                markdown: String::new(),
+                had_remote: false,
+            }
+        );
+        assert_eq!(
+            render_mail("<p>Hello</p><p>Hello</p>", false).markdown,
+            "Hello\n\nHello"
+        );
+        assert_eq!(
+            render_reader("<p>Hello</p><p>Hello</p>", false).markdown,
+            "Hello\n\nHello"
+        );
+        assert_eq!(render_mail("<hr>", false).markdown, "");
+        assert_eq!(render_mail("<hr><hr>", false).markdown, "");
+        assert_eq!(
+            render_mail("<p>A</p><hr><hr><p>B</p>", false).markdown,
+            "A\n\n---\n\nB"
+        );
     }
 }

@@ -6534,6 +6534,7 @@ dependencies = [
  "fd-lock",
  "futures-util",
  "html2text",
+ "html5ever 0.40.1",
  "mail-builder",
  "mail-parser",
  "notify",

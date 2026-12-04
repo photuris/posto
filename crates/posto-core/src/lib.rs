@@ -10,6 +10,7 @@ pub mod fixtures;
 pub mod gmail;
 pub mod html;
 pub mod jmap;
+pub mod mail_doc;
 pub mod proton;
 pub mod provider;
 pub mod shortcuts;
