@@ -1185,7 +1185,16 @@ fn unread_filter_past_first_page_focused_search_and_sync_indicator(cx: &mut Test
 
         (server, client)
     });
+    struct ReleaseOnDrop(Arc<AtomicBool>);
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
     let _keep_server_alive = server;
+    let _release_on_drop = ReleaseOnDrop(Arc::clone(&release));
 
     let lock_dir = tempfile::tempdir().unwrap();
     let mut sync_cfg = Config::default();

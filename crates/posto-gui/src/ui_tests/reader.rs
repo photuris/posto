@@ -22,8 +22,8 @@ use gpui_kit::http_client::{AsyncBody, HttpClient as _, Method, Request};
 use gpui_kit::http_client::{Response, Url};
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, ElementId, Entity, MouseButton, SharedString, TestAppContext,
-    point, px, size,
+    AnyWindowHandle, AppContext as _, ElementId, Entity, Keystroke, MouseButton, SharedString,
+    TestAppContext, point, px, size,
 };
 use posto_core::config::Config;
 use posto_core::shortcuts::{Action, Keymap};
@@ -1366,16 +1366,20 @@ fn reader_scroll_reset_keyboard_scroll_and_applied_badge(cx: &mut TestAppContext
     );
 
     // Extra PageDown at bottom stays clamped at exact -max_scroll immediately
-    // (before any layout re-clamp on the next frame).
+    // inside the same window update, before any render/layout re-clamp.
     cx.update_window(window, |_, window, cx| {
-        window.press("pagedown", cx);
+        let keystroke = Keystroke::parse("pagedown").unwrap();
+        assert!(
+            window.dispatch_keystroke(keystroke, cx),
+            "PageDown keystroke must be handled by ReaderBody"
+        );
+        assert_eq!(
+            reader.read(cx).body_scroll().offset().y,
+            -max_scroll,
+            "extra PageDown at bottom must clamp inside scroll_page without overshooting"
+        );
     })
     .unwrap();
-    assert_eq!(
-        scroll_metrics(cx).0,
-        -max_scroll,
-        "extra PageDown at bottom must clamp inside scroll_page without overshooting"
-    );
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
     })
@@ -1707,12 +1711,13 @@ fn context_menu_handles_single_mixed_and_short_viewport(cx: &mut TestAppContext)
     let store = ui.store.clone();
     let (window, state) = setup(ui, cx);
 
+    cx.simulate_window_resize(window, size(px(900.0), px(420.0)));
+    cx.run_until_parked();
     cx.update_window(window, |_, window, cx| {
-        window.resize(size(px(900.0), px(420.0)));
         window.render_frame(cx);
+        assert_eq!(window.viewport_size(), size(px(900.0), px(420.0)));
     })
     .unwrap();
-    cx.run_until_parked();
 
     let right_click_row = |cx: &mut TestAppContext, key: &str| {
         let row_id = ElementId::from((ElementId::from("row"), SharedString::from(key.to_string())));
