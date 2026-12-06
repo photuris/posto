@@ -1,6 +1,6 @@
 //! Mirrors the server's mailboxes and email summaries into the local store.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -154,24 +154,58 @@ async fn sync_one(
 
     store.set_account_state(account, "account_id", server_id)?;
     store.set_account_state(account, "provider", conn.provider_name())?;
-    conn.sync_mailboxes(store, account).await?;
+
+    let initial_cursor = get_state(store, account, "email_state")?;
+    let prior_mailbox_ids: HashSet<String> = store
+        .mailboxes(account)?
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
 
     let mut report = SyncReport::default();
+    let mut mailboxes_changed = false;
 
-    if get_state(store, account, "email_state")?.is_some() {
-        sync_emails_delta(cfg, store, account, conn, &mut report).await?;
+    let (identities, masked) = if let Some(since) = initial_cursor {
+        let (mailboxes_res, first_delta_res, identities, masked) = tokio::join!(
+            conn.sync_mailboxes(store, account),
+            conn.delta(account, &since),
+            conn.identities(),
+            conn.masked_emails(),
+        );
+        mailboxes_res?;
+        mailboxes_changed =
+            apply_delta_loop(cfg, store, account, conn, first_delta_res?, &mut report).await?;
+        (identities, masked)
     } else {
-        sync_emails_initial(cfg, store, account, conn, &mut report).await?;
-    }
+        let (mailboxes_res, initial_res, identities, masked) = tokio::join!(
+            conn.sync_mailboxes(store, account),
+            conn.initial(account, cfg.sync.initial_limit as usize),
+            conn.identities(),
+            conn.masked_emails(),
+        );
+        mailboxes_res?;
+        let (emails, s0) = initial_res?;
+        apply_initial(store, account, &emails, &s0, &mut report)?;
+        (identities, masked)
+    };
 
+    let current_mailboxes = store.mailboxes(account)?;
     if conn.local_counts() {
-        store.recount_mailboxes(account)?;
+        let current_mailbox_ids: HashSet<String> =
+            current_mailboxes.iter().map(|m| m.id.clone()).collect();
+        if report.initial
+            || report.emails_added > 0
+            || report.emails_updated > 0
+            || report.emails_removed > 0
+            || mailboxes_changed
+            || current_mailbox_ids != prior_mailbox_ids
+        {
+            store.recount_mailboxes(account)?;
+        }
     }
 
     report.account_id = account.to_string();
-    report.mailboxes = store.mailboxes(account)?.len();
-
-    let (identities, masked) = tokio::join!(conn.identities(), conn.masked_emails());
+    report.mailboxes = current_mailboxes.len();
 
     match identities {
         Ok(identities) => {
@@ -263,21 +297,27 @@ fn newly_in_inbox(store: &Store, account: &str, emails: &[EmailSummary]) -> Resu
     Ok(added)
 }
 
-/// Applies delta pages after the stored cursor until the server reports no
+/// Applies `first` and any subsequent delta pages until the server reports no
 /// more; a cursor the server cannot continue from restarts as an initial sync.
-async fn sync_emails_delta(
+/// Returns whether any delta page reported `mailboxes_changed`.
+async fn apply_delta_loop(
     cfg: &Config,
     store: &Store,
     account: &str,
     conn: &Connection,
+    first: Delta,
     report: &mut SyncReport,
-) -> Result<()> {
-    let Some(mut since) = get_state(store, account, "email_state")? else {
-        return Ok(());
-    };
+) -> Result<bool> {
+    let mut next = Some(first);
+    let mut since = String::new();
+    let mut mailboxes_changed = false;
 
     loop {
-        let page = match conn.delta(account, &since).await? {
+        let delta = match next.take() {
+            Some(d) => d,
+            None => conn.delta(account, &since).await?,
+        };
+        let page = match delta {
             Delta::Page(page) => page,
             Delta::Resync => {
                 tracing::debug!("email state expired; full resync");
@@ -285,7 +325,8 @@ async fn sync_emails_delta(
                 store.set_account_state(account, "email_state", "")?;
                 *report = SyncReport::default();
 
-                return sync_emails_initial(cfg, store, account, conn, report).await;
+                sync_emails_initial(cfg, store, account, conn, report).await?;
+                return Ok(mailboxes_changed);
             }
         };
         let (added, updated) = count_known(store, &page.emails)?;
@@ -306,15 +347,35 @@ async fn sync_emails_delta(
         report.inbox_added.extend(inbox_added);
 
         if page.mailboxes_changed {
+            mailboxes_changed = true;
             conn.sync_mailboxes(store, account).await?;
         }
 
         if !page.more {
-            return Ok(());
+            return Ok(mailboxes_changed);
         }
 
         since = page.state;
     }
+}
+
+fn apply_initial(
+    store: &Store,
+    account: &str,
+    emails: &[EmailSummary],
+    s0: &str,
+    report: &mut SyncReport,
+) -> Result<()> {
+    report.initial = true;
+
+    let (added, updated) = count_known(store, emails)?;
+
+    store.upsert_emails(emails)?;
+
+    report.emails_added += added;
+    report.emails_updated += updated;
+
+    store.set_account_state(account, "email_state", s0)
 }
 
 async fn sync_emails_initial(
@@ -324,19 +385,11 @@ async fn sync_emails_initial(
     conn: &Connection,
     report: &mut SyncReport,
 ) -> Result<()> {
-    report.initial = true;
-
     let (emails, s0) = conn
         .initial(account, cfg.sync.initial_limit as usize)
         .await?;
-    let (added, updated) = count_known(store, &emails)?;
 
-    store.upsert_emails(&emails)?;
-
-    report.emails_added += added;
-    report.emails_updated += updated;
-
-    store.set_account_state(account, "email_state", &s0)
+    apply_initial(store, account, &emails, &s0, report)
 }
 
 #[cfg(test)]

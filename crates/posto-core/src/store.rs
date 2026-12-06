@@ -325,6 +325,24 @@ pub struct SenderTray {
     pub streak: u32,
 }
 
+/// Cached sending identities and masked emails keyed by local account slug.
+pub type IdentitiesAndMasked = (
+    HashMap<String, Vec<Identity>>,
+    HashMap<String, Vec<MaskedEmail>>,
+);
+
+/// Atomic sidebar read snapshot across a set of accounts.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SidebarSnapshot {
+    /// Mailboxes of each deduplicated account in first-seen `accounts` order,
+    /// each account ordered by [`MAILBOX_ORDER`].
+    pub mailboxes: Vec<Mailbox>,
+    /// Unsure email count per account.
+    pub unsure: HashMap<String, usize>,
+    /// Triage email count per account.
+    pub triage: HashMap<String, usize>,
+}
+
 /// Parameters of [`Store::list_emails`].
 #[derive(Clone, Debug, Default)]
 pub struct ListQuery {
@@ -562,6 +580,44 @@ const MAILBOX_ORDER: &str = "CASE WHEN role IS NULL THEN 7 ELSE \
      WHEN 'archive' THEN 3 WHEN 'junk' THEN 4 WHEN 'trash' THEN 5 ELSE 6 END \
      END, sort_order, name";
 
+/// Loads mailboxes of `account` on `conn` in [`MAILBOX_ORDER`].
+fn mailboxes_on(conn: &Connection, account: &str) -> Result<Vec<Mailbox>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {MAILBOX_COLS} FROM mailboxes WHERE account_id = ?1 \
+         ORDER BY {MAILBOX_ORDER}"
+    ))?;
+    let rows = stmt.query_map([account], mailbox_from_row)?;
+
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Finds a top-level mailbox in `mailboxes` matching `wanted_lower` (already
+/// lower-cased), tie-breaking by `(sort_order, id)`.
+fn find_top_level_mailbox<'a>(mailboxes: &'a [Mailbox], wanted_lower: &str) -> Option<&'a Mailbox> {
+    mailboxes
+        .iter()
+        .filter(|m| m.parent_id.is_none() && m.name.to_lowercase() == wanted_lower)
+        .min_by(|a, b| (a.sort_order, &a.id).cmp(&(b.sort_order, &b.id)))
+}
+
+/// Shared `FROM ... WHERE ...` clause for unsure email queries and counts.
+fn unsure_where_sql(unread_only: bool) -> String {
+    let unread = if unread_only {
+        format!(" AND {UNREAD_SQL}")
+    } else {
+        String::new()
+    };
+
+    format!(
+        "FROM emails e \
+         JOIN classified c ON c.account_id = e.account_id AND c.email_id = e.id \
+         WHERE e.account_id = ?1 AND c.unsure = 1 AND c.corrected_tray IS NULL{unread} \
+         AND (c.applied = 0 OR EXISTS (SELECT 1 FROM email_mailboxes em \
+             WHERE em.account_id = e.account_id AND em.email_id = e.id \
+             AND em.mailbox_id = ?2))"
+    )
+}
+
 /// Replaces the `email_mailboxes` rows of one email.
 fn write_email_mailboxes(
     conn: &Connection,
@@ -767,8 +823,8 @@ fn enqueue(conn: &Connection, account: &str, ids: &[String]) -> rusqlite::Result
     Ok(())
 }
 
-/// Builds the SQL query for [`Store::triage_email_ids_with`].
-fn triage_email_ids_sql(unread_only: bool) -> String {
+/// Shared `FROM ... WHERE ...` clause for triage email queries and counts.
+fn triage_where_sql(unread_only: bool) -> String {
     // `alias` is in a mailbox of its own account with one of `roles`.
     let in_role = |alias: &str, roles: &str| {
         format!(
@@ -794,7 +850,7 @@ fn triage_email_ids_sql(unread_only: bool) -> String {
     };
 
     format!(
-        "SELECT e.id FROM emails e WHERE e.account_id = ?1 \
+        "FROM emails e WHERE e.account_id = ?1 \
          AND {inbox} AND NOT {junked} AND NOT {draft}{unread} \
          AND ({flagged} OR (NOT {answered} \
            AND NOT (e.thread_id <> '' AND EXISTS (SELECT 1 FROM emails r \
@@ -803,8 +859,15 @@ fn triage_email_ids_sql(unread_only: bool) -> String {
            AND EXISTS (SELECT 1 FROM classified c \
              WHERE c.account_id = e.account_id AND c.email_id = e.id \
              AND (COALESCE(c.corrected_tray, c.tray) = 'needs_reply' \
-               OR (c.corrected_tray IS NULL AND c.tray <> 'spam' AND c.action >= ?2))))) \
-         ORDER BY e.received_at, e.id"
+               OR (c.corrected_tray IS NULL AND c.tray <> 'spam' AND c.action >= ?2)))))"
+    )
+}
+
+/// Builds the SQL query for [`Store::triage_email_ids_with`].
+fn triage_email_ids_sql(unread_only: bool) -> String {
+    format!(
+        "SELECT e.id {} ORDER BY e.received_at, e.id",
+        triage_where_sql(unread_only)
     )
 }
 
@@ -996,6 +1059,7 @@ impl Store {
 
         conn.execute_batch("PRAGMA journal_mode=WAL;")?;
         init(&conn)?;
+        conn.execute_batch("PRAGMA mmap_size=67108864;")?;
 
         let rc = Connection::open_with_flags(
             path,
@@ -1005,7 +1069,8 @@ impl Store {
         rc.execute_batch(
             "PRAGMA busy_timeout=5000;
              PRAGMA temp_store=MEMORY;
-             PRAGMA cache_size=-16000;",
+             PRAGMA cache_size=-16000;
+             PRAGMA mmap_size=67108864;",
         )?;
 
         Ok(Store {
@@ -1035,6 +1100,12 @@ impl Store {
         let conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.execute_batch(
+            "PRAGMA busy_timeout=5000;
+             PRAGMA cache_size=-16000;
+             PRAGMA temp_store=MEMORY;
+             PRAGMA mmap_size=67108864;",
         )?;
         let store = Store {
             conn: Mutex::new(conn),
@@ -1254,6 +1325,120 @@ impl Store {
         }
     }
 
+    /// Loads cached sending identities and masked emails for each deduplicated
+    /// account in one deferred read transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure or when any cached payload is
+    /// corrupt.
+    pub fn identities_and_masked_for(&self, accounts: &[String]) -> Result<IdentitiesAndMasked> {
+        let mut seen = HashSet::with_capacity(accounts.len());
+        let unique: Vec<&str> = accounts
+            .iter()
+            .map(String::as_str)
+            .filter(|a| seen.insert(*a))
+            .collect();
+
+        if unique.is_empty() {
+            return Ok((HashMap::new(), HashMap::new()));
+        }
+
+        let mut conn = self.read_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let mut identities = HashMap::with_capacity(unique.len());
+        let mut masked = HashMap::with_capacity(unique.len());
+
+        {
+            let mut stmt = tx.prepare_cached("SELECT value FROM sync_state WHERE key = ?1")?;
+
+            for account in unique {
+                let id_val: Option<String> = stmt
+                    .query_row([format!("{account}/identities")], |r| r.get(0))
+                    .optional()?;
+                let id_list = match id_val {
+                    Some(json) => serde_json::from_str(&json)
+                        .map_err(|_| Error::Other("corrupt identity cache".into()))?,
+                    None => Vec::new(),
+                };
+
+                let masked_val: Option<String> = stmt
+                    .query_row([format!("{account}/masked_emails")], |r| r.get(0))
+                    .optional()?;
+                let masked_list = match masked_val {
+                    Some(json) => serde_json::from_str(&json)
+                        .map_err(|_| Error::Other("corrupt masked email cache".into()))?,
+                    None => Vec::new(),
+                };
+
+                identities.insert(account.to_string(), id_list);
+                masked.insert(account.to_string(), masked_list);
+            }
+        }
+
+        tx.commit()?;
+
+        Ok((identities, masked))
+    }
+
+    /// Reads mailboxes, unsure counts, and triage counts for every deduplicated
+    /// account in one consistent WAL deferred read transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub fn sidebar_snapshot(
+        &self,
+        accounts: &[String],
+        unsure_mailbox: &str,
+    ) -> Result<SidebarSnapshot> {
+        let mut seen = HashSet::with_capacity(accounts.len());
+        let unique: Vec<&str> = accounts
+            .iter()
+            .map(String::as_str)
+            .filter(|a| seen.insert(*a))
+            .collect();
+
+        if unique.is_empty() {
+            return Ok(SidebarSnapshot::default());
+        }
+
+        let wanted_unsure = unsure_mailbox.to_lowercase();
+        let unsure_sql = format!("SELECT COUNT(*) {}", unsure_where_sql(false));
+        let triage_sql = format!("SELECT COUNT(*) {}", triage_where_sql(false));
+        let mut conn = self.read_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let mut snapshot = SidebarSnapshot {
+            mailboxes: Vec::new(),
+            unsure: HashMap::with_capacity(unique.len()),
+            triage: HashMap::with_capacity(unique.len()),
+        };
+
+        for account in unique {
+            let account_mailboxes = mailboxes_on(&tx, account)?;
+            let unsure_label =
+                find_top_level_mailbox(&account_mailboxes, &wanted_unsure).map(|m| m.id.as_str());
+            let unsure_count: i64 = tx
+                .prepare_cached(&unsure_sql)?
+                .query_row(params![account, unsure_label], |r| r.get(0))?;
+            let triage_count: i64 = tx
+                .prepare_cached(&triage_sql)?
+                .query_row(params![account, crate::classify::ACTION_AT], |r| r.get(0))?;
+
+            snapshot
+                .unsure
+                .insert(account.to_string(), unsure_count as usize);
+            snapshot
+                .triage
+                .insert(account.to_string(), triage_count as usize);
+            snapshot.mailboxes.extend(account_mailboxes);
+        }
+
+        tx.commit()?;
+
+        Ok(snapshot)
+    }
+
     /// Inserts or updates mailboxes (each carries its own account).
     ///
     /// # Errors
@@ -1318,13 +1503,8 @@ impl Store {
     /// Returns an error on database failure.
     pub fn mailboxes(&self, account: &str) -> Result<Vec<Mailbox>> {
         let conn = self.read_conn();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {MAILBOX_COLS} FROM mailboxes WHERE account_id = ?1 \
-             ORDER BY {MAILBOX_ORDER}"
-        ))?;
-        let rows = stmt.query_map([account], mailbox_from_row)?;
 
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        mailboxes_on(&conn, account)
     }
 
     /// Finds the mailbox of `account` with the given role.
@@ -1846,21 +2026,12 @@ impl Store {
         let label = self
             .top_level_mailbox_by_name(account, unsure_mailbox)?
             .map(|m| m.id);
-        let unread = if unread_only {
-            format!(" AND {UNREAD_SQL}")
-        } else {
-            String::new()
-        };
+        let sql = format!(
+            "SELECT e.id {} ORDER BY e.received_at DESC, e.id",
+            unsure_where_sql(unread_only)
+        );
         let conn = self.read_conn();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT e.id FROM emails e \
-             JOIN classified c ON c.account_id = e.account_id AND c.email_id = e.id \
-             WHERE e.account_id = ?1 AND c.unsure = 1 AND c.corrected_tray IS NULL{unread} \
-             AND (c.applied = 0 OR EXISTS (SELECT 1 FROM email_mailboxes em \
-                 WHERE em.account_id = e.account_id AND em.email_id = e.id \
-                 AND em.mailbox_id = ?2)) \
-             ORDER BY e.received_at DESC, e.id"
-        ))?;
+        let mut stmt = conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(params![account, label], |r| r.get(0))?;
 
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -2453,20 +2624,48 @@ impl Store {
         members: &[(String, String)],
         q: &ListQuery,
     ) -> Result<Vec<EmailSummary>> {
+        if members.is_empty() {
+            return Ok(Vec::new());
+        }
+
         let limit = if q.limit == 0 { DEFAULT_LIMIT } else { q.limit };
+        let member_limit = limit.saturating_add(q.offset);
+        let mut seen_members = HashSet::with_capacity(members.len());
+        let unique_members: Vec<(&str, &str)> = members
+            .iter()
+            .map(|(a, m)| (a.as_str(), m.as_str()))
+            .filter(|pair| seen_members.insert(*pair))
+            .collect();
+        let role_sql = list_emails_sql(true, Some(true), false, q.unread_only);
+        let label_sql = list_emails_sql(true, Some(false), false, q.unread_only);
         let mut rows: Vec<EmailSummary> = Vec::new();
 
-        for (account, mailbox_id) in members {
-            rows.extend(self.list_emails(
-                Some(account),
-                &ListQuery {
-                    mailbox_id: Some(mailbox_id.clone()),
-                    role: None,
-                    limit: limit.saturating_add(q.offset),
-                    offset: 0,
-                    unread_only: q.unread_only,
-                },
-            )?);
+        {
+            let mut conn = self.read_conn();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+
+            for (account, mailbox_id) in unique_members {
+                let has_role: bool = tx
+                    .prepare_cached(
+                        "SELECT role IS NOT NULL FROM mailboxes \
+                         WHERE account_id = ?1 AND id = ?2",
+                    )?
+                    .query_row([account, mailbox_id], |r| r.get(0))
+                    .optional()?
+                    .unwrap_or(false);
+                let sql = if has_role { &role_sql } else { &label_sql };
+                let mut stmt = tx.prepare_cached(sql)?;
+                let mapped = stmt.query_map(
+                    params![account, mailbox_id, member_limit, 0u32],
+                    email_from_row,
+                )?;
+
+                for row in mapped {
+                    rows.push(row?);
+                }
+            }
+
+            tx.commit()?;
         }
 
         rows.sort_by(|a, b| {
@@ -5201,6 +5400,413 @@ mod tests {
                 tray: "receipts".into(),
                 streak: 2,
             }]
+        );
+    }
+
+    #[test]
+    fn sidebar_snapshot_matches_individual_queries_and_edge_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sidebar.db")).unwrap();
+
+        let mb = |account: &str,
+                  id: &str,
+                  name: &str,
+                  role: Option<&str>,
+                  parent_id: Option<&str>,
+                  sort_order: i64| Mailbox {
+            account_id: account.into(),
+            id: id.into(),
+            name: name.into(),
+            role: role.map(String::from),
+            parent_id: parent_id.map(String::from),
+            sort_order,
+            total: 1,
+            unread: 1,
+        };
+
+        store
+            .upsert_mailboxes(&[
+                // Account "a": reversed role/sort priorities, name/id ties, nested & duplicate Unsure.
+                mb("a", "a-in", "Inbox", Some("inbox"), None, 10),
+                mb("a", "a-tr", "Trash", Some("trash"), None, 20),
+                mb("a", "a-alpha", "Alpha", None, None, 0),
+                mb("a", "z", "Beta", None, None, 5),
+                mb("a", "a", "Gamma", None, None, 5),
+                mb("a", "a-parent", "Folder", None, None, 1),
+                mb("a", "u-nested", "unsure", None, Some("a-parent"), 0),
+                mb("a", "u-late", "UNSURE", None, None, 5),
+                mb("a", "u-early", "unsure", None, None, 2),
+                // Account "b": inbox + top-level Unsure.
+                mb("b", "b-in", "Inbox", Some("inbox"), None, 0),
+                mb("b", "b-u", "Unsure", None, None, 1),
+                // Excluded account "c".
+                mb("c", "c-in", "Inbox", Some("inbox"), None, 0),
+                mb("c", "c-u", "Unsure", None, None, 1),
+            ])
+            .unwrap();
+
+        let mut a_flagged = email_in("a", "a1", "2026-10-01T10:00:00Z", "flag", &["a-in"]);
+        a_flagged.keywords = vec!["$flagged".into()];
+
+        let a_owed = email_in("a", "a2", "2026-10-01T11:00:00Z", "owed", &["a-in"]);
+
+        let mut a_answered = email_in("a", "a3", "2026-10-01T12:00:00Z", "ans", &["a-in"]);
+        a_answered.keywords = vec!["$answered".into()];
+
+        let a_unsure_applied = email_in(
+            "a",
+            "a4",
+            "2026-10-01T13:00:00Z",
+            "u-app",
+            &["a-in", "u-early"],
+        );
+        let a_unsure_wrong_box = email_in(
+            "a",
+            "a5",
+            "2026-10-01T14:00:00Z",
+            "u-wrong",
+            &["a-in", "u-nested", "u-late"],
+        );
+        let a_unsure_unapplied = email_in("a", "a6", "2026-10-01T15:00:00Z", "u-unapp", &["a-in"]);
+        let a_unsure_corrected = email_in(
+            "a",
+            "a7",
+            "2026-10-01T16:00:00Z",
+            "u-corr",
+            &["a-in", "u-early"],
+        );
+
+        let mut b_flagged = email_in("b", "b1", "2026-10-01T10:00:00Z", "bf", &["b-in", "b-u"]);
+        b_flagged.keywords = vec!["$flagged".into()];
+
+        let mut c_flagged = email_in("c", "c1", "2026-10-01T10:00:00Z", "cf", &["c-in", "c-u"]);
+        c_flagged.keywords = vec!["$flagged".into()];
+
+        store
+            .upsert_emails(&[
+                a_flagged,
+                a_owed,
+                a_answered,
+                a_unsure_applied,
+                a_unsure_wrong_box,
+                a_unsure_unapplied,
+                a_unsure_corrected,
+                b_flagged,
+                c_flagged,
+            ])
+            .unwrap();
+
+        let cls = |account: &str,
+                   id: &str,
+                   tray: &str,
+                   unsure: bool,
+                   applied: bool,
+                   corr: Option<&str>| {
+            Classified {
+                account_id: account.into(),
+                email_id: id.into(),
+                tray: tray.into(),
+                probs: BTreeMap::new(),
+                urgency: 2,
+                personal: 0.5,
+                action: 0.0,
+                unsure,
+                model: "jev-test".into(),
+                input_tokens: 10,
+                classified_at: "2026-10-01T16:00:00Z".into(),
+                corrected_tray: corr.map(String::from),
+                applied,
+                apply_error: None,
+            }
+        };
+
+        for row in [
+            cls("a", "a2", "needs_reply", false, true, None),
+            cls("a", "a3", "needs_reply", false, true, None),
+            cls("a", "a4", "receipts", true, true, None),
+            cls("a", "a5", "receipts", true, true, None),
+            cls("a", "a6", "receipts", true, false, None),
+            cls("a", "a7", "receipts", true, true, Some("receipts")),
+            cls("b", "b1", "receipts", true, true, None),
+            cls("c", "c1", "receipts", true, true, None),
+        ] {
+            store.put_classification(&row).unwrap();
+        }
+
+        let accounts = vec!["a".to_string(), "b".to_string()];
+        let snap = store.sidebar_snapshot(&accounts, "Unsure").unwrap();
+
+        let mut expected_mailboxes = store.mailboxes("a").unwrap();
+        expected_mailboxes.extend(store.mailboxes("b").unwrap());
+        assert_eq!(snap.mailboxes, expected_mailboxes);
+        assert!(snap.mailboxes.iter().all(|m| m.account_id != "c"));
+
+        // Verify MAILBOX_ORDER placed role mailboxes ahead of lower sort_order role-less ones
+        // and broke equal sort_order ties by name ("Beta" before "Gamma" despite id "z" > "a").
+        let a_ids: Vec<&str> = snap
+            .mailboxes
+            .iter()
+            .filter(|m| m.account_id == "a")
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(
+            a_ids,
+            [
+                "a-in", "a-tr", "a-alpha", "u-nested", "a-parent", "u-early", "z", "a", "u-late"
+            ]
+        );
+
+        let a_unsure = store.unsure_email_ids("a", "Unsure").unwrap().len();
+        let b_unsure = store.unsure_email_ids("b", "Unsure").unwrap().len();
+        let a_triage = store.triage_email_ids("a").unwrap().len();
+        let b_triage = store.triage_email_ids("b").unwrap().len();
+        assert_eq!(a_unsure, 2, "a4 (applied in u-early) + a6 (unapplied)");
+        assert_eq!(b_unsure, 1);
+        assert_eq!(a_triage, 2, "a1 (flagged) + a2 (needs_reply unanswered)");
+        assert_eq!(b_triage, 1);
+        assert_eq!(
+            snap.unsure,
+            HashMap::from([("a".into(), a_unsure), ("b".into(), b_unsure)])
+        );
+        assert_eq!(
+            snap.triage,
+            HashMap::from([("a".into(), a_triage), ("b".into(), b_triage)])
+        );
+        assert!(!snap.unsure.contains_key("c"));
+        assert!(!snap.triage.contains_key("c"));
+
+        // Edge 1: empty accounts.
+        let empty = store.sidebar_snapshot(&[], "Unsure").unwrap();
+        assert!(empty.mailboxes.is_empty());
+        assert!(empty.unsure.is_empty());
+        assert!(empty.triage.is_empty());
+
+        // Edge 2: nonexistent literal whitespace account.
+        let ws_acc = store.sidebar_snapshot(&["   ".into()], "Unsure").unwrap();
+        assert!(ws_acc.mailboxes.is_empty());
+        assert_eq!(ws_acc.unsure, HashMap::from([("   ".into(), 0)]));
+        assert_eq!(ws_acc.triage, HashMap::from([("   ".into(), 0)]));
+
+        // Edge 3: real account "a" with nonexistent whitespace unsure_mailbox.
+        let ws_mb = store.sidebar_snapshot(&["a".into()], "   ").unwrap();
+        assert_eq!(ws_mb.mailboxes, store.mailboxes("a").unwrap());
+        assert_eq!(ws_mb.triage, HashMap::from([("a".into(), a_triage)]));
+        assert_eq!(
+            ws_mb.unsure,
+            HashMap::from([("a".into(), 1)]),
+            "unapplied unsure row (a6) still counted when no label matches"
+        );
+        assert_eq!(
+            ws_mb.unsure["a"],
+            store.unsure_email_ids("a", "   ").unwrap().len()
+        );
+
+        // Edge 4: duplicated accounts deduplicate preserving first-seen order.
+        let dup = store
+            .sidebar_snapshot(&["a".into(), "a".into()], "Unsure")
+            .unwrap();
+        assert_eq!(dup.mailboxes, store.mailboxes("a").unwrap());
+        assert_eq!(dup.unsure, HashMap::from([("a".into(), a_unsure)]));
+        assert_eq!(dup.triage, HashMap::from([("a".into(), a_triage)]));
+    }
+
+    #[test]
+    fn identities_and_masked_for_handles_multi_account_and_edge_inputs() {
+        let store = Store::open_memory().unwrap();
+        let id = |id: &str, name: &str, email: &str| Identity {
+            id: id.into(),
+            name: name.into(),
+            email: email.into(),
+        };
+
+        let a_ids = vec![
+            id("i1", "Primary", "shared@example.com"),
+            id("i2", "Dual", "dual@x.io"),
+        ];
+        let a_masked = vec![
+            masked("m1", "dual@x.io", "enabled", Some("2026-10-02T00:00:00Z")),
+            masked("m2", "shop@x.io", "disabled", None),
+        ];
+        let b_ids = vec![id("bi1", "Other", "shared@example.com")];
+        let b_masked = vec![masked("bm1", "b@x.io", "enabled", None)];
+        let c_ids = vec![id("ci1", "Hidden", "c@example.com")];
+        let c_masked = vec![masked("cm1", "c@x.io", "enabled", None)];
+
+        store.set_identities("a", &a_ids).unwrap();
+        store.set_masked_emails("a", &a_masked).unwrap();
+        store.set_identities("b", &b_ids).unwrap();
+        store.set_masked_emails("b", &b_masked).unwrap();
+        store.set_identities("c", &c_ids).unwrap();
+        store.set_masked_emails("c", &c_masked).unwrap();
+
+        let (got_ids, got_masked) = store
+            .identities_and_masked_for(&["a".into(), "b".into(), "empty".into()])
+            .unwrap();
+        assert_eq!(
+            got_ids,
+            HashMap::from([
+                ("a".into(), a_ids.clone()),
+                ("b".into(), b_ids.clone()),
+                ("empty".into(), Vec::new()),
+            ])
+        );
+        assert_eq!(
+            got_masked,
+            HashMap::from([
+                ("a".into(), a_masked.clone()),
+                ("b".into(), b_masked.clone()),
+                ("empty".into(), Vec::new()),
+            ])
+        );
+        assert!(!got_ids.contains_key("c"));
+        assert!(!got_masked.contains_key("c"));
+
+        // Edge 1: empty accounts.
+        let (e_ids, e_masked) = store.identities_and_masked_for(&[]).unwrap();
+        assert!(e_ids.is_empty());
+        assert!(e_masked.is_empty());
+
+        // Edge 2: whitespace-only account id.
+        let (ws_ids, ws_masked) = store.identities_and_masked_for(&["   ".into()]).unwrap();
+        assert_eq!(ws_ids, HashMap::from([("   ".into(), Vec::new())]));
+        assert_eq!(ws_masked, HashMap::from([("   ".into(), Vec::new())]));
+
+        // Edge 3: duplicated account id.
+        let (dup_ids, dup_masked) = store
+            .identities_and_masked_for(&["a".into(), "a".into()])
+            .unwrap();
+        assert_eq!(dup_ids, HashMap::from([("a".into(), a_ids)]));
+        assert_eq!(dup_masked, HashMap::from([("a".into(), a_masked)]));
+    }
+
+    #[test]
+    fn list_emails_in_single_lock_matches_ordering_dedup_and_edge_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("list_in.db")).unwrap();
+
+        store
+            .upsert_mailboxes(&[
+                mailbox_of("a", "a-l1", "Label1", None),
+                mailbox_of("a", "a-l2", "Label2", None),
+                mailbox_of("a", "a-trash", "Trash", Some("trash")),
+                mailbox_of("b", "b-l1", "Label1", None),
+                mailbox_of("c", "c-l1", "Label1", None),
+            ])
+            .unwrap();
+
+        let mut e_read = email_in("a", "e2", "2026-10-01T12:00:00Z", "read", &["a-l1", "a-l2"]);
+        e_read.keywords = vec!["$seen".into()];
+        let e_a_tie = email_in("a", "e1", "2026-10-01T11:00:00Z", "a-tie", &["a-l1"]);
+        let e_b_tie = email_in("b", "e1", "2026-10-01T11:00:00Z", "b-tie", &["b-l1"]);
+        let e_trashed = email_in(
+            "a",
+            "e_tr",
+            "2026-10-01T13:00:00Z",
+            "trashed",
+            &["a-l1", "a-trash"],
+        );
+        let e_c = email_in("c", "c1", "2026-10-01T14:00:00Z", "c-only", &["c-l1"]);
+
+        store
+            .upsert_emails(&[e_read, e_a_tie, e_b_tie, e_trashed, e_c])
+            .unwrap();
+
+        let group = members(&[("b", "b-l1"), ("a", "a-l1"), ("a", "a-l2")]);
+        let keys = |rows: Vec<EmailSummary>| -> Vec<(String, String)> {
+            rows.into_iter().map(|e| (e.account_id, e.id)).collect()
+        };
+
+        // Full list: trashed label row hidden, c excluded, e2 deduplicated,
+        // ties ordered (received_at DESC, account_id ASC, id ASC).
+        let all = store
+            .list_emails_in(
+                &group,
+                &ListQuery {
+                    mailbox_id: Some("ignored".into()),
+                    role: Some("ignored".into()),
+                    limit: 0,
+                    offset: 0,
+                    unread_only: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            keys(all),
+            vec![
+                ("a".into(), "e2".into()),
+                ("a".into(), "e1".into()),
+                ("b".into(), "e1".into()),
+            ]
+        );
+
+        // Unread only + offset/limit paging.
+        let unread = store
+            .list_emails_in(
+                &group,
+                &ListQuery {
+                    unread_only: true,
+                    limit: 1,
+                    offset: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(keys(unread), vec![("b".into(), "e1".into())]);
+
+        // Edge 1: empty members.
+        assert!(
+            store
+                .list_emails_in(&[], &ListQuery::default())
+                .unwrap()
+                .is_empty()
+        );
+
+        // Edge 2: whitespace-only member.
+        assert!(
+            store
+                .list_emails_in(&members(&[("   ", "   ")]), &ListQuery::default())
+                .unwrap()
+                .is_empty()
+        );
+
+        // Edge 3: duplicated member.
+        let dup = store
+            .list_emails_in(
+                &members(&[("a", "a-l1"), ("a", "a-l1")]),
+                &ListQuery::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            keys(dup),
+            vec![("a".into(), "e2".into()), ("a".into(), "e1".into())]
+        );
+    }
+
+    #[test]
+    fn open_file_store_enables_mmap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mmap.db");
+        let store = Store::open(&path).unwrap();
+        let ro_store = Store::open_read_only(&path).unwrap();
+
+        let mmap_of = |conn: &Connection| -> i64 {
+            conn.query_row("PRAGMA mmap_size;", [], |r| r.get(0))
+                .unwrap()
+        };
+
+        assert_eq!(SCHEMA_VERSION, 9);
+        assert_eq!(store.state("schema_version").unwrap().as_deref(), Some("9"));
+        assert!(
+            mmap_of(&store.conn()) >= 67_108_864,
+            "write connection must enable mmap_size >= 64 MiB"
+        );
+        assert!(
+            mmap_of(&store.read_conn()) >= 67_108_864,
+            "WAL read connection must enable mmap_size >= 64 MiB"
+        );
+        assert!(
+            mmap_of(&ro_store.conn()) >= 67_108_864,
+            "read-only store connection must enable mmap_size >= 64 MiB"
         );
     }
 }

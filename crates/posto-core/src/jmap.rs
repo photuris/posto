@@ -1,5 +1,8 @@
 //! Minimal JMAP client: session discovery, method calls and blob transfer.
 
+use std::time::Duration;
+
+use futures_util::stream::{self, StreamExt};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::{Response, StatusCode};
 use serde::Deserialize;
@@ -142,7 +145,14 @@ impl Client {
     /// Returns [`Error::Auth`] on 401/403, [`Error::Http`] on other failures
     /// and [`Error::Jmap`] when the session has no mail account.
     pub async fn connect(session_url: &str, token: &str) -> Result<Client> {
-        let http = reqwest::Client::new();
+        let http = reqwest::Client::builder()
+            .tcp_nodelay(true)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(8)
+            .timeout(Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(15))
+            .build()
+            .map_err(transport(token))?;
         let resp = http
             .get(session_url)
             .bearer_auth(token)
@@ -606,30 +616,46 @@ async fn replace_mailboxes(store: &Store, account: &str, client: &Client) -> Res
     store.set_account_state(account, "mailbox_state", &state)
 }
 
-/// Fetches summaries for `ids` in chunks, in request order.
+/// Fetches summaries for `ids` in chunks, up to 4 chunks at a time, in request order.
 async fn fetch_summaries(
     client: &Client,
     account: &str,
     ids: &[String],
 ) -> Result<Vec<EmailSummary>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Index-based owned items: a stream of borrowed slices makes the future not
+    // provably `Send` for every lifetime, which breaks spawned sync tasks.
+    let mut chunks = stream::iter((0..ids.len()).step_by(PAGE))
+        .map(|start| async move {
+            let chunk = &ids[start..(start + PAGE).min(ids.len())];
+            let r = client
+                .call_one(
+                    "Email/get",
+                    json!({
+                        "accountId": client.session().account_id,
+                        "ids": chunk,
+                        "properties": EMAIL_PROPS,
+                    }),
+                )
+                .await?;
+            let list = r["list"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let mut page = Vec::with_capacity(list.len());
+
+            for v in list {
+                page.push(email_from(account, v)?);
+            }
+
+            Ok::<Vec<EmailSummary>, Error>(page)
+        })
+        .buffered(4);
+
     let mut emails = Vec::with_capacity(ids.len());
 
-    for chunk in ids.chunks(PAGE) {
-        let r = client
-            .call_one(
-                "Email/get",
-                json!({
-                    "accountId": client.session().account_id,
-                    "ids": chunk,
-                    "properties": EMAIL_PROPS,
-                }),
-            )
-            .await?;
-        let list = r["list"].as_array().map(Vec::as_slice).unwrap_or_default();
-
-        for v in list {
-            emails.push(email_from(account, v)?);
-        }
+    while let Some(page) = chunks.next().await {
+        emails.extend(page?);
     }
 
     Ok(emails)

@@ -2,11 +2,34 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 thread_local! {
     static CLEAN_CALLS: Cell<usize> = const { Cell::new(0) };
+    static FILTER_DROPPED_REMOTE: Cell<bool> = const { Cell::new(false) };
+}
+
+fn reset_remote_drop() {
+    FILTER_DROPPED_REMOTE.with(|flag| flag.set(false));
+}
+
+struct RemoteDropGuard;
+
+impl RemoteDropGuard {
+    fn begin() -> Self {
+        reset_remote_drop();
+        Self
+    }
+
+    fn dropped(&self) -> bool {
+        FILTER_DROPPED_REMOTE.with(Cell::get)
+    }
+}
+
+impl Drop for RemoteDropGuard {
+    fn drop(&mut self) {
+        reset_remote_drop();
+    }
 }
 
 fn clean_html(builder: &ammonia::Builder<'_>, html: &str) -> String {
@@ -110,19 +133,18 @@ const GENERIC_ATTRIBUTES: &[&str] = &[
 /// Attributes that load a resource when the browser renders them.
 const RESOURCE_ATTRIBUTES: &[&str] = &["src", "srcset", "background", "poster"];
 
-/// Shared single-pass ammonia sanitiser for [`sanitize`] and [`reader`].
-fn clean_with(
-    html: &str,
-    allow_remote: bool,
+/// Generic attributes kept in Reader Mode.
+const READER_ATTRIBUTES: &[&str] = &["colspan", "rowspan", "title", "alt", "dir"];
+
+static SANITIZE_ALLOW_REMOTE: OnceLock<ammonia::Builder<'static>> = OnceLock::new();
+static SANITIZE_BLOCK_REMOTE: OnceLock<ammonia::Builder<'static>> = OnceLock::new();
+static READER_ALLOW_REMOTE: OnceLock<ammonia::Builder<'static>> = OnceLock::new();
+static READER_BLOCK_REMOTE: OnceLock<ammonia::Builder<'static>> = OnceLock::new();
+
+fn base_builder(
     tags: HashSet<&'static str>,
     generic_attributes: HashSet<&'static str>,
-) -> Sanitised {
-    // Ammonia drops disallowed attributes and schemes before the filter below
-    // runs, so look for resource references in the raw input first.
-    let had_remote = Arc::new(AtomicBool::new(!allow_remote && has_remote_resource(html)));
-    let flag = Arc::clone(&had_remote);
-    let keep_style = generic_attributes.contains("style");
-
+) -> ammonia::Builder<'static> {
     let mut builder = ammonia::Builder::default();
     builder
         .tags(tags)
@@ -144,36 +166,97 @@ fn clean_with(
                 .into_iter()
                 .collect(),
         )
-        .link_rel(Some("noopener noreferrer"))
-        .attribute_filter(move |_element, attribute, value| {
-            if allow_remote {
-                return Some(value.into());
-            }
-            if RESOURCE_ATTRIBUTES.contains(&attribute) {
-                if is_local_resource(value) {
-                    return Some(value.into());
-                }
-                flag.store(true, Ordering::Relaxed);
-                return None;
-            }
-            if keep_style && attribute == "style" {
-                let (kept, dropped) = strip_style_urls(value);
-                if dropped {
-                    flag.store(true, Ordering::Relaxed);
-                }
-                return (!kept.is_empty()).then(|| kept.into());
-            }
-            Some(value.into())
-        });
+        .link_rel(Some("noopener noreferrer"));
+    builder
+}
 
+fn sanitize_builder(allow_remote: bool) -> &'static ammonia::Builder<'static> {
+    if allow_remote {
+        SANITIZE_ALLOW_REMOTE.get_or_init(|| {
+            base_builder(
+                TAGS.iter().copied().collect(),
+                GENERIC_ATTRIBUTES.iter().copied().collect(),
+            )
+        })
+    } else {
+        SANITIZE_BLOCK_REMOTE.get_or_init(|| {
+            let mut builder = base_builder(
+                TAGS.iter().copied().collect(),
+                GENERIC_ATTRIBUTES.iter().copied().collect(),
+            );
+            builder.attribute_filter(|_element, attribute, value| {
+                if RESOURCE_ATTRIBUTES.contains(&attribute) {
+                    if is_local_resource(value) {
+                        return Some(value.into());
+                    }
+                    FILTER_DROPPED_REMOTE.with(|flag| flag.set(true));
+                    return None;
+                }
+                if attribute == "style" {
+                    let (kept, dropped) = strip_style_urls(value);
+                    if dropped {
+                        FILTER_DROPPED_REMOTE.with(|flag| flag.set(true));
+                    }
+                    return (!kept.is_empty()).then(|| kept.into());
+                }
+                Some(value.into())
+            });
+            builder
+        })
+    }
+}
+
+fn reader_builder(allow_remote: bool) -> &'static ammonia::Builder<'static> {
+    let reader_tags = || {
+        TAGS.iter()
+            .copied()
+            .filter(|t| !matches!(*t, "font" | "center"))
+            .collect()
+    };
+    let reader_attrs = || READER_ATTRIBUTES.iter().copied().collect();
+
+    if allow_remote {
+        READER_ALLOW_REMOTE.get_or_init(|| base_builder(reader_tags(), reader_attrs()))
+    } else {
+        READER_BLOCK_REMOTE.get_or_init(|| {
+            let mut builder = base_builder(reader_tags(), reader_attrs());
+            builder.attribute_filter(|_element, attribute, value| {
+                if RESOURCE_ATTRIBUTES.contains(&attribute) {
+                    if is_local_resource(value) {
+                        return Some(value.into());
+                    }
+                    FILTER_DROPPED_REMOTE.with(|flag| flag.set(true));
+                    return None;
+                }
+                Some(value.into())
+            });
+            builder
+        })
+    }
+}
+
+/// Shared single-pass ammonia sanitiser for [`sanitize`] and [`reader`].
+fn clean_with(builder: &ammonia::Builder<'static>, html: &str, allow_remote: bool) -> Sanitised {
+    if allow_remote {
+        // `attribute_filter` cannot add attributes, so add the target afterwards.
+        // Text can't contain a literal "<a " (it is escaped), so this only hits tags.
+        let html = clean_html(builder, html).replace("<a ", "<a target=\"_top\" ");
+        return Sanitised {
+            html,
+            had_remote: false,
+        };
+    }
+
+    // Ammonia drops disallowed attributes and schemes before the filter below
+    // runs, so look for resource references in the raw input first.
+    let pre_detected = has_remote_resource(html);
+    let guard = RemoteDropGuard::begin();
     // `attribute_filter` cannot add attributes, so add the target afterwards.
     // Text can't contain a literal "<a " (it is escaped), so this only hits tags.
-    let html = clean_html(&builder, html).replace("<a ", "<a target=\"_top\" ");
+    let html = clean_html(builder, html).replace("<a ", "<a target=\"_top\" ");
+    let had_remote = pre_detected || guard.dropped();
 
-    Sanitised {
-        html,
-        had_remote: had_remote.load(Ordering::Relaxed),
-    }
+    Sanitised { html, had_remote }
 }
 
 /// Removes active content, event handlers and (unless `allow_remote`)
@@ -181,12 +264,7 @@ fn clean_with(
 /// inert (always `disabled`) checkbox `input`s survive so GFM strikethrough
 /// and task lists render.
 pub fn sanitize(html: &str, allow_remote: bool) -> Sanitised {
-    clean_with(
-        html,
-        allow_remote,
-        TAGS.iter().copied().collect(),
-        GENERIC_ATTRIBUTES.iter().copied().collect(),
-    )
+    clean_with(sanitize_builder(allow_remote), html, allow_remote)
 }
 
 /// Reader-mode variant: single-pass sanitisation that strips active content,
@@ -195,17 +273,7 @@ pub fn sanitize(html: &str, allow_remote: bool) -> Sanitised {
 /// the viewer's own stylesheet governs typography while the document
 /// structure (headings, lists, tables, links, images) survives intact.
 pub fn reader(html: &str, allow_remote: bool) -> Sanitised {
-    clean_with(
-        html,
-        allow_remote,
-        TAGS.iter()
-            .copied()
-            .filter(|t| !matches!(*t, "font" | "center"))
-            .collect(),
-        ["colspan", "rowspan", "title", "alt", "dir"]
-            .into_iter()
-            .collect(),
-    )
+    clean_with(reader_builder(allow_remote), html, allow_remote)
 }
 
 /// Sanitises `html` in one pass and renders it as structured Markdown for normal mail view.
@@ -851,6 +919,114 @@ mod tests {
         assert_eq!(
             render_mail("<p>A</p><hr><hr><p>B</p>", false).markdown,
             "A\n\n---\n\nB"
+        );
+    }
+
+    #[test]
+    fn cached_sanitizer_matches_remote_and_reader_modes() {
+        let rich = concat!(
+            r#"<script>alert(1)</script>"#,
+            r#"<font color="red">hi</font>"#,
+            r#"<img src="https://x.test/p.png">"#,
+            r#"<div style="color:blue;background:url(https://x.test/bg.png)">x</div>"#,
+            r#"<a href="https://ok.test">link</a>"#,
+            r#"<input type="checkbox" checked>"#,
+        );
+        let local_only = r#"<p>Clean local text</p><img src="cid:local-img">"#;
+
+        let ((s_block, s_allow, r_block, r_allow, s_clean, r_clean), cleans) =
+            count_cleans_on_thread(|| {
+                let s_block = sanitize(rich, false);
+                let s_clean = sanitize(local_only, false);
+                let s_allow = sanitize(rich, true);
+                let r_block = reader(rich, false);
+                let r_clean = reader(local_only, false);
+                let r_allow = reader(rich, true);
+                (s_block, s_allow, r_block, r_allow, s_clean, r_clean)
+            });
+
+        assert_eq!(cleans, 6, "exact ammonia clean pass count");
+
+        for out in [&s_block, &s_allow, &r_block, &r_allow] {
+            assert!(!out.html.contains("<script"), "{}", out.html);
+            assert!(!out.html.contains("alert(1)"), "{}", out.html);
+            assert!(out.html.contains(r#"<a target="_top" "#), "{}", out.html);
+            assert!(out.html.contains(r#"type="checkbox""#), "{}", out.html);
+            assert!(out.html.contains("disabled"), "{}", out.html);
+        }
+
+        // sanitize retains <font> and style=, stripping remote url(...) when allow_remote=false.
+        assert!(s_block.html.contains("<font"), "{}", s_block.html);
+        assert!(
+            s_block.html.contains("style=\"color:blue\""),
+            "{}",
+            s_block.html
+        );
+        assert!(!s_block.html.contains("url("), "{}", s_block.html);
+        assert!(
+            !s_block.html.contains("https://x.test/p.png"),
+            "{}",
+            s_block.html
+        );
+        assert!(s_block.had_remote);
+
+        assert!(s_allow.html.contains("<font"), "{}", s_allow.html);
+        assert!(s_allow.html.contains("style="), "{}", s_allow.html);
+        assert!(
+            s_allow.html.contains("https://x.test/p.png"),
+            "{}",
+            s_allow.html
+        );
+        assert!(!s_allow.had_remote);
+
+        // reader strips <font> and style= in both modes.
+        assert!(!r_block.html.contains("<font"), "{}", r_block.html);
+        assert!(!r_block.html.contains("style="), "{}", r_block.html);
+        assert!(
+            !r_block.html.contains("https://x.test/p.png"),
+            "{}",
+            r_block.html
+        );
+        assert!(r_block.had_remote);
+
+        assert!(!r_allow.html.contains("<font"), "{}", r_allow.html);
+        assert!(!r_allow.html.contains("style="), "{}", r_allow.html);
+        assert!(
+            r_allow.html.contains("https://x.test/p.png"),
+            "{}",
+            r_allow.html
+        );
+        assert!(!r_allow.had_remote);
+
+        // Subsequent remote-free calls must never inherit a leaked FILTER_DROPPED_REMOTE flag.
+        assert!(!s_clean.had_remote, "remote flag leaked into sanitize");
+        assert!(!r_clean.had_remote, "remote flag leaked into reader");
+
+        // render_mail and render_reader produce Markdown with link and no script text.
+        let mail_md = render_mail(rich, false);
+        assert!(mail_md.had_remote);
+        assert!(
+            mail_md.markdown.contains("https://ok.test"),
+            "{}",
+            mail_md.markdown
+        );
+        assert!(
+            !mail_md.markdown.contains("alert(1)"),
+            "{}",
+            mail_md.markdown
+        );
+
+        let reader_md = render_reader(rich, false);
+        assert!(reader_md.had_remote);
+        assert!(
+            reader_md.markdown.contains("https://ok.test"),
+            "{}",
+            reader_md.markdown
+        );
+        assert!(
+            !reader_md.markdown.contains("alert(1)"),
+            "{}",
+            reader_md.markdown
         );
     }
 }

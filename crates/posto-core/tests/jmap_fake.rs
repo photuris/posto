@@ -2863,3 +2863,473 @@ async fn sync_all_runs_enabled_accounts_concurrently_and_preserves_order() -> Re
 
     Ok(())
 }
+
+#[tokio::test]
+async fn sync_one_runs_mailboxes_delta_and_identities_concurrently() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir()?;
+    let lock = dir.path().join("sync.lock");
+
+    // Part A: 3-party barrier across Mailbox/changes, Email/changes, and Identity/get.
+    let barrier = Arc::new(tokio::sync::Barrier::new(3));
+    let overlapped = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let base_loop = base.clone();
+    let barrier_s = Arc::clone(&barrier);
+    let overlapped_s = Arc::clone(&overlapped);
+
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let base = base_loop.clone();
+            let barrier = Arc::clone(&barrier_s);
+            let overlapped = Arc::clone(&overlapped_s);
+
+            tokio::spawn(async move {
+                let Some((method, path, body)) = read_http_request(&mut stream).await else {
+                    return;
+                };
+
+                if method == "GET" && path == "/session" {
+                    let body = SESSION.replace("{{base}}", &base);
+                    write_http_json(&mut stream, "200 OK", &body).await;
+                    return;
+                }
+
+                if method == "POST" && path == "/api" {
+                    let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let call = &req["methodCalls"][0];
+                    let name = call[0].as_str().unwrap_or("");
+                    let args = &call[1];
+
+                    if matches!(name, "Mailbox/changes" | "Email/changes" | "Identity/get") {
+                        if tokio::time::timeout(Duration::from_secs(2), barrier.wait())
+                            .await
+                            .is_err()
+                        {
+                            write_http_json(
+                                &mut stream,
+                                "500 Internal Server Error",
+                                r#"{"error":"barrier timed out"}"#,
+                            )
+                            .await;
+                            return;
+                        }
+                        overlapped.fetch_add(1, Ordering::SeqCst);
+                    }
+
+                    let reply = match name {
+                        "Mailbox/changes" => json!({
+                            "methodResponses": [[
+                                "Mailbox/changes",
+                                {
+                                    "oldState": "m0",
+                                    "newState": "m1",
+                                    "hasMoreChanges": false,
+                                    "created": [],
+                                    "updated": [],
+                                    "destroyed": [],
+                                },
+                                "0"
+                            ]]
+                        }),
+                        "Email/changes" => json!({
+                            "methodResponses": [[
+                                "Email/changes",
+                                {
+                                    "oldState": "s0",
+                                    "newState": "s1",
+                                    "hasMoreChanges": false,
+                                    "created": ["e1"],
+                                    "updated": [],
+                                    "destroyed": [],
+                                },
+                                "0"
+                            ]]
+                        }),
+                        "Email/get" => {
+                            let req_ids = args["ids"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                            let list: Vec<Value> = req_ids
+                                .iter()
+                                .filter_map(|v| v.as_str())
+                                .map(email_json)
+                                .collect();
+                            json!({
+                                "methodResponses": [[
+                                    "Email/get",
+                                    { "state": "s1", "list": list },
+                                    "0"
+                                ]]
+                            })
+                        }
+                        "Identity/get" => json!({
+                            "methodResponses": [[
+                                "Identity/get",
+                                { "list": [{ "id": "id-1", "name": "Me", "email": "me@example.com" }] },
+                                "0"
+                            ]]
+                        }),
+                        _ => json!({
+                            "methodResponses": [["error", { "type": "unknownMethod" }, "0"]]
+                        }),
+                    };
+
+                    write_http_json(&mut stream, "200 OK", &reply.to_string()).await;
+                }
+            });
+        }
+    });
+
+    let store = Store::open_memory()?;
+    store.set_account_state("a", "account_id", "acc1")?;
+    store.set_account_state("a", "mailbox_state", "m0")?;
+    store.set_account_state("a", "email_state", "s0")?;
+    store.upsert_mailboxes(&[mailbox("mb-inbox", "inbox")])?;
+
+    let conn = Connection::connect_jmap(&format!("{base}/session"), "tok").await?;
+    let report = sync_account(&lock, &cfg_a(), "a", &store, &conn).await;
+    handle.abort();
+
+    assert!(
+        report.is_ok(),
+        "concurrent sync_one must pass 3-party barrier: {report:?}"
+    );
+    let report = report?;
+    assert_eq!(
+        overlapped.load(Ordering::SeqCst),
+        3,
+        "Mailbox/changes, Email/changes, and Identity/get must overlap"
+    );
+    assert_eq!(report.emails_added, 1);
+    assert_eq!(report.identities, 1);
+    assert_eq!(
+        store.account_state("a", "mailbox_state")?.as_deref(),
+        Some("m1")
+    );
+    assert_eq!(
+        store.account_state("a", "email_state")?.as_deref(),
+        Some("s1")
+    );
+    assert_eq!(store.identities("a")?.len(), 1);
+
+    // Part B: sync_mailboxes returning 401 aborts sync_one without advancing
+    // email_state or persisting identities.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let base_loop = base.clone();
+
+    let abort_handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let base = base_loop.clone();
+
+            tokio::spawn(async move {
+                let Some((method, path, body)) = read_http_request(&mut stream).await else {
+                    return;
+                };
+
+                if method == "GET" && path == "/session" {
+                    let body = SESSION.replace("{{base}}", &base);
+                    write_http_json(&mut stream, "200 OK", &body).await;
+                    return;
+                }
+
+                if method == "POST" && path == "/api" {
+                    let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let call = &req["methodCalls"][0];
+                    let name = call[0].as_str().unwrap_or("");
+                    let args = &call[1];
+
+                    if name == "Mailbox/changes" {
+                        write_http_json(&mut stream, "401 Unauthorized", r#"{"error":"unauth"}"#)
+                            .await;
+                        return;
+                    }
+
+                    let reply = match name {
+                        "Email/changes" => json!({
+                            "methodResponses": [[
+                                "Email/changes",
+                                {
+                                    "oldState": "s0",
+                                    "newState": "s-uncommitted",
+                                    "hasMoreChanges": false,
+                                    "created": ["e-uncommitted"],
+                                    "updated": [],
+                                    "destroyed": [],
+                                },
+                                "0"
+                            ]]
+                        }),
+                        "Email/get" => {
+                            let req_ids = args["ids"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                            let list: Vec<Value> = req_ids
+                                .iter()
+                                .filter_map(|v| v.as_str())
+                                .map(email_json)
+                                .collect();
+                            json!({
+                                "methodResponses": [[
+                                    "Email/get",
+                                    { "state": "s-uncommitted", "list": list },
+                                    "0"
+                                ]]
+                            })
+                        }
+                        "Identity/get" => json!({
+                            "methodResponses": [[
+                                "Identity/get",
+                                { "list": [{ "id": "id-leak", "name": "Leak", "email": "leak@example.com" }] },
+                                "0"
+                            ]]
+                        }),
+                        _ => json!({
+                            "methodResponses": [["error", { "type": "unknownMethod" }, "0"]]
+                        }),
+                    };
+
+                    write_http_json(&mut stream, "200 OK", &reply.to_string()).await;
+                }
+            });
+        }
+    });
+
+    let store = Store::open_memory()?;
+    store.set_account_state("a", "account_id", "acc1")?;
+    store.set_account_state("a", "mailbox_state", "m0")?;
+    store.set_account_state("a", "email_state", "s0")?;
+    store.upsert_mailboxes(&[mailbox("mb-inbox", "inbox")])?;
+
+    let conn = Connection::connect_jmap(&format!("{base}/session"), "tok").await?;
+    let err = sync_account(&lock, &cfg_a(), "a", &store, &conn)
+        .await
+        .expect_err("401 from Mailbox/changes must abort sync_one");
+    abort_handle.abort();
+
+    assert!(
+        matches!(err, Error::Auth),
+        "expected Error::Auth, got {err:?}"
+    );
+    assert_eq!(
+        store.account_state("a", "email_state")?.as_deref(),
+        Some("s0"),
+        "email_state must not advance when sync_mailboxes fails"
+    );
+    assert!(
+        store.email("a", "e-uncommitted")?.is_none(),
+        "delta emails must not be applied when sync_mailboxes fails"
+    );
+    assert!(
+        store.identities("a")?.is_empty(),
+        "identities must not be persisted when sync_mailboxes fails"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn fetch_summaries_chunks_run_concurrently_in_order() -> Result<()> {
+    use posto_core::provider::Delta;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let chunk_hits = Arc::new(AtomicUsize::new(0));
+    let email_get_hits = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let base_loop = base.clone();
+    let barrier_s = Arc::clone(&barrier);
+    let chunk_hits_s = Arc::clone(&chunk_hits);
+    let email_get_hits_s = Arc::clone(&email_get_hits);
+
+    let many_ids: Vec<String> = (0..250).map(|i| format!("e{i:03}")).collect();
+    let many_ids_s = Arc::new(many_ids.clone());
+
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let base = base_loop.clone();
+            let barrier = Arc::clone(&barrier_s);
+            let chunk_hits = Arc::clone(&chunk_hits_s);
+            let email_get_hits = Arc::clone(&email_get_hits_s);
+            let many_ids = Arc::clone(&many_ids_s);
+
+            tokio::spawn(async move {
+                let Some((method, path, body)) = read_http_request(&mut stream).await else {
+                    return;
+                };
+
+                if method == "GET" && path == "/session" {
+                    let body = SESSION.replace("{{base}}", &base);
+                    write_http_json(&mut stream, "200 OK", &body).await;
+                    return;
+                }
+
+                if method == "POST" && path == "/api" {
+                    let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let call = &req["methodCalls"][0];
+                    let name = call[0].as_str().unwrap_or("");
+                    let args = &call[1];
+
+                    match name {
+                        "Email/changes" => {
+                            let since = args["sinceState"].as_str().unwrap_or("");
+                            let created: Value = match since {
+                                "many" => json!(*many_ids),
+                                "empty" => json!([]),
+                                "ws" => json!(["   "]),
+                                "dup" => json!(["e1", "e1"]),
+                                "err" => {
+                                    let ids: Vec<String> =
+                                        (0..150).map(|i| format!("x{i:03}")).collect();
+                                    json!(ids)
+                                }
+                                _ => json!([]),
+                            };
+                            let reply = json!({
+                                "methodResponses": [[
+                                    "Email/changes",
+                                    {
+                                        "oldState": since,
+                                        "newState": format!("{since}-next"),
+                                        "hasMoreChanges": false,
+                                        "created": created,
+                                        "updated": [],
+                                        "destroyed": [],
+                                    },
+                                    "0"
+                                ]]
+                            });
+                            write_http_json(&mut stream, "200 OK", &reply.to_string()).await;
+                        }
+                        "Email/get" => {
+                            email_get_hits.fetch_add(1, Ordering::SeqCst);
+                            let req_ids = args["ids"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                            let first_id = req_ids.first().and_then(|v| v.as_str()).unwrap_or("");
+
+                            if first_id == "x100" {
+                                write_http_json(
+                                    &mut stream,
+                                    "500 Internal Server Error",
+                                    r#"{"error":"chunk failed"}"#,
+                                )
+                                .await;
+                                return;
+                            }
+
+                            // 2-party barrier across the first two 100-id chunks of `many`.
+                            if first_id == "e000" || first_id == "e100" {
+                                if tokio::time::timeout(Duration::from_secs(2), barrier.wait())
+                                    .await
+                                    .is_err()
+                                {
+                                    write_http_json(
+                                        &mut stream,
+                                        "500 Internal Server Error",
+                                        r#"{"error":"chunk barrier timed out"}"#,
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                chunk_hits.fetch_add(1, Ordering::SeqCst);
+                                // Delay chunk 0 slightly so chunk 1 completes first; order must stay intact.
+                                if first_id == "e000" {
+                                    tokio::time::sleep(Duration::from_millis(30)).await;
+                                }
+                            }
+
+                            let list: Vec<Value> = req_ids
+                                .iter()
+                                .filter_map(|v| v.as_str())
+                                .map(email_json)
+                                .collect();
+                            let reply = json!({
+                                "methodResponses": [[
+                                    "Email/get",
+                                    { "state": "s1", "list": list },
+                                    "0"
+                                ]]
+                            });
+                            write_http_json(&mut stream, "200 OK", &reply.to_string()).await;
+                        }
+                        _ => {
+                            let reply = json!({
+                                "methodResponses": [["error", { "type": "unknownMethod" }, "0"]]
+                            });
+                            write_http_json(&mut stream, "200 OK", &reply.to_string()).await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let conn = Connection::connect_jmap(&format!("{base}/session"), "tok").await?;
+
+    // 1. Empty ids: zero Email/get HTTP requests.
+    let Delta::Page(empty_page) = conn.delta("a", "empty").await? else {
+        panic!("expected Delta::Page");
+    };
+    assert!(empty_page.emails.is_empty());
+    assert_eq!(
+        email_get_hits.load(Ordering::SeqCst),
+        0,
+        "empty ids must send zero Email/get requests"
+    );
+
+    // 2. Whitespace-only id: literal id passed without trimming or panicking.
+    let Delta::Page(ws_page) = conn.delta("a", "ws").await? else {
+        panic!("expected Delta::Page");
+    };
+    assert_eq!(
+        ws_page
+            .emails
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect::<Vec<_>>(),
+        ["   "]
+    );
+
+    // 3. Duplicated ids: every server-returned summary returned in exact order.
+    let Delta::Page(dup_page) = conn.delta("a", "dup").await? else {
+        panic!("expected Delta::Page");
+    };
+    assert_eq!(
+        dup_page
+            .emails
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect::<Vec<_>>(),
+        ["e1", "e1"]
+    );
+
+    // 4. 250 ids (3 chunks: 100/100/50): first two chunks overlap on barrier and preserve exact order.
+    let many_res = conn.delta("a", "many").await;
+    assert!(
+        many_res.is_ok(),
+        "chunked fetch_summaries must run concurrently past 2-party barrier: {many_res:?}"
+    );
+    let Delta::Page(many_page) = many_res? else {
+        panic!("expected Delta::Page");
+    };
+    assert_eq!(chunk_hits.load(Ordering::SeqCst), 2);
+    let got_ids: Vec<String> = many_page.emails.into_iter().map(|e| e.id).collect();
+    assert_eq!(
+        got_ids, many_ids,
+        "chunk order must match exact input order"
+    );
+
+    // 5. Chunk error is propagated without swallowing.
+    let err = conn
+        .delta("a", "err")
+        .await
+        .expect_err("chunk error must propagate");
+    assert!(
+        matches!(err, Error::Http(_)),
+        "expected Error::Http, got {err:?}"
+    );
+
+    handle.abort();
+    Ok(())
+}

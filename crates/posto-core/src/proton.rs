@@ -25,7 +25,7 @@ use crate::unsubscribe;
 const PAGE_SIZE: usize = 150;
 
 /// How many message fetches run at once.
-const IN_FLIGHT: usize = 4;
+const IN_FLIGHT: usize = 6;
 
 /// Extra requests for a page the server flags as stale, before giving up.
 const STALE_RETRIES: usize = 3;

@@ -80,7 +80,7 @@ const B64_ANY: GeneralPurpose = GeneralPurpose::new(
 const FOLDERS: [&str; 3] = ["INBOX", "SPAM", "TRASH"];
 
 /// How many metadata requests run at once.
-const IN_FLIGHT: usize = 6;
+const IN_FLIGHT: usize = 10;
 
 /// The most ids Gmail returns per list page.
 const PAGE_MAX: usize = 500;
@@ -478,7 +478,11 @@ async fn respond(stream: &mut TcpStream, status: &str, body: &str) {
 /// Builds the HTTP client every request goes through.
 fn http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
+        .tcp_nodelay(true)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(12)
         .timeout(REQUEST_TIMEOUT)
+        .connect_timeout(Duration::from_secs(15))
         .build()
         .map_err(transport)
 }

@@ -1457,6 +1457,8 @@ async fn proton_fetch_emails_and_delta_bound_concurrency_and_preserve_order() {
             {"ID": "d_gone", "Action": 1},
             {"ID": "d4", "Action": 1},
             {"ID": "d5", "Action": 1},
+            {"ID": "d6", "Action": 1},
+            {"ID": "d7", "Action": 1},
         ],
     })));
 
@@ -1624,7 +1626,7 @@ async fn proton_fetch_emails_and_delta_bound_concurrency_and_preserve_order() {
 
     // Phase 1: Connection::fetch_emails with duplicates, one 404 gone, and m2 finishing before m1.
     let conn = Connection::Proton(proton_session_at(&base_url, None));
-    let req_ids: Vec<String> = ["m1", "m2", "m1", "m3", "m4", "m5", "m6"]
+    let req_ids: Vec<String> = ["m1", "m2", "m1", "m3", "m4", "m5", "m6", "m7", "m8"]
         .into_iter()
         .map(str::to_owned)
         .collect();
@@ -1633,13 +1635,13 @@ async fn proton_fetch_emails_and_delta_bound_concurrency_and_preserve_order() {
     let email_ids: Vec<&str> = fetched.emails.iter().map(|e| e.id.as_str()).collect();
 
     assert!(
-        (2..=4).contains(&phase1_max),
-        "fetch_emails max_active={phase1_max} must be in 2..=4"
+        (2..=6).contains(&phase1_max),
+        "fetch_emails max_active={phase1_max} must be in 2..=6"
     );
-    assert_eq!(email_ids, ["m1", "m2", "m3", "m5", "m6"]);
+    assert_eq!(email_ids, ["m1", "m2", "m3", "m5", "m6", "m7", "m8"]);
     assert_eq!(fetched.gone, ["m4"]);
 
-    // Phase 2: delta returning 5 changed ids + 1 gone id, with d2 finishing before d1.
+    // Phase 2: delta returning 7 changed ids + 1 gone id, with d2 finishing before d1.
     active.store(0, Ordering::SeqCst);
     max_active.store(0, Ordering::SeqCst);
 
@@ -1650,10 +1652,10 @@ async fn proton_fetch_emails_and_delta_bound_concurrency_and_preserve_order() {
     let delta_ids: Vec<&str> = page.emails.iter().map(|e| e.id.as_str()).collect();
 
     assert!(
-        (2..=4).contains(&phase2_max),
-        "delta max_active={phase2_max} must be in 2..=4"
+        (2..=6).contains(&phase2_max),
+        "delta max_active={phase2_max} must be in 2..=6"
     );
-    assert_eq!(delta_ids, ["d1", "d2", "d3", "d4", "d5"]);
+    assert_eq!(delta_ids, ["d1", "d2", "d3", "d4", "d5", "d6", "d7"]);
     assert_eq!(page.destroyed, ["d_gone"]);
 
     // Phase 2b: distinct concurrent errors return the earliest error in input order
@@ -1723,7 +1725,7 @@ async fn proton_fetch_emails_and_delta_bound_concurrency_and_preserve_order() {
 /// receives 401 and starts `POST /auth/v4/refresh`; the refresh handler records
 /// token consumption and delays its reply so `bad` returns 500 mid-refresh.
 /// `fetch_summaries` must drain the already-in-flight `rotate` (so `tracked`
-/// persists the rotated session) while not launching `unstarted` (the 5th id).
+/// persists the rotated session) while not launching `unstarted` (the 7th id).
 async fn assert_sibling_failure_preserves_consumed_refresh(use_delta: bool) {
     use posto_core::provider::Connection;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1766,6 +1768,8 @@ async fn assert_sibling_failure_preserves_consumed_refresh(use_delta: bool) {
                                 {"ID": "rotate", "Action": 1},
                                 {"ID": "m3", "Action": 1},
                                 {"ID": "m4", "Action": 1},
+                                {"ID": "m5", "Action": 1},
+                                {"ID": "m6", "Action": 1},
                                 {"ID": "unstarted", "Action": 1},
                             ],
                         }),
@@ -1846,7 +1850,7 @@ async fn assert_sibling_failure_preserves_consumed_refresh(use_delta: bool) {
     let result = if use_delta {
         conn.delta("a", "ev0").await.map(|_| ())
     } else {
-        let ids: Vec<String> = ["bad", "rotate", "m3", "m4", "unstarted"]
+        let ids: Vec<String> = ["bad", "rotate", "m3", "m4", "m5", "m6", "unstarted"]
             .into_iter()
             .map(str::to_owned)
             .collect();

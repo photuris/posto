@@ -1905,3 +1905,143 @@ async fn send_outcomes() {
     assert!(matches!(send(session).await, Err(Error::Auth)));
     assert_eq!(requests(&server, "/messages/send").await.len(), 2);
 }
+
+#[tokio::test]
+async fn noop_delta_skips_recount_when_unchanged() {
+    use posto_core::config::{Account, Config, Provider};
+    use posto_core::provider::Connection;
+    use posto_core::sync::sync_account;
+
+    let server = MockServer::start().await;
+    let session = connected(&server, "100").await;
+    let conn = Connection::Gmail(session);
+    let store = Store::open_memory().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let lock = dir.path().join("sync.lock");
+    let mut acc = Account::new("a", "me@gmail.com");
+    acc.provider = Provider::Gmail;
+    let cfg = Config {
+        accounts: vec![acc],
+        ..Config::default()
+    };
+
+    // Seed stored state and all 6 Gmail built-in mailboxes, with sentinel counts on INBOX.
+    store
+        .set_account_state("a", "account_id", "me@gmail.com")
+        .unwrap();
+    store.set_account_state("a", "provider", "gmail").unwrap();
+    store.set_account_state("a", "email_state", "100").unwrap();
+    store
+        .upsert_mailboxes(&[
+            Mailbox {
+                account_id: "a".into(),
+                id: "INBOX".into(),
+                name: "Inbox".into(),
+                role: Some("inbox".into()),
+                parent_id: None,
+                sort_order: 0,
+                total: 99,
+                unread: 77,
+            },
+            Mailbox {
+                account_id: "a".into(),
+                id: "DRAFT".into(),
+                name: "Drafts".into(),
+                role: Some("drafts".into()),
+                parent_id: None,
+                sort_order: 1,
+                total: 0,
+                unread: 0,
+            },
+            Mailbox {
+                account_id: "a".into(),
+                id: "SENT".into(),
+                name: "Sent".into(),
+                role: Some("sent".into()),
+                parent_id: None,
+                sort_order: 2,
+                total: 0,
+                unread: 0,
+            },
+            Mailbox {
+                account_id: "a".into(),
+                id: "ARCHIVE".into(),
+                name: "Archive".into(),
+                role: Some("archive".into()),
+                parent_id: None,
+                sort_order: 3,
+                total: 0,
+                unread: 0,
+            },
+            Mailbox {
+                account_id: "a".into(),
+                id: "SPAM".into(),
+                name: "Spam".into(),
+                role: Some("junk".into()),
+                parent_id: None,
+                sort_order: 4,
+                total: 0,
+                unread: 0,
+            },
+            Mailbox {
+                account_id: "a".into(),
+                id: "TRASH".into(),
+                name: "Trash".into(),
+                role: Some("trash".into()),
+                parent_id: None,
+                sort_order: 5,
+                total: 0,
+                unread: 0,
+            },
+        ])
+        .unwrap();
+
+    mount_get(&server, "/labels", 200, json!({"labels": []})).await;
+    mount_get(&server, "/settings/sendAs", 200, json!({"sendAs": []})).await;
+
+    // 1. No-op delta (unchanged labels, 0 emails added/updated/removed): sentinel (99, 77) preserved.
+    Mock::given(method("GET"))
+        .and(path(format!("{API}/history")))
+        .and(query_param("startHistoryId", "100"))
+        .respond_with(reply(200, json!({"historyId": "101"})))
+        .mount(&server)
+        .await;
+
+    let report = sync_account(&lock, &cfg, "a", &store, &conn).await.unwrap();
+    assert!(!report.initial);
+    assert_eq!(report.emails_added, 0);
+    assert_eq!(report.emails_updated, 0);
+    assert_eq!(report.emails_removed, 0);
+
+    let inbox = store.mailbox_by_role("a", "inbox").unwrap().unwrap();
+    assert_eq!(
+        (inbox.total, inbox.unread),
+        (99, 77),
+        "no-op delta must skip recount_mailboxes and preserve sentinel counts"
+    );
+
+    // 2. Delta adding 1 unread inbox message: recount_mailboxes runs and updates counts to (1, 1).
+    Mock::given(method("GET"))
+        .and(path(format!("{API}/history")))
+        .and(query_param("startHistoryId", "101"))
+        .respond_with(reply(
+            200,
+            json!({
+                "historyId": "102",
+                "history": [{"messagesAdded": [{"message": {"id": "m1"}}]}],
+            }),
+        ))
+        .mount(&server)
+        .await;
+    mount_message(&server, "m1", json!(["INBOX", "UNREAD"])).await;
+
+    let report = sync_account(&lock, &cfg, "a", &store, &conn).await.unwrap();
+    assert_eq!(report.emails_added, 1);
+
+    let inbox = store.mailbox_by_role("a", "inbox").unwrap().unwrap();
+    assert_eq!(
+        (inbox.total, inbox.unread),
+        (1, 1),
+        "non-empty delta must run recount_mailboxes"
+    );
+}
