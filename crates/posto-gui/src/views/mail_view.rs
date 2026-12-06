@@ -18,7 +18,7 @@ use posto_core::mail_doc::{
 };
 
 use crate::app::AppState;
-use crate::theme::on_hsla;
+use crate::theme::{mix_hsla, on_hsla};
 use crate::views::reader::{LinkAction, link_action, mail_image_source};
 use crate::views::{RADIUS_LG, RADIUS_MD, text};
 
@@ -65,9 +65,14 @@ pub fn mail_text_view_style(theme: &KitTheme, reader_mode: bool) -> TextViewStyl
         .with_code_background(theme.muted)
         .with_border(theme.border)
         .with_inline_code(HighlightStyle {
-            background_color: Some(theme.accent),
+            background_color: Some(theme.muted),
             ..Default::default()
         })
+        .with_blockquote_style(
+            StyleRefinement::default()
+                .border_l(px(3.0))
+                .border_color(mix_hsla(theme.primary, 0.35, theme.border)),
+        )
         .with_dark(theme.is_dark())
         .with_paragraph_gap(rems(if reader_mode { 0.95 } else { 0.85 }))
         .with_table(table)
@@ -446,5 +451,51 @@ mod tests {
             normal.heading(1).text.font_size,
             reader.heading(1).text.font_size
         );
+    }
+
+    #[gpui_kit::test]
+    fn inline_code_uses_muted_surface_not_primary(cx: &mut gpui_kit::TestAppContext) {
+        use std::collections::BTreeMap;
+
+        use gpui_kit::WindowAppearance;
+        use posto_core::theme::Theme;
+
+        cx.update(gpui_kit::init);
+
+        let omarchy = Theme {
+            mode: "dark".to_string(),
+            colors: BTreeMap::from([
+                ("dark_background".to_string(), "#141311".to_string()),
+                ("background".to_string(), "#1b1a18".to_string()),
+                ("lighter_background".to_string(), "#262421".to_string()),
+                ("foreground".to_string(), "#e6e1d6".to_string()),
+                ("accent".to_string(), "#CC785C".to_string()),
+                ("blue".to_string(), "#2b50a8".to_string()),
+            ]),
+        };
+
+        cx.update(|cx| {
+            crate::theme::apply(Some(&omarchy), WindowAppearance::Dark, cx);
+            let theme = cx.theme();
+
+            for reader_mode in [false, true] {
+                let style = mail_text_view_style(theme, reader_mode);
+                assert_eq!(
+                    style.inline_code().background_color,
+                    Some(theme.muted),
+                    "reader_mode={reader_mode}: inline code background must use theme.muted"
+                );
+                assert_ne!(
+                    style.inline_code().background_color,
+                    Some(theme.primary),
+                    "reader_mode={reader_mode}: inline code background must not use theme.primary"
+                );
+                assert_eq!(style.link(), theme.link);
+                assert!(
+                    contrast_ratio(style.link(), theme.background) >= 4.5,
+                    "reader_mode={reader_mode}: link contrast must be >= 4.5"
+                );
+            }
+        });
     }
 }

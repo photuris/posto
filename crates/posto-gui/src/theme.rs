@@ -27,12 +27,13 @@ pub fn gpui_tokens(t: &Theme) -> BTreeMap<&'static str, String> {
         out.insert("background", bg.to_string());
     }
 
-    if let Some(chrome) = get(&["dark_background", "background"]) {
+    if let Some(chrome) = get(&["dark_background", "darker_background", "background"]) {
         out.insert("sidebar", chrome.to_string());
     }
 
     if let Some(raised) = get(&["lighter_background", "background"]) {
         out.insert("secondary", raised.to_string());
+        out.insert("popover", raised.to_string());
     }
 
     if let Some(fg) = get(&["foreground"]) {
@@ -48,29 +49,66 @@ pub fn gpui_tokens(t: &Theme) -> BTreeMap<&'static str, String> {
     }
 
     if let Some(accent) = get(&["accent"]) {
-        out.insert("accent", accent.to_string());
         out.insert("primary.background", accent.to_string());
         out.insert("ring", accent.to_string());
+        out.insert("sidebar.primary.background", accent.to_string());
 
         if let Some(on) = on_color(accent) {
             out.insert("primary.foreground", on.to_string());
+            out.insert("sidebar.primary.foreground", on.to_string());
         }
+    }
+
+    if let Some(link) = get(&["blue", "color4", "accent"]) {
+        out.insert("link", link.to_string());
     }
 
     if let Some(ok) = get(&["green", "color2"]) {
         out.insert("success", ok.to_string());
+        if let Some(on) = on_color(ok) {
+            out.insert("success.foreground", on.to_string());
+        }
     }
 
-    if let Some(warn) = get(&["yellow", "color3"]) {
+    if let Some(warn) = get(&["yellow", "orange", "color3"]) {
         out.insert("warning", warn.to_string());
+        if let Some(on) = on_color(warn) {
+            out.insert("warning.foreground", on.to_string());
+        }
     }
 
     if let Some(err) = get(&["red", "color1"]) {
         out.insert("danger", err.to_string());
+        if let Some(on) = on_color(err) {
+            out.insert("danger.foreground", on.to_string());
+        }
     }
 
     if let Some(info) = get(&["blue", "color4"]) {
         out.insert("info", info.to_string());
+        if let Some(on) = on_color(info) {
+            out.insert("info.foreground", on.to_string());
+        }
+    }
+
+    if let Some(c1) = get(&["blue", "color4"]) {
+        out.insert("chart.1", c1.to_string());
+    }
+
+    if let Some(c2) = get(&["cyan", "color6"]) {
+        out.insert("chart.2", c2.to_string());
+    }
+
+    if let Some(c3) = get(&["green", "color2"]) {
+        out.insert("chart.3", c3.to_string());
+    }
+
+    if let Some(c4) = get(&["magenta", "color5"]) {
+        out.insert("chart.4", c4.to_string());
+    }
+
+    if let Some(c5) = get(&["yellow", "color3"]) {
+        out.insert("chart.5", c5.to_string());
     }
 
     out
@@ -123,7 +161,8 @@ fn hsla_to_rgb8(color: Hsla) -> (u8, u8, u8) {
 
 /// Mixes `a` and `b` per 0..=255 sRGB channel: `a * p + b * (1 - p)`,
 /// rounded to the nearest whole number, with alpha 1.
-fn mix(a: Hsla, p: f64, b: Hsla) -> Hsla {
+pub(crate) fn mix_hsla(a: Hsla, p: f64, b: Hsla) -> Hsla {
+    let p = p.clamp(0.0, 1.0);
     let (ar, ag, ab) = hsla_to_rgb8(a);
     let (br, bg, bb) = hsla_to_rgb8(b);
     let blend = |ca: u8, cb: u8| {
@@ -139,6 +178,26 @@ fn mix(a: Hsla, p: f64, b: Hsla) -> Hsla {
         a: 1.0,
     }
     .into()
+}
+
+/// Adjusts `fg` toward `on_hsla(bg)` in 2% steps until its WCAG contrast ratio
+/// against `bg` is at least `target`. Returns `fg` unchanged when
+/// `target <= 1.0` or `fg` already satisfies `target`.
+pub(crate) fn ensure_contrast(fg: Hsla, bg: Hsla, target: f64) -> Hsla {
+    if target <= 1.0 || target.is_nan() || contrast_ratio(fg, bg) >= target {
+        return fg;
+    }
+
+    let ink = on_hsla(bg);
+
+    for step in 1..=50 {
+        let candidate = mix_hsla(ink, f64::from(step) * 0.02, fg);
+        if contrast_ratio(candidate, bg) >= target {
+            return candidate;
+        }
+    }
+
+    ink
 }
 
 /// WCAG relative luminance of `color`.
@@ -188,9 +247,40 @@ pub(crate) fn contrast_ratio(a: Hsla, b: Hsla) -> f64 {
     (hi + 0.05) / (lo + 0.05)
 }
 
+/// Base ANSI hue overrides parsed from an Omarchy theme.
+#[derive(Default)]
+struct BaseHues {
+    red: Option<Hsla>,
+    green: Option<Hsla>,
+    blue: Option<Hsla>,
+    yellow: Option<Hsla>,
+    magenta: Option<Hsla>,
+    cyan: Option<Hsla>,
+}
+
+impl BaseHues {
+    fn from_theme(t: &Theme) -> Self {
+        let parse = |keys: &[&str]| -> Option<Hsla> {
+            keys.iter()
+                .find_map(|k| t.colors.get(*k))
+                .and_then(|hex| try_parse_color(hex).ok())
+        };
+
+        Self {
+            red: parse(&["red", "color1"]),
+            green: parse(&["green", "color2"]),
+            blue: parse(&["blue", "color4"]),
+            yellow: parse(&["yellow", "color3"]),
+            magenta: parse(&["magenta", "color5"]),
+            cyan: parse(&["cyan", "color6"]),
+        }
+    }
+}
+
 /// Applies `theme` (when present) or the kit's default theme for `appearance`
-/// onto GPUI Kit's global theme, deriving hairline `border` and 3:1 contrast
-/// `input` edges and setting the 14 px font size and 8 px radius.
+/// onto GPUI Kit's global theme, mapping the full semantic palette, ensuring
+/// 3-step surface elevation, WCAG link contrast, hairline `border`, 3:1 `input`
+/// edges, and 14 px font size / 8 px radius.
 pub fn apply(theme: Option<&Theme>, appearance: WindowAppearance, cx: &mut App) {
     let mode = match theme {
         Some(t) if t.mode == "dark" => ThemeMode::Dark,
@@ -202,7 +292,8 @@ pub fn apply(theme: Option<&Theme>, appearance: WindowAppearance, cx: &mut App) 
     } else {
         ThemeRegistry::global(cx).default_light_theme().clone()
     };
-    let (config, list_active) = match theme {
+    let is_custom = theme.is_some();
+    let (config, list_active, base_hues) = match theme {
         Some(t) => {
             let clean = Theme {
                 mode: t.mode.clone(),
@@ -214,6 +305,7 @@ pub fn apply(theme: Option<&Theme>, appearance: WindowAppearance, cx: &mut App) 
                     .collect(),
             };
             let tokens = gpui_tokens(&clean);
+            let base_hues = BaseHues::from_theme(&clean);
             let mut config = (*default_config).clone();
 
             config.mode = mode;
@@ -233,13 +325,37 @@ pub fn apply(theme: Option<&Theme>, appearance: WindowAppearance, cx: &mut App) 
                     }
                     "ring" => config.colors.ring = value,
                     "sidebar" => config.colors.sidebar = value,
+                    "sidebar.primary.background" => {
+                        config.colors.sidebar_primary = value;
+                    }
+                    "sidebar.primary.foreground" => {
+                        config.colors.sidebar_primary_foreground = value;
+                    }
                     "secondary" => config.colors.secondary = value,
-                    "accent" => config.colors.accent = value,
+                    "popover" => config.colors.popover = value,
                     "list.active" => config.colors.list_active = value,
+                    "link" => config.colors.link = value,
                     "success" => config.colors.success = value,
+                    "success.foreground" => {
+                        config.colors.success_foreground = value;
+                    }
                     "warning" => config.colors.warning = value,
+                    "warning.foreground" => {
+                        config.colors.warning_foreground = value;
+                    }
                     "danger" => config.colors.danger = value,
+                    "danger.foreground" => {
+                        config.colors.danger_foreground = value;
+                    }
                     "info" => config.colors.info = value,
+                    "info.foreground" => {
+                        config.colors.info_foreground = value;
+                    }
+                    "chart.1" => config.colors.chart_1 = value,
+                    "chart.2" => config.colors.chart_2 = value,
+                    "chart.3" => config.colors.chart_3 = value,
+                    "chart.4" => config.colors.chart_4 = value,
+                    "chart.5" => config.colors.chart_5 = value,
                     other => {
                         debug_assert!(false, "unmapped gpui token: {other}");
                     }
@@ -248,28 +364,147 @@ pub fn apply(theme: Option<&Theme>, appearance: WindowAppearance, cx: &mut App) 
 
             let list_active = tokens.get("list.active").cloned();
 
-            (Rc::new(config), list_active)
+            (Rc::new(config), list_active, base_hues)
         }
-        None => (Rc::new((*default_config).clone()), None),
+        None => (
+            Rc::new((*default_config).clone()),
+            None,
+            BaseHues::default(),
+        ),
     };
 
     KitTheme::update(cx, |kit| {
         kit.apply_config(&config);
 
-        if let Some(sel) = list_active
-            && let Ok(color) = try_parse_color(&sel)
-        {
-            kit.list_active = color;
-            kit.tokens.list_active = color.into();
+        if let Some(c) = base_hues.red {
+            kit.red = c;
+            kit.tokens.red = c.into();
+        }
+        if let Some(c) = base_hues.green {
+            kit.green = c;
+            kit.tokens.green = c.into();
+        }
+        if let Some(c) = base_hues.blue {
+            kit.blue = c;
+            kit.tokens.blue = c.into();
+        }
+        if let Some(c) = base_hues.yellow {
+            kit.yellow = c;
+            kit.tokens.yellow = c.into();
+        }
+        if let Some(c) = base_hues.magenta {
+            kit.magenta = c;
+            kit.tokens.magenta = c.into();
+        }
+        if let Some(c) = base_hues.cyan {
+            kit.cyan = c;
+            kit.tokens.cyan = c.into();
         }
 
         let bg = kit.background;
         let fg = kit.foreground;
-        let border = mix(fg, 0.14, bg);
-        let mut input = mix(fg, 1.0, bg);
+        let black = Hsla {
+            h: 0.0,
+            s: 0.0,
+            l: 0.0,
+            a: 1.0,
+        };
+        let white = Hsla {
+            h: 0.0,
+            s: 0.0,
+            l: 1.0,
+            a: 1.0,
+        };
+
+        // 3-step surface hierarchy: ensure sidebar (recessed chrome) and
+        // secondary (raised surface) step visibly off background.
+        if kit.sidebar == bg {
+            let target = if kit.is_dark() { black } else { fg };
+            let candidate = mix_hsla(target, 0.04, bg);
+            let sidebar = if candidate != bg {
+                candidate
+            } else {
+                mix_hsla(on_hsla(bg), 0.04, bg)
+            };
+            kit.sidebar = sidebar;
+            kit.tokens.sidebar = sidebar.into();
+        }
+
+        if kit.secondary == bg {
+            let candidate = if kit.is_dark() {
+                mix_hsla(fg, 0.06, bg)
+            } else {
+                let lighter = mix_hsla(white, 0.06, bg);
+                if lighter != bg {
+                    lighter
+                } else {
+                    mix_hsla(fg, 0.06, bg)
+                }
+            };
+            let secondary = if candidate != bg {
+                candidate
+            } else {
+                mix_hsla(on_hsla(bg), 0.06, bg)
+            };
+            kit.secondary = secondary;
+            kit.tokens.secondary = secondary.into();
+        }
+
+        if kit.popover == bg {
+            kit.popover = kit.secondary;
+            kit.tokens.popover = kit.secondary.into();
+        }
+
+        if is_custom {
+            let muted = mix_hsla(fg, 0.08, bg);
+            kit.muted = muted;
+            kit.tokens.muted = muted.into();
+            kit.skeleton = muted;
+            kit.tokens.skeleton = muted.into();
+
+            // GPUI Kit `accent` is a subtle hover surface fill, not the brand fill.
+            let hover = mix_hsla(fg, 0.08, bg);
+            kit.accent = hover;
+            kit.tokens.accent = hover.into();
+            kit.accent_foreground = fg;
+            kit.tokens.accent_foreground = fg.into();
+            kit.list_hover = hover;
+            kit.tokens.list_hover = hover.into();
+            kit.table_hover = hover;
+            kit.tokens.table_hover = hover.into();
+            kit.sidebar_accent = hover;
+            kit.tokens.sidebar_accent = hover.into();
+            kit.sidebar_accent_foreground = fg;
+            kit.tokens.sidebar_accent_foreground = fg.into();
+            kit.sidebar_foreground = fg;
+            kit.tokens.sidebar_foreground = fg.into();
+            kit.secondary_foreground = fg;
+            kit.tokens.secondary_foreground = fg.into();
+            kit.popover_foreground = fg;
+            kit.tokens.popover_foreground = fg.into();
+
+            let active = match list_active.and_then(|sel| try_parse_color(&sel).ok()) {
+                Some(color) if contrast_ratio(color, bg) > 2.0 => mix_hsla(color, 0.22, bg),
+                Some(color) => color,
+                None => mix_hsla(kit.primary, 0.14, bg),
+            };
+            kit.list_active = active;
+            kit.tokens.list_active = active.into();
+        }
+
+        let link = ensure_contrast(kit.link, bg, 4.5);
+        kit.link = link;
+        kit.tokens.link = link.into();
+        kit.link_active = link;
+        kit.tokens.link_active = link.into();
+        kit.link_hover = link;
+        kit.tokens.link_hover = link.into();
+
+        let border = mix_hsla(fg, 0.14, bg);
+        let mut input = mix_hsla(fg, 1.0, bg);
 
         for step in 1..=100 {
-            let candidate = mix(fg, f64::from(step) / 100.0, bg);
+            let candidate = mix_hsla(fg, f64::from(step) / 100.0, bg);
 
             if contrast_ratio(candidate, bg) >= 3.0 {
                 input = candidate;
@@ -279,6 +514,8 @@ pub fn apply(theme: Option<&Theme>, appearance: WindowAppearance, cx: &mut App) 
 
         kit.border = border;
         kit.tokens.border = border.into();
+        kit.sidebar_border = border;
+        kit.tokens.sidebar_border = border.into();
         kit.input = input;
         kit.tokens.input = input.into();
         kit.font_size = px(14.);
@@ -324,6 +561,7 @@ mod tests {
             tokens.get("primary.foreground").map(String::as_str),
             Some("#000000")
         );
+        assert_eq!(tokens.get("accent"), None);
     }
 
     #[test]
@@ -367,6 +605,127 @@ mod tests {
                     "{label}: input/background contrast ratio {ratio:.2} is below 3.0"
                 );
             });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn omarchy_semantic_palette_and_surface_elevation_applied(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+
+        let full_dark = Theme {
+            mode: "dark".to_string(),
+            colors: BTreeMap::from([
+                ("dark_background".to_string(), "#141311".to_string()),
+                ("background".to_string(), "#1b1a18".to_string()),
+                ("lighter_background".to_string(), "#262421".to_string()),
+                ("foreground".to_string(), "#e6e1d6".to_string()),
+                ("muted".to_string(), "#9b9486".to_string()),
+                ("accent".to_string(), "#CC785C".to_string()),
+                ("selection".to_string(), "#3d332c".to_string()),
+                ("red".to_string(), "#e06c75".to_string()),
+                ("green".to_string(), "#98c379".to_string()),
+                ("blue".to_string(), "#2b50a8".to_string()),
+                ("yellow".to_string(), "#e5c07b".to_string()),
+                ("magenta".to_string(), "#c678dd".to_string()),
+                ("cyan".to_string(), "#56b6c2".to_string()),
+            ]),
+        };
+
+        let full_light = Theme {
+            mode: "light".to_string(),
+            colors: BTreeMap::from([
+                ("dark_background".to_string(), "#e6e9ef".to_string()),
+                ("background".to_string(), "#eff1f5".to_string()),
+                ("lighter_background".to_string(), "#ffffff".to_string()),
+                ("foreground".to_string(), "#4c4f69".to_string()),
+                ("muted".to_string(), "#7c7f93".to_string()),
+                ("accent".to_string(), "#fe640b".to_string()),
+                ("red".to_string(), "#d20f39".to_string()),
+                ("green".to_string(), "#40a02b".to_string()),
+                ("blue".to_string(), "#1e66f5".to_string()),
+                ("yellow".to_string(), "#df8e1d".to_string()),
+                ("magenta".to_string(), "#8839ef".to_string()),
+                ("cyan".to_string(), "#04a5e5".to_string()),
+            ]),
+        };
+
+        let minimal = Theme {
+            mode: "dark".to_string(),
+            colors: BTreeMap::from([
+                ("background".to_string(), "#1a1b26".to_string()),
+                ("foreground".to_string(), "#a9b1d6".to_string()),
+            ]),
+        };
+
+        for (label, theme, appearance, check_hues) in [
+            ("full dark", &full_dark, WindowAppearance::Dark, true),
+            ("full light", &full_light, WindowAppearance::Light, true),
+            ("minimal", &minimal, WindowAppearance::Dark, false),
+        ] {
+            cx.update(|cx| {
+                apply(Some(theme), appearance, cx);
+                let kit = cx.theme();
+
+                if check_hues {
+                    let expect = |key: &str| try_parse_color(&theme.colors[key]).unwrap();
+                    assert_eq!(kit.red, expect("red"), "{label}: kit.red mismatch");
+                    assert_eq!(kit.green, expect("green"), "{label}: kit.green mismatch");
+                    assert_eq!(kit.blue, expect("blue"), "{label}: kit.blue mismatch");
+                    assert_eq!(kit.yellow, expect("yellow"), "{label}: kit.yellow mismatch");
+                    assert_eq!(
+                        kit.magenta,
+                        expect("magenta"),
+                        "{label}: kit.magenta mismatch"
+                    );
+                    assert_eq!(kit.cyan, expect("cyan"), "{label}: kit.cyan mismatch");
+                }
+
+                assert_ne!(
+                    kit.sidebar, kit.background,
+                    "{label}: sidebar must step off background"
+                );
+                assert_ne!(
+                    kit.secondary, kit.background,
+                    "{label}: secondary must step off background"
+                );
+                let link_ratio = contrast_ratio(kit.link, kit.background);
+                assert!(
+                    link_ratio >= 4.5,
+                    "{label}: link contrast ratio {link_ratio:.2} is below 4.5"
+                );
+                assert_ne!(
+                    kit.accent, kit.primary,
+                    "{label}: kit.accent (hover fill) must not equal kit.primary (brand fill)"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn ensure_contrast_edge_inputs_and_wcag() {
+        let white = try_parse_color("#ffffff").unwrap();
+        let black = try_parse_color("#000000").unwrap();
+        let dark_bg = try_parse_color("#1b1a18").unwrap();
+        let light_bg = try_parse_color("#eff1f5").unwrap();
+        let mid_gray = try_parse_color("#777777").unwrap();
+
+        // 1. Already-contrasting pair returns fg unchanged.
+        assert_eq!(ensure_contrast(white, black, 4.5), white);
+
+        // 2. Zero-contrast identical fg == bg converges to >= 4.5.
+        for bg in [dark_bg, light_bg, mid_gray] {
+            let adjusted = ensure_contrast(bg, bg, 4.5);
+            let ratio = contrast_ratio(adjusted, bg);
+            assert!(
+                ratio >= 4.5,
+                "expected >= 4.5 for same-color input, got {ratio:.2}"
+            );
+            assert_ne!(adjusted, bg);
+        }
+
+        // 3. Degenerate threshold target <= 1.0 returns fg unchanged immediately.
+        for target in [1.0, 0.5, 0.0, -3.0] {
+            assert_eq!(ensure_contrast(dark_bg, dark_bg, target), dark_bg);
         }
     }
 }
