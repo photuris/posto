@@ -2007,3 +2007,227 @@ async fn failed_sync_then_noop_repairs_counts() {
         "subsequent clean no-op delta must preserve sentinel counts after recount_pending clears"
     );
 }
+
+#[tokio::test]
+async fn interrupted_sync_after_new_mailbox_repairs_counts_on_noop_retry() {
+    use posto_core::config::{Account, Config, Provider};
+    use posto_core::provider::Connection;
+    use posto_core::store::EmailSummary;
+    use posto_core::sync::sync_account;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let addr_calls = Arc::new(AtomicUsize::new(0));
+    let addr_entered = Arc::new(tokio::sync::Notify::new());
+    let release_addr = Arc::new(tokio::sync::Notify::new());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+    let addr_calls_s = Arc::clone(&addr_calls);
+    let addr_entered_s = Arc::clone(&addr_entered);
+    let release_addr_s = Arc::clone(&release_addr);
+
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let addr_calls = Arc::clone(&addr_calls_s);
+            let addr_entered = Arc::clone(&addr_entered_s);
+            let release_addr = Arc::clone(&release_addr_s);
+
+            tokio::spawn(async move {
+                let Some((method, path, _auth)) = read_proton_request(&mut stream).await else {
+                    return;
+                };
+
+                if method == "GET" && path == "/core/v4/labels?Type=1" {
+                    let body: Value = serde_json::from_str(LABELS_1).unwrap();
+                    write_proton_json(&mut stream, "200 OK", &body).await;
+                } else if method == "GET" && path.starts_with("/core/v4/labels?") {
+                    write_proton_json(&mut stream, "200 OK", &json!({"Code": 1000, "Labels": []}))
+                        .await;
+                } else if method == "GET" && path == "/core/v4/events/ev0" {
+                    write_proton_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "Code": 1000,
+                            "EventID": "ev0",
+                            "More": 0,
+                            "Refresh": 0,
+                            "Messages": [],
+                            "Labels": [],
+                        }),
+                    )
+                    .await;
+                } else if method == "GET" && path == "/core/v4/addresses" {
+                    if addr_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        addr_entered.notify_one();
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(5), release_addr.notified())
+                                .await;
+                    }
+                    write_proton_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!({"Code": 1000, "Addresses": []}),
+                    )
+                    .await;
+                } else {
+                    write_proton_json(
+                        &mut stream,
+                        "404 Not Found",
+                        &json!({"Code": 404, "Error": "unhandled"}),
+                    )
+                    .await;
+                }
+            });
+        }
+    });
+
+    let store = Arc::new(Store::open_memory().unwrap());
+    store
+        .set_account_state("a", "account_id", "user-1")
+        .unwrap();
+    store.set_account_state("a", "email_state", "ev0").unwrap();
+
+    // Seed built-in mailboxes (omitting label "id-11") plus an unread email referencing "id-11".
+    let built_ins = [
+        ("0", "inbox", "Inbox", 0),
+        ("8", "drafts", "Drafts", 1),
+        ("7", "sent", "Sent", 2),
+        ("6", "archive", "Archive", 3),
+        ("4", "junk", "Spam", 4),
+        ("3", "trash", "Trash", 5),
+    ];
+    store
+        .upsert_mailboxes(
+            &built_ins
+                .iter()
+                .map(|(id, role, name, sort_order)| Mailbox {
+                    account_id: "a".into(),
+                    id: (*id).into(),
+                    name: (*name).into(),
+                    role: Some((*role).into()),
+                    parent_id: None,
+                    sort_order: *sort_order,
+                    total: if *id == "0" { 1 } else { 0 },
+                    unread: if *id == "0" { 1 } else { 0 },
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+    store
+        .upsert_emails(&[EmailSummary {
+            account_id: "a".into(),
+            id: "m1".into(),
+            thread_id: "t1".into(),
+            received_at: "2026-10-01T10:00:00Z".into(),
+            from: vec![],
+            to: vec![],
+            cc: vec![],
+            subject: "Labeled".into(),
+            preview: String::new(),
+            size: 10,
+            has_attachment: false,
+            mailbox_ids: vec!["0".into(), "id-11".into()],
+            keywords: vec![],
+        }])
+        .unwrap();
+
+    let conn = Arc::new(Connection::Proton(proton_session_at(&base_url, None)));
+    let mut account = Account::new("a", "me@proton.me");
+    account.provider = Provider::Proton;
+    let cfg = Config {
+        accounts: vec![account],
+        ..Config::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let lock = dir.path().join("sync.lock");
+
+    // 1. Start sync; wait until /core/v4/addresses is held AND sync_mailboxes committed "id-11".
+    let store_t = Arc::clone(&store);
+    let conn_t = Arc::clone(&conn);
+    let cfg_t = cfg.clone();
+    let lock_t = lock.clone();
+    let first_sync =
+        tokio::spawn(async move { sync_account(&lock_t, &cfg_t, "a", &store_t, &conn_t).await });
+
+    tokio::time::timeout(Duration::from_secs(2), addr_entered.notified())
+        .await
+        .expect("addresses request should start during joined sync");
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if store
+                .mailboxes("a")
+                .unwrap()
+                .iter()
+                .any(|m| m.id == "id-11")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("sync_mailboxes should commit id-11 before addresses completes");
+
+    // Cancel the in-flight sync before tokio::join! finishes.
+    first_sync.abort();
+    let _ = first_sync.await;
+
+    let label_before = store
+        .mailboxes("a")
+        .unwrap()
+        .into_iter()
+        .find(|m| m.id == "id-11")
+        .expect("id-11 committed before cancellation");
+    assert_eq!((label_before.total, label_before.unread), (0, 0));
+
+    // 2. Retry with immediate /core/v4/addresses and empty delta: counts must be repaired to (1, 1).
+    let report = sync_account(&lock, &cfg, "a", &store, &conn).await.unwrap();
+    assert_eq!(
+        (
+            report.emails_added,
+            report.emails_updated,
+            report.emails_removed
+        ),
+        (0, 0, 0)
+    );
+    let mut label_after = store
+        .mailboxes("a")
+        .unwrap()
+        .into_iter()
+        .find(|m| m.id == "id-11")
+        .expect("id-11 present after retry");
+    assert_eq!(
+        (label_after.total, label_after.unread),
+        (1, 1),
+        "interrupted sync after committing new mailbox must repair counts on no-op retry"
+    );
+
+    // 3. Subsequent clean no-op sync skips recount once recount_pending is cleared.
+    label_after.total = 55;
+    label_after.unread = 44;
+    store.upsert_mailboxes(&[label_after]).unwrap();
+
+    let noop = sync_account(&lock, &cfg, "a", &store, &conn).await.unwrap();
+    assert_eq!(
+        (noop.emails_added, noop.emails_updated, noop.emails_removed),
+        (0, 0, 0)
+    );
+    let label_noop = store
+        .mailboxes("a")
+        .unwrap()
+        .into_iter()
+        .find(|m| m.id == "id-11")
+        .unwrap();
+    assert_eq!(
+        (label_noop.total, label_noop.unread),
+        (55, 44),
+        "clean no-op sync after repair must preserve sentinel counts"
+    );
+
+    release_addr.notify_one();
+    server.abort();
+}

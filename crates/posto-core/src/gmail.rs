@@ -706,6 +706,12 @@ impl Session {
             .map(|s| s.id.clone())
             .collect();
 
+        let ids_changed =
+            !gone.is_empty() || mapped.iter().any(|m| !stored.iter().any(|s| s.id == m.id));
+        if ids_changed {
+            store.set_account_state(account, crate::sync::RECOUNT_PENDING, "1")?;
+        }
+
         store.delete_mailboxes(account, &gone)?;
         store.upsert_mailboxes(&mapped)
     }

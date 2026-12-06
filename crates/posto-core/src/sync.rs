@@ -14,7 +14,7 @@ use crate::store::{EmailSummary, Store};
 
 /// Sync state key recording that a `local_counts()` account committed email or
 /// mailbox changes that have not yet been recounted.
-const RECOUNT_PENDING: &str = "recount_pending";
+pub(crate) const RECOUNT_PENDING: &str = "recount_pending";
 
 /// What one sync run of one account changed.
 #[derive(Debug, Default, Serialize)]
@@ -177,16 +177,6 @@ async fn sync_one(
             conn.masked_emails(),
         );
         mailboxes_res?;
-        if conn.local_counts() {
-            let after_mailbox_ids: HashSet<String> = store
-                .mailboxes(account)?
-                .into_iter()
-                .map(|m| m.id)
-                .collect();
-            if after_mailbox_ids != prior_mailbox_ids {
-                store.set_account_state(account, RECOUNT_PENDING, "1")?;
-            }
-        }
         mailboxes_changed =
             apply_delta_loop(cfg, store, account, conn, first_delta_res?, &mut report).await?;
         (identities, masked)
@@ -198,16 +188,6 @@ async fn sync_one(
             conn.masked_emails(),
         );
         mailboxes_res?;
-        if conn.local_counts() {
-            let after_mailbox_ids: HashSet<String> = store
-                .mailboxes(account)?
-                .into_iter()
-                .map(|m| m.id)
-                .collect();
-            if after_mailbox_ids != prior_mailbox_ids {
-                store.set_account_state(account, RECOUNT_PENDING, "1")?;
-            }
-        }
         let (emails, s0) = initial_res?;
         apply_initial(
             store,
