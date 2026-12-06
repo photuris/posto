@@ -180,24 +180,61 @@ pub(crate) fn mix_hsla(a: Hsla, p: f64, b: Hsla) -> Hsla {
     .into()
 }
 
-/// Adjusts `fg` toward `on_hsla(bg)` in 2% steps until its WCAG contrast ratio
-/// against `bg` is at least `target`. Returns `fg` unchanged when
-/// `target <= 1.0` or `fg` already satisfies `target`.
-pub(crate) fn ensure_contrast(fg: Hsla, bg: Hsla, target: f64) -> Hsla {
-    if target <= 1.0 || target.is_nan() || contrast_ratio(fg, bg) >= target {
+/// Adjusts `fg` toward the most contrasting monochrome ink across `surfaces` in
+/// 2% steps until its WCAG contrast ratio against every surface in `surfaces`
+/// is at least `target`. Returns `fg` unchanged when `surfaces` is empty,
+/// `target <= 1.0`, or `fg` already satisfies `target` on every surface.
+pub(crate) fn ensure_contrast_on(fg: Hsla, surfaces: &[Hsla], target: f64) -> Hsla {
+    if surfaces.is_empty()
+        || target <= 1.0
+        || target.is_nan()
+        || surfaces.iter().all(|&s| contrast_ratio(fg, s) >= target)
+    {
         return fg;
     }
 
-    let ink = on_hsla(bg);
+    let black = Hsla {
+        h: 0.0,
+        s: 0.0,
+        l: 0.0,
+        a: 1.0,
+    };
+    let white = Hsla {
+        h: 0.0,
+        s: 0.0,
+        l: 1.0,
+        a: 1.0,
+    };
+    let min_contrast = |ink: Hsla| {
+        surfaces
+            .iter()
+            .map(|&s| contrast_ratio(ink, s))
+            .fold(f64::INFINITY, f64::min)
+    };
+    let ink = if min_contrast(black) > min_contrast(white) {
+        black
+    } else {
+        white
+    };
 
     for step in 1..=50 {
         let candidate = mix_hsla(ink, f64::from(step) * 0.02, fg);
-        if contrast_ratio(candidate, bg) >= target {
+        if surfaces
+            .iter()
+            .all(|&s| contrast_ratio(candidate, s) >= target)
+        {
             return candidate;
         }
     }
 
     ink
+}
+
+/// Adjusts `fg` toward `on_hsla(bg)` in 2% steps until its WCAG contrast ratio
+/// against `bg` is at least `target`. Returns `fg` unchanged when
+/// `target <= 1.0` or `fg` already satisfies `target`.
+pub(crate) fn ensure_contrast(fg: Hsla, bg: Hsla, target: f64) -> Hsla {
+    ensure_contrast_on(fg, &[bg], target)
 }
 
 /// WCAG relative luminance of `color`.
@@ -492,7 +529,7 @@ pub fn apply(theme: Option<&Theme>, appearance: WindowAppearance, cx: &mut App) 
             kit.tokens.list_active = active.into();
         }
 
-        let link = ensure_contrast(kit.link, bg, 4.5);
+        let link = ensure_contrast_on(kit.link, &[bg, kit.secondary], 4.5);
         kit.link = link;
         kit.tokens.link = link.into();
         kit.link_active = link;
@@ -688,10 +725,15 @@ mod tests {
                     kit.secondary, kit.background,
                     "{label}: secondary must step off background"
                 );
-                let link_ratio = contrast_ratio(kit.link, kit.background);
+                let link_bg_ratio = contrast_ratio(kit.link, kit.background);
                 assert!(
-                    link_ratio >= 4.5,
-                    "{label}: link contrast ratio {link_ratio:.2} is below 4.5"
+                    link_bg_ratio >= 4.5,
+                    "{label}: link contrast ratio on background {link_bg_ratio:.2} is below 4.5"
+                );
+                let link_card_ratio = contrast_ratio(kit.link, kit.secondary);
+                assert!(
+                    link_card_ratio >= 4.5,
+                    "{label}: link contrast ratio on secondary {link_card_ratio:.2} is below 4.5"
                 );
                 assert_ne!(
                     kit.accent, kit.primary,
@@ -727,5 +769,13 @@ mod tests {
         for target in [1.0, 0.5, 0.0, -3.0] {
             assert_eq!(ensure_contrast(dark_bg, dark_bg, target), dark_bg);
         }
+
+        // 4. Multi-surface contrast lifts fg to satisfy both canvas and card.
+        let card_bg = try_parse_color("#262421").unwrap();
+        let dark_blue = try_parse_color("#2b50a8").unwrap();
+        assert_eq!(ensure_contrast_on(dark_blue, &[], 4.5), dark_blue);
+        let multi = ensure_contrast_on(dark_blue, &[dark_bg, card_bg], 4.5);
+        assert!(contrast_ratio(multi, dark_bg) >= 4.5);
+        assert!(contrast_ratio(multi, card_bg) >= 4.5);
     }
 }

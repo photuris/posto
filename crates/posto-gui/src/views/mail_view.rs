@@ -491,9 +491,15 @@ mod tests {
                     "reader_mode={reader_mode}: inline code background must not use theme.primary"
                 );
                 assert_eq!(style.link(), theme.link);
+                let bg_ratio = contrast_ratio(style.link(), theme.background);
                 assert!(
-                    contrast_ratio(style.link(), theme.background) >= 4.5,
-                    "reader_mode={reader_mode}: link contrast must be >= 4.5"
+                    bg_ratio >= 4.5,
+                    "reader_mode={reader_mode}: link contrast on background {bg_ratio:.2} must be >= 4.5"
+                );
+                let card_ratio = contrast_ratio(style.link(), theme.secondary);
+                assert!(
+                    card_ratio >= 4.5,
+                    "reader_mode={reader_mode}: link contrast on secondary {card_ratio:.2} must be >= 4.5"
                 );
             }
         });
