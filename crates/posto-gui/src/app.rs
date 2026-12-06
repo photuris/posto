@@ -68,6 +68,7 @@ gpui_kit::actions!(
         ToggleSidebar,
         CommandPalette,
         OpenSettings,
+        Quit,
     ]
 );
 
@@ -115,29 +116,34 @@ pub fn keymap_bindings(keymap: &Keymap, cx: &App) -> Vec<KeyBinding> {
         let predicate_src = if planned.action == crate::keymap::PlannedAction::Core(Action::Escape)
         {
             if planned.keystroke == "escape" || planned.keystroke.contains('-') {
-                crate::keymap::SPECIAL
+                Some(crate::keymap::SPECIAL)
             } else {
-                "(Shell && !Input && !Confirm && !ContextMenu) || ((Palette > Input) && !Confirm && !ContextMenu)"
+                Some(
+                    "(Shell && !Input && !Confirm && !ContextMenu) || ((Palette > Input) && !Confirm && !ContextMenu)",
+                )
             }
         } else {
             planned.predicate
         };
-        let predicate = match KeyBindingContextPredicate::parse(predicate_src) {
-            Ok(predicate) => Rc::new(predicate),
-            Err(e) => {
-                tracing::error!(
-                    predicate = predicate_src,
-                    error = %e,
-                    "invalid key binding context predicate"
-                );
-                continue;
-            }
+        let predicate = match predicate_src {
+            Some(src) => match KeyBindingContextPredicate::parse(src) {
+                Ok(predicate) => Some(Rc::new(predicate)),
+                Err(e) => {
+                    tracing::error!(
+                        predicate = src,
+                        error = %e,
+                        "invalid key binding context predicate"
+                    );
+                    continue;
+                }
+            },
+            None => None,
         };
 
         match KeyBinding::load(
             &planned.keystroke,
             planned.action.boxed(),
-            Some(predicate),
+            predicate,
             false,
             None,
             cx,

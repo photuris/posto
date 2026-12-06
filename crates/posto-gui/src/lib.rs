@@ -71,6 +71,7 @@ pub fn run() {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            cx.on_action(|_: &app::Quit, cx| cx.quit());
             cx.set_http_client(Arc::new(bridge::MailImages::new(
                 tokio.clone(),
                 backend.ui_test,

@@ -11,13 +11,21 @@ use crate::app;
 /// GPUI attaches displayed keystrokes to menu items from the active keymap by
 /// matching each item's action, so no separate keymap parameter is needed.
 pub fn build() -> Vec<Menu> {
+    build_for_os(cfg!(target_os = "macos"))
+}
+
+/// Builds the top-level menu bar tree for macOS (`is_mac == true`) or other
+/// desktop platforms (`is_mac == false`).
+fn build_for_os(is_mac: bool) -> Vec<Menu> {
     let mut menus = Vec::new();
 
-    if cfg!(target_os = "macos") {
+    if is_mac {
         menus.push(Menu::new("Posto").items([
             MenuItem::action("Settings…", app::OpenSettings),
             MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Quit Posto", app::Quit),
         ]));
     }
 
@@ -98,6 +106,33 @@ mod tests {
             types.contains(&TypeId::of::<app::OpenSettings>()),
             cfg!(target_os = "macos")
         );
+        assert_eq!(
+            types.contains(&TypeId::of::<app::Quit>()),
+            cfg!(target_os = "macos")
+        );
         assert!(menus.len() >= 3);
+    }
+
+    #[test]
+    fn macos_menu_includes_settings_and_quit() {
+        let menus = build_for_os(true);
+        let mut types = Vec::new();
+
+        for menu in &menus {
+            collect_action_types(&menu.items, &mut types);
+        }
+
+        assert!(types.contains(&TypeId::of::<app::OpenSettings>()));
+        assert!(types.contains(&TypeId::of::<app::Quit>()));
+
+        let non_mac = build_for_os(false);
+        let mut non_mac_types = Vec::new();
+
+        for menu in &non_mac {
+            collect_action_types(&menu.items, &mut non_mac_types);
+        }
+
+        assert!(!non_mac_types.contains(&TypeId::of::<app::OpenSettings>()));
+        assert!(!non_mac_types.contains(&TypeId::of::<app::Quit>()));
     }
 }

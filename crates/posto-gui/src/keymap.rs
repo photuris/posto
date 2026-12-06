@@ -61,6 +61,8 @@ pub enum PlannedAction {
     Core(Action),
     /// The macOS `Settings…` menu accelerator (`cmd-,`).
     OpenSettings,
+    /// The macOS `Quit Posto` menu accelerator (`cmd-q`).
+    Quit,
 }
 
 impl PlannedAction {
@@ -69,6 +71,7 @@ impl PlannedAction {
         match self {
             Self::Core(action) => app::gpui_action(action),
             Self::OpenSettings => Box::new(app::OpenSettings),
+            Self::Quit => Box::new(app::Quit),
         }
     }
 }
@@ -80,8 +83,8 @@ pub struct Planned {
     pub keystroke: String,
     /// Action triggered by this binding.
     pub action: PlannedAction,
-    /// GPUI key context predicate string.
-    pub predicate: &'static str,
+    /// Optional GPUI key context predicate string (`None` = global).
+    pub predicate: Option<&'static str>,
 }
 
 /// True when `key` is a single non-letter character such as `#`, `/` or `!`.
@@ -179,15 +182,16 @@ impl ModifierBuckets {
 /// matches the precedence of an exact `meta` lookup before a `ctrl` fallback
 /// (and `ctrl+meta` losing to both on macOS): every synthesized shifted symbol
 /// comes first, then `ctrl+meta`, then `ctrl`-only, then `meta`-only, then the
-/// rest. On [`Os::Mac`], a final `cmd-,` entry binds [`PlannedAction::OpenSettings`]
-/// in `Shell` so the native Settings menu item shows its accelerator.
+/// rest. On [`Os::Mac`], final `cmd-,` and global `cmd-q` entries bind
+/// [`PlannedAction::OpenSettings`] and [`PlannedAction::Quit`] so the native
+/// app menu items work and display their accelerators.
 pub fn plan(keymap: &Keymap, os: Os) -> Vec<Planned> {
     let mut synthesized = ModifierBuckets::default();
     let mut explicit = ModifierBuckets::default();
 
     for action in ALL_ACTIONS {
         for chord in keymap.chords_for(action) {
-            let predicate = predicate_for(&chord);
+            let predicate = Some(predicate_for(&chord));
 
             if !chord.shift && is_single_non_letter(&chord.key) {
                 let shifted = Chord {
@@ -226,7 +230,12 @@ pub fn plan(keymap: &Keymap, os: Os) -> Vec<Planned> {
         out.push(Planned {
             keystroke: "cmd-,".to_string(),
             action: PlannedAction::OpenSettings,
-            predicate: "Shell",
+            predicate: Some("Shell"),
+        });
+        out.push(Planned {
+            keystroke: "cmd-q".to_string(),
+            action: PlannedAction::Quit,
+            predicate: None,
         });
     }
 
@@ -245,22 +254,25 @@ pub fn bindings(keymap: &Keymap, cx: &App) -> Vec<KeyBinding> {
     let mut out = Vec::new();
 
     for planned in plan(keymap, os) {
-        let predicate = match KeyBindingContextPredicate::parse(planned.predicate) {
-            Ok(predicate) => Rc::new(predicate),
-            Err(e) => {
-                tracing::error!(
-                    predicate = planned.predicate,
-                    error = %e,
-                    "invalid key binding context predicate"
-                );
-                continue;
-            }
+        let predicate = match planned.predicate {
+            Some(src) => match KeyBindingContextPredicate::parse(src) {
+                Ok(predicate) => Some(Rc::new(predicate)),
+                Err(e) => {
+                    tracing::error!(
+                        predicate = src,
+                        error = %e,
+                        "invalid key binding context predicate"
+                    );
+                    continue;
+                }
+            },
+            None => None,
         };
 
         match KeyBinding::load(
             &planned.keystroke,
             planned.action.boxed(),
-            Some(predicate),
+            predicate,
             false,
             None,
             cx,
@@ -349,7 +361,7 @@ mod tests {
         assert!(planned.contains(&Planned {
             keystroke: "a".to_string(),
             action: PlannedAction::Core(Action::Archive),
-            predicate: NORMAL,
+            predicate: Some(NORMAL),
         }));
         assert!(
             !planned.iter().any(|p| {
@@ -361,7 +373,7 @@ mod tests {
         assert!(planned.contains(&Planned {
             keystroke: "secondary-enter".to_string(),
             action: PlannedAction::Core(Action::Send),
-            predicate: SPECIAL,
+            predicate: Some(SPECIAL),
         }));
     }
 
@@ -378,10 +390,10 @@ mod tests {
                 entry.keystroke.contains("secondary-") && entry.keystroke.ends_with("-enter");
             let expected = if is_escape || is_ctrl_enter {
                 special_count += 1;
-                SPECIAL
+                Some(SPECIAL)
             } else {
                 normal_count += 1;
-                NORMAL
+                Some(NORMAL)
             };
 
             assert_eq!(
@@ -393,7 +405,7 @@ mod tests {
         assert!(planned.contains(&Planned {
             keystroke: "secondary-shift-enter".to_string(),
             action: PlannedAction::Core(Action::Send),
-            predicate: SPECIAL,
+            predicate: Some(SPECIAL),
         }));
         assert!(special_count > 0);
         assert!(normal_count > 0);
@@ -414,12 +426,12 @@ mod tests {
         assert!(default_plan.contains(&Planned {
             keystroke: "#".to_string(),
             action: PlannedAction::Core(Action::Delete),
-            predicate: NORMAL,
+            predicate: Some(NORMAL),
         }));
         assert!(default_plan.contains(&Planned {
             keystroke: "shift-#".to_string(),
             action: PlannedAction::Core(Action::Delete),
-            predicate: NORMAL,
+            predicate: Some(NORMAL),
         }));
 
         let overridden = Keymap::from_config(&overrides(&[("archive", "shift+#")])).unwrap();
@@ -466,12 +478,12 @@ mod tests {
         assert!(other.contains(&Planned {
             keystroke: "super-x".to_string(),
             action: PlannedAction::Core(Action::Archive),
-            predicate: NORMAL,
+            predicate: Some(NORMAL),
         }));
         assert!(other.contains(&Planned {
             keystroke: "secondary-x".to_string(),
             action: PlannedAction::Core(Action::Delete),
-            predicate: NORMAL,
+            predicate: Some(NORMAL),
         }));
     }
 
@@ -522,7 +534,21 @@ mod tests {
             vec![Planned {
                 keystroke: "cmd-,".to_string(),
                 action: PlannedAction::OpenSettings,
-                predicate: "Shell",
+                predicate: Some("Shell"),
+            }]
+        );
+
+        let mac_quit: Vec<_> = plan(&defaults, Os::Mac)
+            .into_iter()
+            .filter(|p| p.action == PlannedAction::Quit)
+            .collect();
+
+        assert_eq!(
+            mac_quit,
+            vec![Planned {
+                keystroke: "cmd-q".to_string(),
+                action: PlannedAction::Quit,
+                predicate: None,
             }]
         );
 
@@ -532,6 +558,13 @@ mod tests {
             .collect();
 
         assert!(other_settings.is_empty());
+
+        let other_quit: Vec<_> = plan(&defaults, Os::Other)
+            .into_iter()
+            .filter(|p| p.action == PlannedAction::Quit)
+            .collect();
+
+        assert!(other_quit.is_empty());
     }
 
     #[gpui_kit::test]

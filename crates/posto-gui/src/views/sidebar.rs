@@ -22,7 +22,7 @@ use crate::app::{AppState, SidebarRow, sidebar_rows};
 use crate::keymap;
 use crate::state::Folder;
 use crate::views::input::{Ownership, ValueSync, observe_value};
-use crate::views::{HEAD, RADIUS_SM, categorical_color, pill_colors, role_color, text};
+use crate::views::{HEAD, RADIUS_SM, categorical_color, pill_colors, text};
 
 /// OpenType tabular-numerals font feature (`tnum = 1`) for aligned badge counts.
 fn tabular_nums() -> FontFeatures {
@@ -90,16 +90,21 @@ fn render_eyebrow(title: &'static str, cx: &App) -> impl IntoElement {
 /// Leading visual marker for a sidebar navigation row.
 #[derive(Clone)]
 enum RowMarker {
-    /// Triage focus row (`theme.primary` tint).
-    Triage(IconName),
-    /// Unsure focus row (`theme.warning` tint).
-    Unsure(IconName),
-    /// Standard mailbox role icon tinted via [`role_color`].
-    Role(IconName, String),
-    /// Custom label folder tinted via [`categorical_color`].
-    Label(IconName, String),
+    /// Navigation icon (`theme.primary` when selected, `theme.muted_foreground`
+    /// otherwise) so the sidebar stays calm and scannable.
+    Icon(IconName),
     /// Expanded account sub-row dot tinted by `account_id` via [`categorical_color`].
     AccountDot(String),
+}
+
+/// Icon color for a sidebar navigation row: `theme.primary` when active,
+/// `theme.muted_foreground` when inactive.
+fn row_icon_color(selected: bool, theme: &gpui_kit::component::Theme) -> gpui_kit::Hsla {
+    if selected {
+        theme.primary
+    } else {
+        theme.muted_foreground
+    }
 }
 
 /// Count badge tier for a sidebar row.
@@ -163,21 +168,9 @@ fn render_row(spec: &RowSpec, state: Entity<AppState>, cx: &App) -> impl IntoEle
         theme.sidebar
     };
     let leading = match &spec.marker {
-        RowMarker::Triage(icon) => Icon::new(*icon)
+        RowMarker::Icon(icon) => Icon::new(*icon)
             .size_4()
-            .text_color(theme.primary)
-            .into_any_element(),
-        RowMarker::Unsure(icon) => Icon::new(*icon)
-            .size_4()
-            .text_color(theme.warning)
-            .into_any_element(),
-        RowMarker::Role(icon, role) => Icon::new(*icon)
-            .size_4()
-            .text_color(role_color(Some(role.as_str()), theme))
-            .into_any_element(),
-        RowMarker::Label(icon, name) => Icon::new(*icon)
-            .size_4()
-            .text_color(categorical_color(name, theme))
+            .text_color(row_icon_color(selected, theme))
             .into_any_element(),
         RowMarker::AccountDot(account_id) => div()
             .flex_none()
@@ -511,7 +504,7 @@ impl SidebarView {
         items.push(CachedSidebarItem::Eyebrow("Focus"));
         items.push(CachedSidebarItem::Row(RowSpec {
             key: "triage".into(),
-            marker: RowMarker::Triage(IconName::SquareCheck),
+            marker: RowMarker::Icon(IconName::SquareCheck),
             name: "Triage".into(),
             unread: s.triage as i64,
             badge_tier: BadgeTier::Primary,
@@ -525,7 +518,7 @@ impl SidebarView {
         if classifying || unsure_count > 0 {
             items.push(CachedSidebarItem::Row(RowSpec {
                 key: "unsure".into(),
-                marker: RowMarker::Unsure(IconName::Flag),
+                marker: RowMarker::Icon(IconName::Flag),
                 name: "Unsure".into(),
                 unread: unsure_count as i64,
                 badge_tier: BadgeTier::Warning,
@@ -557,11 +550,7 @@ impl SidebarView {
                     } else {
                         BadgeTier::Muted
                     };
-                    let icon = role_icon(role.as_deref());
-                    let marker = match role {
-                        Some(r) => RowMarker::Role(icon, r),
-                        None => RowMarker::Label(icon, name.clone()),
-                    };
+                    let marker = RowMarker::Icon(role_icon(role.as_deref()));
 
                     items.push(CachedSidebarItem::Row(RowSpec {
                         key: key.clone(),
@@ -623,11 +612,7 @@ impl SidebarView {
             } else {
                 BadgeTier::Muted
             };
-            let icon = role_icon(m.role.as_deref());
-            let marker = match m.role.as_deref() {
-                Some(r) => RowMarker::Role(icon, r.to_string()),
-                None => RowMarker::Label(icon, m.name.clone()),
-            };
+            let marker = RowMarker::Icon(role_icon(m.role.as_deref()));
 
             items.push(CachedSidebarItem::Row(RowSpec {
                 key: format!("{}/{}", m.account_id, m.id),
@@ -827,5 +812,18 @@ mod tests {
         assert_eq!(eyebrow(&roles, 3), None);
         assert_eq!(eyebrow(&[false], 0), Some("Labels"));
         assert_eq!(eyebrow(&[], 0), None);
+    }
+
+    #[gpui_kit::test]
+    fn row_icon_color_simplifies_to_primary_when_selected_and_muted_otherwise(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            let theme = cx.theme();
+
+            assert_eq!(row_icon_color(true, theme), theme.primary);
+            assert_eq!(row_icon_color(false, theme), theme.muted_foreground);
+        });
     }
 }
