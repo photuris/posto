@@ -2230,3 +2230,252 @@ fn ui_elevation_spinner_destructive_confirm_and_keymap_hints(cx: &mut TestAppCon
         "show_palette must be false after pressing remapped Escape chord"
     );
 }
+
+#[gpui_kit::test]
+fn hover_toggle_read_marks_unfocused_read_message_unread_and_stays_unread(cx: &mut TestAppContext) {
+    let (window, state, _order) = seeded_shell(Config::default(), cx);
+
+    // Find a read message in the seeded inbox (e.g. "Lunch Thursday?", default/fx-05).
+    let (read_key, read_ref) = cx.read(|cx| {
+        let s = state.read(cx);
+        let email = s
+            .emails
+            .iter()
+            .find(|e| !e.is_unread())
+            .expect("seeded inbox must contain at least one read message");
+
+        (crate::state::row_key(email), email.msg_ref())
+    });
+
+    assert!(
+        cx.read(|cx| state.read(cx).selected_ref().is_none()),
+        "start with no message focused"
+    );
+
+    // 1. Hover over the read row and click its `row-toggle-read` quick action.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let row_center = window
+            .find((ElementId::from("row"), SharedString::from(read_key.clone())))
+            .bounds()
+            .center();
+        window.pointer_move(row_center, None, cx);
+        window.render_frame(cx);
+        window.click(
+            (
+                ElementId::from("row-toggle-read"),
+                SharedString::from(read_key.clone()),
+            ),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert!(
+        cx.read(|cx| state.read(cx).selected_ref().is_none()),
+        "hover quick action must not focus the message"
+    );
+    let unread_now = cx.read(|cx| {
+        let s = state.read(cx);
+        s.backend
+            .store
+            .email(&read_ref.account_id, &read_ref.id)
+            .unwrap()
+            .unwrap()
+            .is_unread()
+    });
+    assert!(
+        unread_now,
+        "clicking row-toggle-read on an unfocused read message must mark it unread"
+    );
+
+    // Advance the clock past the 1s mark_read_later threshold: must remain unread.
+    cx.executor().advance_clock(Duration::from_millis(1500));
+    cx.run_until_parked();
+
+    let unread_after_wait = cx.read(|cx| {
+        let s = state.read(cx);
+        s.backend
+            .store
+            .email(&read_ref.account_id, &read_ref.id)
+            .unwrap()
+            .unwrap()
+            .is_unread()
+    });
+    assert!(
+        unread_after_wait,
+        "unfocused message marked unread via quick action must remain unread after 1.5s"
+    );
+
+    // 2. Also verify the already-focused case: click a read message (which schedules
+    // mark_read_later), immediately click its row-toggle-read to mark it unread,
+    // advance 1.5s, and verify the cancelled timer does not flip it back to read.
+    let (second_key, second_ref) = cx.read(|cx| {
+        let s = state.read(cx);
+        let email = s
+            .emails
+            .iter()
+            .find(|e| !e.is_unread() && e.msg_ref() != read_ref)
+            .expect("seeded inbox must contain a second read message");
+
+        (crate::state::row_key(email), email.msg_ref())
+    });
+
+    cx.update_window(window, |_, window, cx| {
+        window.click(
+            (
+                ElementId::from("row"),
+                SharedString::from(second_key.clone()),
+            ),
+            cx,
+        );
+        window.render_frame(cx);
+        window.click(
+            (
+                ElementId::from("row-toggle-read"),
+                SharedString::from(second_key.clone()),
+            ),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(
+        cx.read(|cx| state.read(cx).selected_ref()),
+        Some(second_ref.clone())
+    );
+    cx.executor().advance_clock(Duration::from_millis(1500));
+    cx.run_until_parked();
+
+    let focused_still_unread = cx.read(|cx| {
+        let s = state.read(cx);
+        s.backend
+            .store
+            .email(&second_ref.account_id, &second_ref.id)
+            .unwrap()
+            .unwrap()
+            .is_unread()
+    });
+    assert!(
+        focused_still_unread,
+        "focused message marked unread via quick action must stay unread after 1.5s"
+    );
+}
+
+#[gpui_kit::test]
+fn remapped_escape_plain_and_modified_close_palette_without_breaking_search(
+    cx: &mut TestAppContext,
+) {
+    use posto_core::shortcuts::Keymap;
+
+    let (window, state, _order) = seeded_shell(Config::default(), cx);
+
+    // 1. Remapped modified chord `ctrl+q` closes palette from focused filter input.
+    let ctrl_q = Keymap::from_config(&BTreeMap::from([(
+        "escape".to_string(),
+        "ctrl+q".to_string(),
+    )]))
+    .expect("valid ctrl+q keymap");
+    in_app(cx, &state, |s, cx| {
+        s.keymap = ctrl_q;
+        s.apply_keymap(cx);
+    });
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-k", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("palette").is_some());
+        assert_eq!(window.find("palette-filter").focused(), Some(true));
+    })
+    .unwrap();
+    assert!(
+        texts_in(cx, window, "palette-footer")
+            .iter()
+            .any(|t| t == "ctrl+q")
+    );
+
+    cx.update_window(window, |_, window, cx| {
+        window.press("secondary-q", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("palette").is_none(),
+            "ctrl+q must close palette from focused filter input"
+        );
+    })
+    .unwrap();
+    assert!(!cx.read(|cx| state.read(cx).show_palette));
+
+    // 2. Remapped plain single-key chord `q` closes palette from focused filter input.
+    let plain_q = Keymap::from_config(&BTreeMap::from([("escape".to_string(), "q".to_string())]))
+        .expect("valid plain q keymap");
+    in_app(cx, &state, |s, cx| {
+        s.keymap = plain_q;
+        s.apply_keymap(cx);
+    });
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-k", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("palette").is_some());
+        assert_eq!(window.find("palette-filter").focused(), Some(true));
+    })
+    .unwrap();
+    assert!(
+        texts_in(cx, window, "palette-footer")
+            .iter()
+            .any(|t| t == "q")
+    );
+
+    cx.update_window(window, |_, window, cx| {
+        window.press("q", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("palette").is_none(),
+            "plain remapped 'q' must close palette from focused filter input"
+        );
+    })
+    .unwrap();
+    assert!(!cx.read(|cx| state.read(cx).show_palette));
+
+    // 3. Plain `q` must still type normally into the Search input (never close/blur it).
+    cx.update_window(window, |_, window, cx| {
+        window.click("search", cx);
+        assert_eq!(window.find("search").focused(), Some(true));
+        window.press("q", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("search").focused(),
+            Some(true),
+            "typing plain 'q' in Search must keep Search focused"
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        value_of(cx, window, "search"),
+        "q",
+        "plain remapped Escape chord 'q' must still type 'q' into Search"
+    );
+}

@@ -117,7 +117,7 @@ pub fn keymap_bindings(keymap: &Keymap, cx: &App) -> Vec<KeyBinding> {
             if planned.keystroke == "escape" || planned.keystroke.contains('-') {
                 crate::keymap::SPECIAL
             } else {
-                "Shell && !Input && !Confirm && !ContextMenu"
+                "(Shell && !Input && !Confirm && !ContextMenu) || ((Palette > Input) && !Confirm && !ContextMenu)"
             }
         } else {
             planned.predicate
@@ -196,6 +196,7 @@ impl Confirm {
         matches!(
             self.on_accept,
             Accept::Empty(_)
+                | Accept::DeleteRefs(_)
                 | Accept::Action(Action::Delete | Action::DeleteConfirmed | Action::Junk)
         )
     }
@@ -221,6 +222,8 @@ pub(crate) enum StatusTone {
 pub enum Accept {
     /// Runs a keyboard action.
     Action(Action),
+    /// Deletes the given explicit message references without altering selection first.
+    DeleteRefs(Vec<MsgRef>),
     /// Permanently deletes everything in a Trash or Spam folder.
     Empty(Folder),
 }
@@ -1096,6 +1099,10 @@ pub struct AppState {
     pub(crate) list_gen: u64,
     /// Monotonic generation for single-flight background body prefetching.
     pub(crate) prefetch_gen: u64,
+    /// Monotonic generation for the 1-second automatic `mark_read_later` timer;
+    /// bumped whenever focus changes or the focused message is marked unread so
+    /// an earlier timer can never flip a message back to read.
+    pub(crate) read_timer_gen: u64,
     /// Active background body prefetch task, cancelled when replaced or cleared.
     pub(crate) prefetch_task: Option<Task<()>>,
     /// Mirror of `conn_rev`, queued pushes, and in-flight push for reconcile callbacks.
@@ -1223,6 +1230,7 @@ impl AppState {
             draining: false,
             list_gen: 0,
             prefetch_gen: 0,
+            read_timer_gen: 0,
             prefetch_task: None,
             live,
             gate: Arc::new(Mutex::new(())),
@@ -1413,6 +1421,7 @@ impl AppState {
     pub fn accept(&mut self, what: Accept, cx: &mut Context<Self>) {
         match what {
             Accept::Action(a) => self.dispatch(a, false, cx),
+            Accept::DeleteRefs(refs) => self.delete_refs(refs, cx).detach(),
             Accept::Empty(folder) => self.empty_folder(folder, cx).detach(),
         }
     }
@@ -2077,6 +2086,7 @@ impl AppState {
         }
 
         self.cancel_prefetch();
+        self.read_timer_gen = self.read_timer_gen.wrapping_add(1);
         self.refresh_focused_email();
         self.refresh_focused_classification();
 
@@ -2691,13 +2701,17 @@ impl AppState {
         }
     }
 
-    /// Marks `r` as read after one second if it is still focused and unread.
+    /// Marks `r` as read after one second if it is still focused, unread, and
+    /// no newer focus change or explicit mark-unread has cancelled this timer.
     fn mark_read_later(&mut self, r: MsgRef, cx: &mut Context<Self>) -> Task<()> {
+        self.read_timer_gen = self.read_timer_gen.wrapping_add(1);
+        let timer_gen = self.read_timer_gen;
+
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(1)).await;
 
             let mark = this.update(cx, |s, cx| {
-                if s.focus_ref().as_ref() != Some(&r) {
+                if s.read_timer_gen != timer_gen || s.focus_ref().as_ref() != Some(&r) {
                     return None;
                 }
 
@@ -3583,13 +3597,21 @@ impl AppState {
 
     /// Deletes the selection: messages in Trash permanently, the rest into Trash.
     fn delete_selected(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        let refs = self.selected_refs();
+
+        self.delete_refs(refs, cx)
+    }
+
+    /// Deletes explicit `refs`: messages in Trash permanently, the rest into Trash,
+    /// without altering focus/selection unless a focused row leaves the list.
+    fn delete_refs(&mut self, refs: Vec<MsgRef>, cx: &mut Context<Self>) -> Task<()> {
         if self.busy {
             return Task::ready(());
         }
 
         self.busy = true;
 
-        let (destroy, trash) = self.split_trash(self.selected_refs());
+        let (destroy, trash) = self.split_trash(refs);
         let (d, t) = (destroy.len(), trash.len());
 
         if d + t == 0 {
@@ -3689,13 +3711,23 @@ impl AppState {
 
     /// Applies `action` to every selected email.
     fn act_on_selected(&mut self, action: actions::Action, cx: &mut Context<Self>) -> Task<()> {
+        let refs = self.selected_refs();
+
+        self.act_on_refs(refs, action, cx)
+    }
+
+    /// Applies `action` to explicit `refs` with a completion toast.
+    fn act_on_refs(
+        &mut self,
+        refs: Vec<MsgRef>,
+        action: actions::Action,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
         if self.busy {
             return Task::ready(());
         }
 
         self.busy = true;
-
-        let refs = self.selected_refs();
 
         if refs.is_empty() {
             self.busy = false;
@@ -4256,13 +4288,27 @@ impl AppState {
 
     /// Marks every selected email read or unread, flagged or unflagged (`action`).
     pub fn mark_selected(&mut self, action: actions::Action, cx: &mut Context<Self>) {
-        if self.busy {
+        let refs = self.selected_refs();
+
+        self.mark_refs(refs, action, cx);
+    }
+
+    /// Marks explicit `refs` read or unread, flagged or unflagged (`action`)
+    /// without altering focus. Marking the currently focused message unread
+    /// cancels any pending `mark_read_later` timer so it cannot flip back.
+    fn mark_refs(&mut self, refs: Vec<MsgRef>, action: actions::Action, cx: &mut Context<Self>) {
+        if self.busy || refs.is_empty() {
             return;
+        }
+
+        if matches!(action, actions::Action::MarkUnread)
+            && self.focus_ref().as_ref().is_some_and(|f| refs.contains(f))
+        {
+            self.read_timer_gen = self.read_timer_gen.wrapping_add(1);
         }
 
         self.busy = true;
 
-        let refs = self.selected_refs();
         let task = self.apply_local(&refs, action, cx);
 
         cx.spawn(async move |this, cx| {
@@ -4286,6 +4332,61 @@ impl AppState {
             });
         })
         .detach();
+    }
+
+    /// Applies a hovered message-row quick action (`ToggleRead`, `ToggleFlag`,
+    /// `Archive`, or `Delete`) directly to the row identified by `key` without
+    /// changing focus or scheduling `mark_read_later`.
+    pub fn quick_action(&mut self, key: &str, action: Action, cx: &mut Context<Self>) {
+        let Some(r) = MsgRef::parse(key) else {
+            return;
+        };
+
+        match action {
+            Action::ToggleRead => {
+                let Some(email) = self.email_summary(&r) else {
+                    return;
+                };
+                let mark = if email.is_unread() {
+                    actions::Action::MarkRead
+                } else {
+                    actions::Action::MarkUnread
+                };
+
+                self.mark_refs(vec![r], mark, cx);
+            }
+            Action::ToggleFlag => {
+                let Some(email) = self.email_summary(&r) else {
+                    return;
+                };
+                let mark = if email.is_flagged() {
+                    actions::Action::Unflag
+                } else {
+                    actions::Action::Flag
+                };
+
+                self.mark_refs(vec![r], mark, cx);
+            }
+            Action::Archive => {
+                self.act_on_refs(vec![r], actions::Action::Archive, cx)
+                    .detach();
+            }
+            Action::Delete => {
+                let (destroy, trash) = self.split_trash(vec![r.clone()]);
+
+                if let Some(mut prompt) = delete_prompt(destroy.len() + trash.len(), destroy.len())
+                {
+                    prompt.on_accept = Accept::DeleteRefs(vec![r]);
+                    self.confirm = Some(prompt);
+                    cx.notify();
+
+                    return;
+                }
+
+                self.delete_refs(vec![r], cx).detach();
+            }
+            _ => {}
+        }
     }
 
     /// Toggles the selected emails' read (`read`) or flagged state: if any is unread

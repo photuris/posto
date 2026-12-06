@@ -2,10 +2,12 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, Sizable as _, Theme as KitTheme, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement, KeyBinding,
+    App, Context, Entity, FocusHandle, Hsla, InteractiveElement as _, IntoElement, KeyBinding,
     MouseButton, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
     Subscription, TestSupportExt as _, Window, anchored, div, point, px,
 };
@@ -14,7 +16,20 @@ use posto_core::store::EmailSummary;
 
 use crate::app::{AppState, MenuKind, selected_emails};
 use crate::keymap;
+use crate::theme::{ensure_contrast_on, mix_hsla};
 use crate::views::{MENU_MIN_WIDTH, RADIUS_MD, text};
+
+/// Composited `(foreground, hover_bg, active_bg)` colors for destructive
+/// context-menu items, clamping `theme.danger` to at least 4.5:1 WCAG AA
+/// contrast across the resting menu background and tinted hover/active fills.
+pub(crate) fn destructive_menu_colors(theme: &KitTheme) -> (Hsla, Hsla, Hsla) {
+    let menu_bg = theme.background;
+    let hover_bg = mix_hsla(theme.danger, 0.12, menu_bg);
+    let active_bg = mix_hsla(theme.danger, 0.20, menu_bg);
+    let fg = ensure_contrast_on(theme.danger, &[menu_bg, hover_bg, active_bg], 4.5);
+
+    (fg, hover_bg, active_bg)
+}
 
 /// Leading Lucide icon for a message context-menu action.
 fn action_icon(action: Action, label: &str) -> IconName {
@@ -152,22 +167,23 @@ impl ContextMenuView {
         on_click: impl Fn(&mut Window, &mut gpui_kit::App) + 'static,
     ) -> impl IntoElement {
         let theme = cx.theme();
+        let (danger_fg, danger_hover, danger_active) = destructive_menu_colors(theme);
         let icon_color = if destructive {
-            theme.danger
+            danger_fg
         } else {
             theme.muted_foreground
         };
         let label_color = if destructive {
-            theme.danger
+            danger_fg
         } else {
             theme.foreground
         };
         let btn = if destructive {
             let style = ButtonCustomVariant::new(cx)
                 .color(theme.transparent)
-                .foreground(theme.danger)
-                .hover(theme.danger.opacity(0.12))
-                .active(theme.danger.opacity(0.20));
+                .foreground(danger_fg)
+                .hover(danger_hover)
+                .active(danger_active);
 
             Button::new(id).custom(style)
         } else {
@@ -324,5 +340,67 @@ impl Render for ContextMenuView {
                     .child(card),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use gpui_kit::{TestAppContext, WindowAppearance};
+    use posto_core::theme::Theme;
+
+    use super::*;
+    use crate::theme::{apply, contrast_ratio};
+
+    #[gpui_kit::test]
+    fn destructive_menu_text_meets_wcag_aa_on_light_and_dark_surfaces(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+
+        let full_light = Theme {
+            mode: "light".to_string(),
+            colors: BTreeMap::from([
+                ("dark_background".to_string(), "#e6e9ef".to_string()),
+                ("background".to_string(), "#eff1f5".to_string()),
+                ("lighter_background".to_string(), "#ffffff".to_string()),
+                ("foreground".to_string(), "#4c4f69".to_string()),
+                ("muted".to_string(), "#7c7f93".to_string()),
+                ("accent".to_string(), "#fe640b".to_string()),
+                ("red".to_string(), "#d20f39".to_string()),
+                ("green".to_string(), "#40a02b".to_string()),
+                ("blue".to_string(), "#1e66f5".to_string()),
+                ("yellow".to_string(), "#df8e1d".to_string()),
+                ("magenta".to_string(), "#8839ef".to_string()),
+                ("cyan".to_string(), "#04a5e5".to_string()),
+            ]),
+        };
+
+        for (label, theme_opt, appearance) in [
+            (
+                "omarchy full_light",
+                Some(&full_light),
+                WindowAppearance::Light,
+            ),
+            ("kit light", None, WindowAppearance::Light),
+            ("kit dark", None, WindowAppearance::Dark),
+        ] {
+            cx.update(|cx| {
+                apply(theme_opt, appearance, cx);
+                let theme = cx.theme();
+                let (fg, hover_bg, active_bg) = destructive_menu_colors(theme);
+
+                for (surface_name, surface) in [
+                    ("menu_bg", theme.background),
+                    ("hover_bg", hover_bg),
+                    ("active_bg", active_bg),
+                ] {
+                    let ratio = contrast_ratio(fg, surface);
+                    assert!(
+                        ratio >= 4.5,
+                        "{label}: destructive menu contrast on {surface_name} is {ratio:.2} (< 4.5)"
+                    );
+                }
+            });
+        }
     }
 }

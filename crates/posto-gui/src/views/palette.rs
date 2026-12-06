@@ -722,7 +722,7 @@ impl Render for CommandPalette {
         let card = v_flex()
             .id("palette")
             .test_support()
-            .key_context("Modal Picker")
+            .key_context("Modal Picker Palette")
             .w(px(PALETTE_WIDTH))
             .max_h(px(480.0))
             .p(px(12.0))

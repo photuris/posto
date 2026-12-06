@@ -13,13 +13,13 @@ use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Selectable as _, Sizable as _, StyledExt as _, VirtualListScrollHandle,
-    h_flex, v_flex, v_virtual_list,
+    ActiveTheme as _, Icon, Selectable as _, Sizable as _, StyledExt as _, Theme as KitTheme,
+    VirtualListScrollHandle, h_flex, v_flex, v_virtual_list,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, ElementId, Entity, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Pixels, Render, ScrollStrategy, SharedString, Size,
+    AnyElement, App, Context, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, Pixels, Render, ScrollStrategy, SharedString, Size,
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
     px, size,
 };
@@ -31,11 +31,25 @@ use crate::format;
 use crate::keymap;
 use crate::selection::{Click, Selection};
 use crate::state::{Folder, row_key};
-use crate::theme::mix_hsla;
+use crate::theme::{ensure_contrast_on, mix_hsla};
 use crate::views::{
     HEAD, RADIUS_MD, RADIUS_SM, avatar_colors, categorical_color, pill_colors, sidebar, text,
     tray_color,
 };
+
+/// Stepped-down subject ink for read rows, clamped to at least 4.5:1 WCAG AA
+/// contrast against the normal, hover, and active row surfaces.
+pub(crate) fn read_subject_color(theme: &KitTheme) -> Hsla {
+    let bg = theme.background;
+    let hover = mix_hsla(theme.list_hover, f64::from(theme.list_hover.a), bg);
+    let active = mix_hsla(theme.list_active, f64::from(theme.list_active.a), bg);
+
+    ensure_contrast_on(
+        mix_hsla(theme.foreground, 0.78, bg),
+        &[bg, hover, active],
+        4.5,
+    )
+}
 
 /// Base height of a row with sender + subject only (px), excluding the vertical gutter.
 const ROW_BASE_HEIGHT: f32 = 60.0;
@@ -427,7 +441,7 @@ impl MessageListView {
         let subject_color = if row.is_unread {
             theme.foreground
         } else {
-            mix_hsla(theme.foreground, 0.78, theme.background)
+            read_subject_color(theme)
         };
         let divider_color = mix_hsla(theme.border, 0.5, theme.background);
         let avatar = avatar_colors(row.avatar_seed.as_ref(), theme);
@@ -548,8 +562,7 @@ impl MessageListView {
                                 move |_, _, cx| {
                                     cx.stop_propagation();
                                     state.update(cx, |s, cx| {
-                                        s.click_email(read_id.as_ref(), Click::Plain, cx);
-                                        s.dispatch(Action::ToggleRead, false, cx);
+                                        s.quick_action(read_id.as_ref(), Action::ToggleRead, cx);
                                     });
                                 }
                             }),
@@ -570,8 +583,7 @@ impl MessageListView {
                                 move |_, _, cx| {
                                     cx.stop_propagation();
                                     state.update(cx, |s, cx| {
-                                        s.click_email(flag_id.as_ref(), Click::Plain, cx);
-                                        s.dispatch(Action::ToggleFlag, false, cx);
+                                        s.quick_action(flag_id.as_ref(), Action::ToggleFlag, cx);
                                     });
                                 }
                             }),
@@ -588,8 +600,7 @@ impl MessageListView {
                                 move |_, _, cx| {
                                     cx.stop_propagation();
                                     state.update(cx, |s, cx| {
-                                        s.click_email(archive_id.as_ref(), Click::Plain, cx);
-                                        s.dispatch(Action::Archive, false, cx);
+                                        s.quick_action(archive_id.as_ref(), Action::Archive, cx);
                                     });
                                 }
                             }),
@@ -620,8 +631,7 @@ impl MessageListView {
                                     move |_, _, cx| {
                                         cx.stop_propagation();
                                         state.update(cx, |s, cx| {
-                                            s.click_email(delete_id.as_ref(), Click::Plain, cx);
-                                            s.dispatch(Action::Delete, false, cx);
+                                            s.quick_action(delete_id.as_ref(), Action::Delete, cx);
                                         });
                                     }
                                 }),
@@ -1031,5 +1041,68 @@ impl Render for MessageListView {
                     .child(body)
                     .vertical_scrollbar(&self.scroll_handle),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use gpui_kit::{TestAppContext, WindowAppearance};
+    use posto_core::theme::Theme;
+
+    use super::*;
+    use crate::theme::{apply, contrast_ratio};
+
+    #[gpui_kit::test]
+    fn read_subject_color_meets_wcag_aa_on_light_and_dark_surfaces(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+
+        let full_light = Theme {
+            mode: "light".to_string(),
+            colors: BTreeMap::from([
+                ("dark_background".to_string(), "#e6e9ef".to_string()),
+                ("background".to_string(), "#eff1f5".to_string()),
+                ("lighter_background".to_string(), "#ffffff".to_string()),
+                ("foreground".to_string(), "#4c4f69".to_string()),
+                ("muted".to_string(), "#7c7f93".to_string()),
+                ("accent".to_string(), "#fe640b".to_string()),
+                ("red".to_string(), "#d20f39".to_string()),
+                ("green".to_string(), "#40a02b".to_string()),
+                ("blue".to_string(), "#1e66f5".to_string()),
+                ("yellow".to_string(), "#df8e1d".to_string()),
+                ("magenta".to_string(), "#8839ef".to_string()),
+                ("cyan".to_string(), "#04a5e5".to_string()),
+            ]),
+        };
+
+        for (label, theme_opt, appearance) in [
+            (
+                "omarchy full_light",
+                Some(&full_light),
+                WindowAppearance::Light,
+            ),
+            ("kit light", None, WindowAppearance::Light),
+            ("kit dark", None, WindowAppearance::Dark),
+        ] {
+            cx.update(|cx| {
+                apply(theme_opt, appearance, cx);
+                let theme = cx.theme();
+                let fg = read_subject_color(theme);
+                let bg = theme.background;
+                let hover = mix_hsla(theme.list_hover, f64::from(theme.list_hover.a), bg);
+                let active = mix_hsla(theme.list_active, f64::from(theme.list_active.a), bg);
+
+                for (surface_name, surface) in
+                    [("background", bg), ("list_hover", hover), ("list_active", active)]
+                {
+                    let ratio = contrast_ratio(fg, surface);
+                    assert!(
+                        ratio >= 4.5,
+                        "{label}: read_subject_color contrast on {surface_name} is {ratio:.2} (< 4.5)"
+                    );
+                }
+            });
+        }
     }
 }
