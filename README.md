@@ -1,6 +1,6 @@
 # Posto
 
-A bespoke personal email client. Proof of concept: one or more Fastmail (JMAP), Proton Mail, and Gmail accounts, with a GPUI Kit desktop GUI and a scriptable CLI over the same Rust core.
+A bespoke personal email client. Proof of concept: one or more Fastmail (JMAP), Proton Mail, and Gmail accounts, with a GPUI Kit desktop GUI and a scriptable CLI over the same Rust core. Accounts connect and sync in parallel over compressed HTTP/2, while the desktop GUI keeps navigation responsive with off-thread list queries and HTML rendering, an animated sync indicator, and a theme-harmonized semantic color system.
 
 ## Layout
 
@@ -366,8 +366,9 @@ next `classify run` or classifying sync.
 away by itself when the window gets too narrow for the reader, and comes back
 when it widens). In the reader body, `Space`/`PageDown` and
 `Shift+Space`/`PageUp` page through long messages. The message list header
-includes an `Unread` filter pill, the toolbar shows `Syncing…` during
-background syncs, the window title tracks total enabled Inbox unread count
+includes an `Unread` filter pill, the toolbar shows an animated refresh spinner
+with `Syncing…` during background syncs (respecting reduced-motion preferences),
+the window title tracks total enabled Inbox unread count
 (`(N) Posto`), and right-clicking a message or selection opens a full action
 context menu. Delete moves a message to Trash; deleting a message that is
 already in Trash deletes it permanently, after a confirmation. Right-click Trash or
@@ -431,11 +432,11 @@ This builds the latest commit on GitHub, not your local changes. It installs `po
 
 ## Theming
 
-The GUI applies a GPUI Kit theme built from Omarchy's `~/.local/state/omarchy/current/theme/colors.toml` and watches that file for live theme switches. Elsewhere, it follows the system light or dark appearance using the kit's default theme and system fonts.
+The GUI applies a GPUI Kit theme built from Omarchy's `~/.local/state/omarchy/current/theme/colors.toml` and watches that file for live theme switches. It inherits the full Omarchy/OS semantic color palette—using a three-step surface hierarchy, role-tinted sidebar icons, and contrast-verified label pills, tray badges, and avatars—and elsewhere follows the system light or dark appearance using the kit's default theme and system fonts.
 
 ## Mail rendering
 
-The reader sanitises mail HTML in a single pass, strips hidden preheader text, invisible spacer runs, and 1×1 tracking pixels, and unwraps email layout tables while preserving real data tables. Normal mail view draws structured content (headings, paragraphs, horizontal dividers, callout cards, styled action buttons, muted fine-print footers, lists, blockquotes, code blocks, data tables, and rounded hero images) in a centered column adapted to the app theme. Reader Mode flattens callout cards, button boxes, and footer styling into a calm serif reading column while still hiding preheaders and tracking pixels.
+The reader sanitises mail HTML in a single pass off the UI thread (with an LRU render cache and adjacent-message pre-warming), strips hidden preheader text, invisible spacer runs, and 1×1 tracking pixels, and unwraps email layout tables while preserving real data tables. Normal mail view draws structured content (headings, paragraphs, horizontal dividers, callout cards, styled action buttons, muted fine-print footers, lists, blockquotes, code blocks, data tables, and rounded hero images) in a centered column adapted to the app theme. Reader Mode flattens callout cards, button boxes, and footer styling into a calm serif reading column while still hiding preheaders and tracking pixels.
 
 Remote images load only after you allow them ("Load Remote Content", a trusted sender, or the `always` policy). The reader decodes raster images only and never decodes SVG from mail. The reader does not show inline `cid:` images.
 

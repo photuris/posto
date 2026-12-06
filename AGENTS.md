@@ -55,27 +55,48 @@ Read `README.md` first. This file holds what the code does not say.
   `Accept`, not only a key action.
 - GUI shell follows the `gpui-desktop-apps` skill: one `Entity<AppState>`
   holds window state (`Shell` is the root view and observes it), search (with
-  clear button and focused-input/IME protection via `search_replace_rev`) and
-  the panel toggle sit in the sidebar's 44px head, Settings sits in its footer
-  and renders in the main pane (not a modal), `Ctrl+B`
-  (`Action::ToggleSidebar`), `Ctrl+K` (`Action::CommandPalette`), and the
-  sidebar folds below sidebar + list + 360px. `MessageListView` is a virtualised
-  GPUI entity (`v_virtual_list` + `VirtualListScrollHandle`, deterministic
-  single-line chip heights) cached by `(list_rev, Local date)`; `ReaderView`
-  caches single-pass `resolve_body` output by `ReaderCacheKey` (keyed by
-  `body_gen`, verified with `html::count_cleans_on_thread`), caches `serif_font`
-  once, resets scroll on selection change, and supports `ReaderBody` paging.
-  Body prefetch is two-phase and single-flight (read-only `client.body`, then
-  synchronous `commit_prefetch` checking `conn_rev`, `prefetch_gen`,
-  `selected_mailbox`, `list_gen`, focus, and next row). Because the close chord
-  is remappable, the shell draws every layer (composer, palette, pickers,
-  confirmation, context menu) inside its own element tree from `AppState` fields
-  instead of `Root` dialogs; `CommandPalette` guards delivery against stale
-  `palette_openings`, competing overlays, and focus loss. Async core and network
-  work runs through `bridge::Tokio` on a multi-thread Tokio runtime owned by
-  `run()`. Core `Keymap` chords translate into GPUI key bindings scoped by
-  contexts `Shell`, `Input`, `Modal` (`Confirm`, `ContextMenu`, `Picker`),
-  `Composer`, and `ReaderBody`.
+  clear button, 100ms debounce, and focused-input/IME protection via
+  `search_replace_rev`) and the panel toggle sit in the sidebar's 44px head,
+  Settings sits in its footer and renders in the main pane (not a modal),
+  `Ctrl+B` (`Action::ToggleSidebar`), `Ctrl+K` (`Action::CommandPalette`),
+  and the sidebar folds below sidebar + list + 360px. `MessageListView` is a
+  virtualised GPUI entity (`v_virtual_list` + `VirtualListScrollHandle`,
+  deterministic single-line chip heights) cached by `(list_rev, Local date)`;
+  list reloads run asynchronously off-thread (`reload_list`) with
+  `ListQueryIdentity` loading ownership (clearing stale rows on folder/query/
+  filter changes while retaining rows on same-query refreshes), a shared
+  `list_gen` bump in `reload_list_sync`, and `user_selection_rev`-guarded
+  `settle_selection`. `ReaderView` uses a bounded 64-entry LRU `RenderCache`
+  keyed by `(MsgRef, body_content_rev, reader_mode, allow_remote)` (per-message
+  `body_content_rev` only bumps when stored body content changes, verified with
+  `html::count_cleans_on_thread`), off-thread HTML rendering in `load_body`
+  guarded by `body_req_gen` (with 25ms-debounced `±1` speculative warming),
+  caches `serif_font` once, resets scroll on selection change, and supports
+  `ReaderBody` paging. Body prefetch is two-phase and single-flight (read-only
+  `client.body`, then synchronous `commit_prefetch` checking `conn_rev`,
+  `prefetch_gen`, `selected_mailbox`, `list_gen`, focus, and next row). The
+  toolbar shows a GPU-animated `Spinner` refresh icon (`reduce_motion`-aware),
+  and toasts carry explicit outcome-driven `StatusTone` (`Info`, `Success`,
+  `Warning`, `Error`). Because the close chord is remappable, the shell draws
+  every layer (composer, palette, pickers, confirmation, context menu) inside
+  its own element tree from `AppState` fields instead of `Root` dialogs;
+  `CommandPalette` guards delivery against stale `palette_openings`, competing
+  overlays, and focus loss, and scrolls via `palette_child_index` to account
+  for grouped section headers. Async core and network work runs through
+  `bridge::Tokio` on a multi-thread Tokio runtime owned by `run()`. Core
+  `Keymap` chords translate into GPUI key bindings scoped by contexts `Shell`,
+  `Input`, `Modal` (`Confirm`, `ContextMenu`, `Picker`), `Composer`, and
+  `ReaderBody`.
+- Semantic theming (`theme.rs`, `views/mod.rs`): `theme::apply` maps the full
+  Omarchy/OS semantic palette onto `KitTheme` with a 3-step surface hierarchy
+  (`sidebar` recessed chrome < `background` canvas < `secondary` raised cards/
+  headers), sets `accent` as a subtle hover surface fill (never the vivid brand
+  fill, which stays `primary`), populates the `red`, `green`, `blue`, `yellow`,
+  `magenta`, and `cyan` base slots on `KitTheme`, and enforces >=4.5:1 contrast
+  on `link` via `ensure_contrast` / `ensure_contrast_on`. Semantic chrome,
+  pills, and avatars use WCAG-verified `views::{role_color, tray_color,
+  categorical_color, pill_colors, avatar_colors}` rather than raw synthetic
+  hues.
 
 - Classifier trays are config, not code: `classify::Tray` is a key of
   `[classify.trays]` or `spam`, validated with `Tray::parse_in`; Jev's
@@ -126,7 +147,11 @@ Read `README.md` first. This file holds what the code does not say.
   - every job carries `conn_rev` and calls `same_rev` after each
     `get_client`;
   - `connect_with` takes the revision captured with its config snapshot;
-  - `reload_list` keeps only the newest load (`AppState.list_gen`).
+  - `sync_pass` connects distinct accounts concurrently via the per-account
+    `AppState::connecting` mutex map and runs post-sync `reconcile`
+    concurrently across accounts (`join_all`);
+  - `reload_list` and `reload_list_sync` both bump `AppState.list_gen`, and
+    async `reload_list` keeps only the newest load (`ListQueryIdentity`).
 
   Not covered: a push that has not run before quit is lost; the next
   reconcile shows the server's state.
@@ -171,7 +196,11 @@ Read `README.md` first. This file holds what the code does not say.
   one. A table or column change means bumping `SCHEMA_VERSION`; never write a
   data migration for the cache. On file-backed stores, `Store` keeps a separate
   WAL read-only connection (`read_conn`) so UI reads do not block behind write
-  transactions; `emails_fts` is keyed directly by `emails.rowid` (`INDEX 0:=`),
+  transactions, enables `PRAGMA mmap_size=67108864` (64 MiB) on write, WAL
+  read, and read-only connections, and batches multi-account UI reads into
+  `Store::sidebar_snapshot` (mailboxes, unsure counts, and triage counts in one
+  atomic WAL deferred read transaction) and `Store::identities_and_masked_for`;
+  `emails_fts` is keyed directly by `emails.rowid` (`INDEX 0:=`),
   and `emails_account_thread` indexes `(account_id, thread_id)` for triage.
   The one exception is `sender_trays` (sender
   memory, learned from corrections): it is not in `CACHE_TABLES`, survives a
@@ -200,8 +229,11 @@ Read `README.md` first. This file holds what the code does not say.
   (`set_proton` issues a fresh one, never reused, high-water kept across
   `clear_account`), and never writes a non-object blob.
 - Proton refresh tokens are single-use, so one account gets one live
-  `Session`: the GUI's `state::connect_with` connects one account at a time
-  and hands waiters the cached connection; keep it that way. A CLI command
+  `Session`: `AppState::connecting` is a per-account mutex map
+  (`HashMap<String, Arc<tokio::sync::Mutex<()>>>`), so `state::connect_with`
+  strictly serializes concurrent callers for the *same* account and hands
+  waiters the cached connection while connecting distinct accounts concurrently
+  in `sync_pass`; keep it that way. A CLI command
   run while the GUI is open still holds its own copy, so keep such runs short.
 - Error 9101 ("Access token does not have sufficient scope") on a resumed
   session came from `GET /core/v4/keys/salts`, which Proton allows only
@@ -229,7 +261,9 @@ Read `README.md` first. This file holds what the code does not say.
 - Never put the bearer token in an error, log, or debug output. The client
   redacts it from server-controlled text; keep it that way and never format
   deserialisation errors that can embed response bodies.
-- Mail HTML reaches the GUI through a single `ammonia` pass (`html::sanitize`),
+- Mail HTML reaches the GUI through a single `ammonia` pass (`html::sanitize`,
+  reusing `OnceLock<ammonia::Builder<'static>>` builders with a `thread_local!`
+  remote-drop flag reset on every call),
   is normalised and converted to anti-spoofing CommonMark/GFM Markdown by
   `posto_core::mail_doc` (`html::render_mail` for normal mail view,
   `html::render_reader` for Reader Mode), and is rendered by `views::reader` +
@@ -241,7 +275,8 @@ Read `README.md` first. This file holds what the code does not say.
   not `cid:` or `data:image/` and sets `had_remote`. Both `TextView::markdown`
   and `posto-image` resolve images exclusively through
   `views::reader::mail_image_source`, and both it and the remote image client
-  (`bridge::MailImages`) pass only bytes that `image::guess_format` recognises
+  (`bridge::MailImages`, which also holds a 32 MiB bounded LRU cache of
+  validated responses) pass only bytes that `image::guess_format` recognises
   as png, jpeg, gif, webp, bmp or ico: GPUI decodes anything else as SVG, and
   usvg, which also accepts gzip-compressed SVG, reads local files named in an
   SVG `<image>`. Every link, CTA button, and linked hero image routes through
@@ -259,10 +294,17 @@ Read `README.md` first. This file holds what the code does not say.
   Tests use the `_at` / `_with_lock` / `open_memory` entry points and
   `Command::env`, never in-process env mutation (except `config::tests`, which
   serialises behind a mutex).
-- Sync state: `email_state` is captured before initial paging (so arrivals
-  during paging are picked up by the next delta); every `Email/changes` page
-  persists its own `newState`; a `cannotCalculateChanges` error clears the
-  local email cache.
+- Sync state and transport: workspace `reqwest` enables `gzip`, `deflate`, and
+  `http2` (with `tcp_nodelay`). `email_state` is captured before initial paging
+  (so arrivals during paging are picked up by the next delta); every
+  `Email/changes` page persists its own `newState`; a `cannotCalculateChanges`
+  error clears the local email cache. Inside `sync_one`, `sync_mailboxes`,
+  `delta`/`initial`, `identities`, and `masked_emails` run concurrently via
+  non-short-circuiting `tokio::join!` (so all branches finish and persist any
+  rotated Proton credentials before errors return); `jmap::fetch_summaries`
+  streams 100-id chunks with `buffered(4)`, local-count providers skip no-op
+  `recount_mailboxes` when a delta changed nothing, and metadata fetches use
+  higher `IN_FLIGHT` limits (`gmail = 10`, `proton = 6`).
 - `compose::send` matches JMAP responses by method name and call id and
   inspects the implicit `Email/set` response of the submission; a
   sent-but-not-moved-to-Sent result is `Error::Other` so callers never resend.
