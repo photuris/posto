@@ -129,7 +129,9 @@ fn select_merged(cx: &mut TestAppContext, state: &Entity<AppState>, key: &str, r
         s.reload_mailboxes(cx);
         s.selected_mailbox = Some(Folder::Merged { key: key.into() });
         s.reload_list(cx).detach();
-
+    });
+    cx.run_until_parked();
+    in_app(cx, state, |s, _| {
         let mut order = s.list_order();
 
         if reverse {
@@ -526,11 +528,15 @@ fn message_menu_archives_the_selection_it_was_opened_on(cx: &mut TestAppContext)
 
     posto_core::fixtures::seed(&store).unwrap();
 
-    let keys: Vec<String> = in_app(cx, &state, |s, cx| {
+    in_app(cx, &state, |s, cx| {
         s.reload_mailboxes(cx);
         s.reload_list(cx).detach();
-
-        s.emails
+    });
+    cx.run_until_parked();
+    let keys: Vec<String> = cx.read(|cx| {
+        state
+            .read(cx)
+            .emails
             .iter()
             .take(3)
             .map(|e| e.msg_ref().to_string())
@@ -593,14 +599,16 @@ fn unsubscribe_posts_once_or_writes_to_the_list(cx: &mut TestAppContext) {
 
     posto_core::fixtures::seed(&store).unwrap();
 
-    let r = in_app(cx, &state, |s, cx| {
+    in_app(cx, &state, |s, cx| {
         s.reload_mailboxes(cx);
         s.selected_mailbox = Some(Folder::Mailbox {
             account_id: "default".into(),
             id: "mb-newsletters".into(),
         });
         s.reload_list(cx).detach();
-
+    });
+    cx.run_until_parked();
+    let r = in_app(cx, &state, |s, cx| {
         let r = s
             .emails
             .iter()
@@ -921,7 +929,9 @@ async fn label_group_refreshes_rows_and_closes_when_selection_leaves(cx: &mut Te
             id: "inbox".into(),
         });
         s.reload_list(cx).detach();
-
+    });
+    cx.run_until_parked();
+    in_app(cx, &state, |s, _| {
         let order = s.list_order();
 
         assert_eq!(order.len(), 2);
@@ -966,14 +976,16 @@ async fn label_group_refreshes_rows_and_closes_when_selection_leaves(cx: &mut Te
     });
 
     // An action pending: the activation is ignored.
-    let step3 = in_app(cx, &state, |s, cx| {
+    in_app(cx, &state, |s, cx| {
         s.show_label_picker = true;
         s.selected_mailbox = Some(Folder::Mailbox {
             account_id: "default".into(),
             id: "promos".into(),
         });
         s.reload_list(cx).detach();
-
+    });
+    cx.run_until_parked();
+    let step3 = in_app(cx, &state, |s, cx| {
         let order = s.list_order();
 
         s.selection = Selection {
@@ -1133,13 +1145,15 @@ async fn label_from_merged_view_removes_every_member_and_names_missing_accounts(
         assert!(s.show_label_picker);
     });
 
-    let step2 = in_app(cx, &state, |s, cx| {
+    in_app(cx, &state, |s, cx| {
         s.selected_mailbox = Some(Folder::Mailbox {
             account_id: "default".into(),
             id: "rc1".into(),
         });
         s.reload_list(cx).detach();
-
+    });
+    cx.run_until_parked();
+    let step2 = in_app(cx, &state, |s, cx| {
         let only = "default/e2".to_string();
 
         s.selection = Selection {
@@ -2704,7 +2718,9 @@ fn confirmed_permanent_delete_does_not_reenter_state(cx: &mut TestAppContext) {
             id: "mb-trash".into(),
         });
         s.reload_list(cx).detach();
-
+    });
+    cx.run_until_parked();
+    in_app(cx, &state, |s, cx| {
         let key = "default/fx-14".to_string();
 
         s.selection = Selection {
@@ -3148,5 +3164,1159 @@ async fn sign_in_updates_cached_account_chip_without_list_reload(cx: &mut TestAp
     assert!(
         !after.iter().any(|t| t == "default"),
         "stale slug chip remained after finish_sign_in: {after:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn connect_locks_parallelize_distinct_accounts_and_serialize_same_account(cx: &mut TestAppContext) {
+    use std::sync::atomic::AtomicUsize;
+
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const NAME: &str =
+        "ui_tests::state::connect_locks_parallelize_distinct_accounts_and_serialize_same_account";
+
+    if !isolated_child() {
+        return rerun_isolated(NAME);
+    }
+
+    cx.executor().allow_parking();
+
+    let server = runtime().block_on(async {
+        let server = Arc::new(MockServer::start().await);
+
+        mount_sessions(&server, Duration::from_millis(250)).await;
+        Mock::given(method("POST"))
+            .and(path("/api"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "methodResponses": [] })),
+            )
+            .mount(&server)
+            .await;
+
+        server
+    });
+
+    let mut cfg = Config::default();
+    cfg.accounts[0].id = "a".into();
+    cfg.accounts[0].email = "a@example.com".into();
+    cfg.accounts[0].session_url = format!("{}/session", server.uri());
+    let mut acc_b = Account::new("b", "b@example.com");
+    acc_b.session_url = format!("{}/slow-session", server.uri());
+    cfg.add_account(acc_b).unwrap();
+    cfg.sync.refresh_minutes = 0;
+
+    Secrets::set_token("a", "tok-a").unwrap();
+    Secrets::set_token("b", "tok-b").unwrap();
+
+    let (window, state) = setup(backend_with(cfg), cx);
+
+    // Edge inputs for connect_lock: "", "   ", duplicated "a", distinct "a" vs "b".
+    in_app(cx, &state, |s, _| {
+        let l_empty = s.connect_lock("");
+        let l_ws = s.connect_lock("   ");
+        let l_a1 = s.connect_lock("a");
+        let l_a2 = s.connect_lock("a");
+        let l_b = s.connect_lock("b");
+
+        assert!(!Arc::ptr_eq(&l_empty, &l_ws));
+        assert!(Arc::ptr_eq(&l_a1, &l_a2));
+        assert!(!Arc::ptr_eq(&l_a1, &l_b));
+    });
+
+    // (a) Two concurrent connect_with calls on distinct accounts ("a", "b") pass a
+    //     2-party tokio::sync::Barrier concurrently (a single shared mutex deadlocks).
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let url = format!("{}/session", server.uri());
+    let done_a: Rc<RefCell<Option<posto_core::Result<Arc<Connection>>>>> =
+        Rc::new(RefCell::new(None));
+    let done_b: Rc<RefCell<Option<posto_core::Result<Arc<Connection>>>>> =
+        Rc::new(RefCell::new(None));
+
+    {
+        let (da, db) = (done_a.clone(), done_b.clone());
+        let (ba, bb) = (barrier.clone(), barrier.clone());
+        let (ua, ub) = (url.clone(), url.clone());
+
+        in_app(cx, &state, |s, cx| {
+            let rev = s.backend.conn_rev;
+            let ta = s.connect_with(
+                "a",
+                rev,
+                async move {
+                    tokio::time::timeout(Duration::from_secs(2), ba.wait())
+                        .await
+                        .map_err(|_| Error::Other("barrier timed out for account a".into()))?;
+                    Connection::connect_jmap(&ua, "tok-a").await
+                },
+                cx,
+            );
+            let tb = s.connect_with(
+                "b",
+                rev,
+                async move {
+                    tokio::time::timeout(Duration::from_secs(2), bb.wait())
+                        .await
+                        .map_err(|_| Error::Other("barrier timed out for account b".into()))?;
+                    Connection::connect_jmap(&ub, "tok-b").await
+                },
+                cx,
+            );
+
+            cx.spawn(async move |_, _| {
+                *da.borrow_mut() = Some(ta.await);
+            })
+            .detach();
+            cx.spawn(async move |_, _| {
+                *db.borrow_mut() = Some(tb.await);
+            })
+            .detach();
+        });
+    }
+
+    drive(cx, window, &state, |_| {
+        done_a.borrow().is_some() && done_b.borrow().is_some()
+    });
+    assert!(
+        done_a.borrow().as_ref().unwrap().is_ok(),
+        "account a connect failed: {:?}",
+        done_a.borrow()
+    );
+    assert!(
+        done_b.borrow().as_ref().unwrap().is_ok(),
+        "account b connect failed: {:?}",
+        done_b.borrow()
+    );
+
+    // (b) Two concurrent connect_with calls on the SAME account ("same") invoke
+    //     the maker ONCE and return Arc::ptr_eq-equal connections.
+    let maker_calls = Arc::new(AtomicUsize::new(0));
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+    let gate_rx = Arc::new(tokio::sync::Mutex::new(Some(gate_rx)));
+    let same_1: Rc<RefCell<Option<posto_core::Result<Arc<Connection>>>>> =
+        Rc::new(RefCell::new(None));
+    let same_2: Rc<RefCell<Option<posto_core::Result<Arc<Connection>>>>> =
+        Rc::new(RefCell::new(None));
+
+    {
+        let (s1, s2) = (same_1.clone(), same_2.clone());
+        let (c1, c2) = (maker_calls.clone(), maker_calls.clone());
+        let (g1, g2) = (gate_rx.clone(), gate_rx.clone());
+        let (u1, u2) = (url.clone(), url.clone());
+
+        in_app(cx, &state, |s, cx| {
+            let rev = s.backend.conn_rev;
+            let t1 = s.connect_with(
+                "same",
+                rev,
+                async move {
+                    c1.fetch_add(1, Ordering::SeqCst);
+                    if let Some(rx) = g1.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                    Connection::connect_jmap(&u1, "tok-same").await
+                },
+                cx,
+            );
+            let t2 = s.connect_with(
+                "same",
+                rev,
+                async move {
+                    c2.fetch_add(1, Ordering::SeqCst);
+                    if let Some(rx) = g2.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                    Connection::connect_jmap(&u2, "tok-same").await
+                },
+                cx,
+            );
+
+            cx.spawn(async move |_, _| {
+                *s1.borrow_mut() = Some(t1.await);
+            })
+            .detach();
+            cx.spawn(async move |_, _| {
+                *s2.borrow_mut() = Some(t2.await);
+            })
+            .detach();
+        });
+    }
+
+    // Wait until the first maker has entered, then release it.
+    drive(cx, window, &state, |_| {
+        maker_calls.load(Ordering::SeqCst) >= 1
+    });
+    let _ = gate_tx.send(());
+    drive(cx, window, &state, |_| {
+        same_1.borrow().is_some() && same_2.borrow().is_some()
+    });
+
+    assert_eq!(
+        maker_calls.load(Ordering::SeqCst),
+        1,
+        "same-account concurrent connects must invoke maker exactly once"
+    );
+    let conn1 = same_1.borrow().as_ref().unwrap().as_ref().unwrap().clone();
+    let conn2 = same_2.borrow().as_ref().unwrap().as_ref().unwrap().clone();
+    assert!(
+        Arc::ptr_eq(&conn1, &conn2),
+        "same-account concurrent callers must share the exact cached Arc<Connection>"
+    );
+
+    // (c) Bumping conn_rev mid-connect causes sync_pass post-join rejection with
+    //     zero sync API requests sent.
+    in_app(cx, &state, |s, cx| s.reset_clients(cx));
+    let rev_before_sync = cx.read(|cx| state.read(cx).backend.conn_rev);
+    change_settings_when_requested(cx, &state, server.clone(), "/slow-session");
+
+    let sync_done = Rc::new(Cell::new(false));
+    let sync_done_flag = sync_done.clone();
+
+    in_app(cx, &state, |s, cx| {
+        let task = s.run_sync(true, cx);
+
+        cx.spawn(async move |_, _| {
+            task.await;
+            sync_done_flag.set(true);
+        })
+        .detach();
+    });
+    drive(cx, window, &state, |_| sync_done.get());
+
+    assert!(
+        cx.read(|cx| state.read(cx).backend.conn_rev) > rev_before_sync,
+        "conn_rev must have bumped mid-connect"
+    );
+    assert!(
+        api_methods(&server).is_empty(),
+        "sync_pass must send zero sync requests after mid-connect conn_rev bump: {:?}",
+        api_methods(&server)
+    );
+}
+
+#[gpui_kit::test]
+fn reload_list_async_races_loading_ownership_and_sync_invalidation(cx: &mut TestAppContext) {
+    use std::sync::Mutex as StdMutex;
+
+    use crate::app::{ListLoadGateAction, ListQueryIdentity};
+
+    let mut cfg = Config::default();
+    cfg.sync.refresh_minutes = 0;
+
+    let mut ui = backend_with(cfg);
+    ui.ui_test = true;
+
+    let (window, state) = setup(ui, cx);
+    let store = cx.read(|cx| state.read(cx).backend.store.clone());
+
+    let inbox_folder = Folder::Mailbox {
+        account_id: "default".into(),
+        id: "in".into(),
+    };
+    let archive_folder = Folder::Mailbox {
+        account_id: "default".into(),
+        id: "arch".into(),
+    };
+
+    let make_email = |id: &str, ts: &str, mbs: &[&str]| EmailSummary {
+        account_id: "default".into(),
+        id: id.into(),
+        thread_id: format!("t-{id}"),
+        received_at: ts.into(),
+        from: vec![],
+        to: vec![],
+        cc: vec![],
+        subject: format!("Subject {id}"),
+        preview: String::new(),
+        size: 0,
+        has_attachment: false,
+        mailbox_ids: mbs.iter().map(|s| (*s).to_string()).collect(),
+        keywords: vec![],
+    };
+    let put_body = |id: &str, text: &str| {
+        store
+            .put_body(
+                "default",
+                &posto_core::store::EmailBody {
+                    email_id: id.into(),
+                    text: Some(text.into()),
+                    html: None,
+                    attachments: vec![],
+                    message_id: vec![],
+                    in_reply_to: vec![],
+                    references: vec![],
+                    reply_to: vec![],
+                    unsubscribe: None,
+                },
+            )
+            .unwrap();
+    };
+
+    store
+        .upsert_mailboxes(&[
+            named_box("default", "in", "Inbox", Some("inbox"), None),
+            named_box("default", "arch", "Archive", Some("archive"), None),
+        ])
+        .unwrap();
+    store
+        .upsert_emails(&[
+            make_email("e1", "2026-10-12T10:05:00Z", &["in"]),
+            make_email("e2", "2026-10-12T10:04:00Z", &["in"]),
+            make_email("e3", "2026-10-12T10:03:00Z", &["in"]),
+            make_email("e4", "2026-10-12T10:02:00Z", &["arch"]),
+            make_email("e5", "2026-10-12T10:01:00Z", &["arch"]),
+        ])
+        .unwrap();
+    for id in ["e1", "e2", "e3", "e4", "e5"] {
+        put_body(id, &format!("Body of {id}"));
+    }
+
+    in_app(cx, &state, |s, cx| {
+        s.reload_mailboxes(cx);
+        s.select_mailbox(inbox_folder.clone(), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| state.read(cx).list_order()),
+        vec!["default/e1", "default/e2", "default/e3"]
+    );
+
+    // Helper to install a one-shot gate matching `target_folder`.
+    let install_gate =
+        |cx: &mut TestAppContext, state: &Entity<AppState>, target_folder: Folder| {
+            let (enter_tx, enter_rx) = tokio::sync::oneshot::channel::<()>();
+            let (rel_tx, rel_rx) = tokio::sync::oneshot::channel::<Option<String>>();
+            let slot = Arc::new(StdMutex::new(Some((enter_tx, rel_rx))));
+            let slot_hook = slot.clone();
+            in_app(cx, state, |s, _| {
+                s.list_load_gate = Some(Arc::new(move |_gen, id: &ListQueryIdentity| {
+                    if id.folder.as_ref() == Some(&target_folder) {
+                        slot_hook.lock().unwrap().take().map(|(entered, release)| {
+                            ListLoadGateAction {
+                                entered: Some(entered),
+                                release,
+                            }
+                        })
+                    } else {
+                        None
+                    }
+                }));
+            });
+            (enter_rx, rel_tx)
+        };
+
+    // (a) Folder switch A -> B: while B is held, render a frame and assert emails
+    //     is empty (list_loading == true) so A's rows are not clickable.
+    let (mut b_enter, b_rel) = install_gate(cx, &state, archive_folder.clone());
+    in_app(cx, &state, |s, cx| {
+        s.select_mailbox(archive_folder.clone(), cx);
+    });
+    cx.run_until_parked();
+    assert!(b_enter.try_recv().is_ok());
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find((ElementId::from("row"), "default/e1"))
+                .is_none(),
+            "previous folder's row must not be rendered or clickable while B is loading"
+        );
+    })
+    .unwrap();
+    cx.read(|cx| {
+        let s = state.read(cx);
+        assert!(
+            s.emails.is_empty(),
+            "emails must be cleared on folder switch"
+        );
+        assert!(s.list_loading, "list_loading must be true while B is held");
+    });
+
+    let _ = b_rel.send(None);
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| state.read(cx).list_order()),
+        vec!["default/e4", "default/e5"]
+    );
+    assert!(!cx.read(|cx| state.read(cx).list_loading));
+
+    // (b) Stale generation (success variant AND error variant): hold A, commit B,
+    //     release A -> emails/list_rev/status still reflect B.
+    for inject_err in [None, Some("stale boom".to_string())] {
+        let (mut a_enter, a_rel) = install_gate(cx, &state, inbox_folder.clone());
+        in_app(cx, &state, |s, cx| {
+            s.select_mailbox(inbox_folder.clone(), cx);
+        });
+        cx.run_until_parked();
+        assert!(a_enter.try_recv().is_ok());
+
+        in_app(cx, &state, |s, cx| {
+            s.list_load_gate = None;
+            s.select_mailbox(archive_folder.clone(), cx);
+        });
+        cx.run_until_parked();
+
+        let (rev_b, status_b) = cx.read(|cx| {
+            let s = state.read(cx);
+            (s.list_rev, s.status.clone())
+        });
+        assert_eq!(
+            cx.read(|cx| state.read(cx).list_order()),
+            vec!["default/e4", "default/e5"]
+        );
+
+        let _ = a_rel.send(inject_err);
+        cx.run_until_parked();
+
+        cx.read(|cx| {
+            let s = state.read(cx);
+            assert_eq!(s.list_order(), vec!["default/e4", "default/e5"]);
+            assert_eq!(s.list_rev, rev_b);
+            assert_eq!(s.status, status_b);
+            assert!(!s.list_loading);
+        });
+    }
+
+    // (c) Optimistic sync invalidation: hold async Inbox reload G, perform optimistic
+    //     Archive (settle_selection_now -> reload_list_sync -> G+1), assert immediate
+    //     next-row selection, then release held G and assert archived row does NOT reappear.
+    in_app(cx, &state, |s, cx| {
+        s.select_mailbox(inbox_folder.clone(), cx);
+    });
+    cx.run_until_parked();
+    in_app(cx, &state, |s, cx| {
+        s.click_email("default/e1", Click::Plain, cx);
+    });
+    cx.run_until_parked();
+
+    let (mut g_enter, g_rel) = install_gate(cx, &state, inbox_folder.clone());
+    in_app(cx, &state, |s, cx| s.reload_list(cx).detach());
+    cx.run_until_parked();
+    assert!(g_enter.try_recv().is_ok());
+
+    in_app(cx, &state, |s, cx| {
+        s.list_load_gate = None;
+        s.dispatch(Action::Archive, false, cx);
+    });
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let s = state.read(cx);
+        assert_eq!(s.list_order(), vec!["default/e2", "default/e3"]);
+        assert_eq!(s.selection.focus.as_deref(), Some("default/e2"));
+    });
+
+    // Release held pre-archive reload G: e1 must NOT reappear!
+    let _ = g_rel.send(None);
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| state.read(cx).list_order()),
+        vec!["default/e2", "default/e3"],
+        "stale async reload G must not restore optimistically archived row"
+    );
+
+    // (d) Positive settle_selection continuation: remove focused row e2, hold its
+    //     settlement reload, release with zero user input -> e3 and its body are selected.
+    store.delete_emails("default", &["e2".into()]).unwrap();
+    let (mut pos_enter, pos_rel) = install_gate(cx, &state, inbox_folder.clone());
+    let pos_task = in_app(cx, &state, |s, cx| s.settle_selection(async { Ok(()) }, cx));
+    cx.run_until_parked();
+    assert!(pos_enter.try_recv().is_ok());
+
+    let _ = pos_rel.send(None);
+    cx.run_until_parked();
+    drop(pos_task);
+    cx.read(|cx| {
+        let s = state.read(cx);
+        assert_eq!(
+            s.selection.focus.as_deref(),
+            Some("default/e3"),
+            "positive settle_selection must advance focus to next row e3"
+        );
+        assert_eq!(
+            s.body.as_ref().map(|(r, _)| r),
+            Some(&MsgRef::new("default", "e3")),
+            "positive settle_selection must load the newly focused row's body"
+        );
+    });
+
+    // (e) Negative settle_selection guards: (i) folder switch, (ii) manual focus
+    //     change, and (iii) manual multi-selection membership change keeping same focus.
+    store
+        .upsert_emails(&[
+            make_email("f1", "2026-10-12T11:03:00Z", &["in"]),
+            make_email("f2", "2026-10-12T11:02:00Z", &["in"]),
+            make_email("f3", "2026-10-12T11:01:00Z", &["in"]),
+        ])
+        .unwrap();
+    in_app(cx, &state, |s, cx| {
+        s.list_load_gate = None;
+        s.reload_list(cx).detach();
+    });
+    cx.run_until_parked();
+
+    // (e)(i) Folder switch while settle_selection reload is held.
+    in_app(cx, &state, |s, cx| {
+        s.click_email("default/f1", Click::Plain, cx);
+    });
+    cx.run_until_parked();
+    store.delete_emails("default", &["f1".into()]).unwrap();
+    let (mut e1_enter, e1_rel) = install_gate(cx, &state, inbox_folder.clone());
+    let e1_task = in_app(cx, &state, |s, cx| s.settle_selection(async { Ok(()) }, cx));
+    cx.run_until_parked();
+    assert!(e1_enter.try_recv().is_ok());
+
+    in_app(cx, &state, |s, cx| {
+        s.list_load_gate = None;
+        s.select_mailbox(archive_folder.clone(), cx);
+    });
+    cx.run_until_parked();
+    let _ = e1_rel.send(None);
+    cx.run_until_parked();
+    drop(e1_task);
+    cx.read(|cx| {
+        let s = state.read(cx);
+        assert_eq!(s.selected_mailbox, Some(archive_folder.clone()));
+        assert_ne!(
+            s.selection.focus.as_deref(),
+            Some("default/f2"),
+            "settle_selection must not clobber selection after folder switch"
+        );
+    });
+
+    // (e)(ii) Manual focus change while settle_selection reload is held.
+    in_app(cx, &state, |s, cx| {
+        s.select_mailbox(inbox_folder.clone(), cx);
+    });
+    cx.run_until_parked();
+    in_app(cx, &state, |s, cx| {
+        s.click_email("default/f2", Click::Plain, cx);
+    });
+    cx.run_until_parked();
+    let (mut e2_enter, e2_rel) = install_gate(cx, &state, inbox_folder.clone());
+    let e2_task = in_app(cx, &state, |s, cx| s.settle_selection(async { Ok(()) }, cx));
+    cx.run_until_parked();
+    assert!(e2_enter.try_recv().is_ok());
+
+    in_app(cx, &state, |s, cx| {
+        s.click_email("default/e3", Click::Plain, cx);
+    });
+    let _ = e2_rel.send(None);
+    cx.run_until_parked();
+    drop(e2_task);
+    assert_eq!(
+        cx.read(|cx| state.read(cx).selection.focus.as_deref().map(String::from)),
+        Some("default/e3".to_string()),
+        "settle_selection must not clobber manual focus change"
+    );
+
+    // (e)(iii) Manual multi-selection membership change keeping the SAME focus.
+    in_app(cx, &state, |s, cx| {
+        s.click_email("default/f2", Click::Plain, cx);
+        s.click_email("default/f3", Click::Toggle, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| state.read(cx).selection.focus.as_deref().map(String::from)),
+        Some("default/f3".to_string())
+    );
+    assert_eq!(cx.read(|cx| state.read(cx).selection.ids.len()), 2);
+
+    // Remove f2 & f3 from store so restore_selection WOULD move focus to e3 if it ran.
+    store
+        .delete_emails("default", &["f2".into(), "f3".into()])
+        .unwrap();
+    let (mut e3_enter, e3_rel) = install_gate(cx, &state, inbox_folder.clone());
+    let e3_task = in_app(cx, &state, |s, cx| s.settle_selection(async { Ok(()) }, cx));
+    cx.run_until_parked();
+    assert!(e3_enter.try_recv().is_ok());
+
+    // Collapse multi-selection via Escape: ids shrinks [f2, f3] -> [f3], focus STAYS f3!
+    in_app(cx, &state, |s, cx| {
+        s.dispatch(Action::Escape, false, cx);
+    });
+    cx.read(|cx| {
+        let s = state.read(cx);
+        assert_eq!(s.selection.focus.as_deref(), Some("default/f3"));
+        assert_eq!(s.selection.ids, vec!["default/f3".to_string()]);
+    });
+
+    let _ = e3_rel.send(None);
+    cx.run_until_parked();
+    drop(e3_task);
+    assert_eq!(
+        cx.read(|cx| state.read(cx).selection.focus.as_deref().map(String::from)),
+        Some("default/f3".to_string()),
+        "settle_selection must skip restore_selection when multi-selection membership changed even with unchanged focus"
+    );
+}
+
+#[gpui_kit::test]
+fn sync_pass_parallel_reconcile_and_sidebar_cache_invalidation(cx: &mut TestAppContext) {
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::AtomicUsize;
+
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    const NAME: &str =
+        "ui_tests::state::sync_pass_parallel_reconcile_and_sidebar_cache_invalidation";
+
+    if !isolated_child() {
+        return rerun_isolated(NAME);
+    }
+
+    cx.executor().allow_parking();
+
+    // ── Part (a) & (b): inbox_unread_cache clamping & sidebar_rev invalidation ──
+    let mut cfg = Config::default();
+    cfg.accounts[0].id = "a".into();
+    cfg.accounts[0].name = "Alpha".into();
+    cfg.accounts[0].email = "a@example.com".into();
+    cfg.accounts[0].enabled = false;
+    let mut acc_b = Account::new("b", "b@example.com");
+    acc_b.name = "Beta".into();
+    acc_b.enabled = false;
+    cfg.add_account(acc_b).unwrap();
+    let mut acc_disabled = Account::new("disabled", "d@example.com");
+    acc_disabled.enabled = false;
+    cfg.add_account(acc_disabled).unwrap();
+    cfg.classify.enabled = false;
+    cfg.sync.refresh_minutes = 0;
+
+    let mut ui = backend_with(cfg);
+    ui.ui_test = true;
+
+    let (window, state) = setup(ui, cx);
+    let store = cx.read(|cx| state.read(cx).backend.store.clone());
+
+    let mb_unread =
+        |account: &str, id: &str, name: &str, role: Option<&str>, unread: i64| Mailbox {
+            account_id: account.into(),
+            id: id.into(),
+            name: name.into(),
+            role: role.map(String::from),
+            parent_id: None,
+            sort_order: 0,
+            total: unread.max(0),
+            unread,
+        };
+
+    store
+        .upsert_mailboxes(&[
+            mb_unread("a", "a-in1", "Inbox", Some("inbox"), 2),
+            mb_unread("a", "a-in2", "Inbox 2", Some("inbox"), 1),
+            mb_unread("a", "a-neg", "Inbox Neg", Some("inbox"), -3),
+            mb_unread("a", "a-arch", "Archive", Some("archive"), 5),
+            mb_unread("b", "b-in", "Inbox", Some("inbox"), 4),
+            mb_unread("disabled", "d-in", "Inbox", Some("inbox"), 9),
+        ])
+        .unwrap();
+
+    // 0 enabled accounts -> 0 unread.
+    in_app(cx, &state, |s, cx| s.reload_mailboxes(cx));
+    cx.read(|cx| {
+        let s = state.read(cx);
+        assert_eq!(s.inbox_unread_cache, 0);
+        assert_eq!(crate::app::window_title(s.inbox_unread_cache), "Posto");
+    });
+
+    // 1 enabled account ("a": [2, 1, -3] => 3).
+    in_app(cx, &state, |s, cx| {
+        s.backend.cfg.accounts[0].enabled = true;
+        s.reload_mailboxes(cx);
+    });
+    cx.read(|cx| {
+        let s = state.read(cx);
+        assert_eq!(s.inbox_unread_cache, 3);
+        assert_eq!(crate::app::window_title(s.inbox_unread_cache), "(3) Posto");
+    });
+
+    // 2 enabled accounts ("a": [2, 1, -3] + "b": [4] => 7, NOT 4 from group sum!).
+    in_app(cx, &state, |s, cx| {
+        s.backend.cfg.accounts[1].enabled = true;
+        s.reload_mailboxes(cx);
+    });
+    cx.read(|cx| {
+        let s = state.read(cx);
+        assert_eq!(
+            s.inbox_unread_cache, 7,
+            "inbox_unread_cache must preserve per-mailbox negative clamping ([2,1,-3]+[4]=7)"
+        );
+        assert_eq!(crate::app::window_title(s.inbox_unread_cache), "(7) Posto");
+    });
+
+    // (b) sidebar_rev invalidation:
+    //     - unchanged frames skip rebuilding cached rows;
+    //     - zero-count Unsure appears when classify is toggled on;
+    //     - expanded account row updates when display name changes via reset_clients without mailbox reload.
+    let sidebar_rebuilds = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            gpui_kit::base::Root::read(window, cx)
+                .view()
+                .clone()
+                .downcast::<crate::app::Shell>()
+                .unwrap()
+                .read(cx)
+                .sidebar()
+                .unwrap()
+                .read(cx)
+                .rebuild_count()
+        })
+        .unwrap()
+    };
+
+    cx.update_window(window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    let rebuilds_before = sidebar_rebuilds(cx);
+    in_app(cx, &state, |s, cx| s.set_status("unrelated", cx));
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    assert_eq!(
+        sidebar_rebuilds(cx),
+        rebuilds_before,
+        "unrelated state update must not rebuild cached sidebar rows"
+    );
+    assert!(
+        !texts_in(cx, window, "sidebar")
+            .iter()
+            .any(|t| t == "Unsure"),
+        "Unsure must be hidden when classify is off and count is 0"
+    );
+
+    in_app(cx, &state, |s, cx| {
+        s.backend.cfg.classify.enabled = true;
+        s.save_config(cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        texts_in(cx, window, "sidebar")
+            .iter()
+            .any(|t| t == "Unsure"),
+        "toggling classify.enabled must invalidate sidebar_rev and show zero-count Unsure"
+    );
+    assert!(
+        sidebar_rebuilds(cx) > rebuilds_before,
+        "toggling classify.enabled must rebuild cached sidebar rows"
+    );
+
+    in_app(cx, &state, |s, cx| {
+        s.toggle_expanded("role:inbox", cx);
+    });
+    cx.run_until_parked();
+    let before_rename = texts_in(cx, window, "sidebar");
+    assert!(
+        before_rename.iter().any(|t| t.contains("Alpha")),
+        "expanded inbox must list Alpha: {before_rename:?}"
+    );
+
+    // Rename account display name via reset_clients WITHOUT calling reload_mailboxes.
+    in_app(cx, &state, |s, cx| {
+        s.backend.cfg.accounts[0].name = "RenamedAccount".into();
+        s.reset_clients(cx);
+    });
+    cx.run_until_parked();
+    let after_rename = texts_in(cx, window, "sidebar");
+    assert!(
+        after_rename.iter().any(|t| t.contains("RenamedAccount")),
+        "display-name rename must invalidate sidebar_rev without reload_mailboxes: {after_rename:?}"
+    );
+    assert!(
+        !after_rename
+            .iter()
+            .any(|t| t.starts_with("Alpha ›") || t == "Alpha"),
+        "old account display name remained in cached sidebar: {after_rename:?}"
+    );
+
+    // ── Part (c): parallel per-account reconcile preserves stale marks & aborts on conn_rev ──
+    struct SyncBarrier {
+        target: usize,
+        arrived: StdMutex<usize>,
+        cv: std::sync::Condvar,
+    }
+
+    impl SyncBarrier {
+        fn new(target: usize) -> Arc<Self> {
+            Arc::new(Self {
+                target,
+                arrived: StdMutex::new(0),
+                cv: std::sync::Condvar::new(),
+            })
+        }
+
+        fn wait_timeout(&self, timeout: Duration) -> bool {
+            let mut guard = self.arrived.lock().unwrap();
+            *guard += 1;
+            if *guard >= self.target {
+                self.cv.notify_all();
+                return true;
+            }
+            let deadline = std::time::Instant::now() + timeout;
+            while *guard < self.target {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    return false;
+                };
+                let (g, res) = self.cv.wait_timeout(guard, rem).unwrap();
+                guard = g;
+                if res.timed_out() && *guard < self.target {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+
+    type HoldEmailGet = Arc<
+        StdMutex<
+            Option<(
+                tokio::sync::oneshot::Sender<()>,
+                std::sync::mpsc::Receiver<()>,
+            )>,
+        >,
+    >;
+
+    struct ReconcileJmap {
+        account_prefix: String,
+        barrier: Arc<SyncBarrier>,
+        hold_email_get: HoldEmailGet,
+        mailbox_gets: Arc<AtomicUsize>,
+    }
+
+    impl Respond for ReconcileJmap {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let calls = body["methodCalls"].as_array().unwrap();
+            let mut responses = Vec::new();
+
+            for call in calls {
+                let name = call[0].as_str().unwrap();
+                let call_id = call[2].as_str().unwrap();
+                match name {
+                    "Mailbox/changes" => {
+                        responses.push(serde_json::json!([
+                            "Mailbox/changes",
+                            {
+                                "accountId": "acc-1",
+                                "oldState": "m1",
+                                "newState": "m1",
+                                "hasMoreChanges": false,
+                                "created": [],
+                                "updated": [],
+                                "destroyed": [],
+                                "updatedProperties": []
+                            },
+                            call_id
+                        ]));
+                    }
+                    "Email/changes" => {
+                        responses.push(serde_json::json!([
+                            "Email/changes",
+                            {
+                                "accountId": "acc-1",
+                                "oldState": "e1",
+                                "newState": "e1",
+                                "hasMoreChanges": false,
+                                "created": [],
+                                "updated": [],
+                                "destroyed": []
+                            },
+                            call_id
+                        ]));
+                    }
+                    "Identity/get" => {
+                        responses.push(serde_json::json!([
+                            "Identity/get",
+                            { "accountId": "acc-1", "state": "i1", "list": [] },
+                            call_id
+                        ]));
+                    }
+                    "Email/get" => {
+                        let passed = self.barrier.wait_timeout(Duration::from_secs(2));
+                        assert!(
+                            passed,
+                            "parallel reconcile barrier timed out for {}",
+                            self.account_prefix
+                        );
+                        if let Some((entered, release)) = self.hold_email_get.lock().unwrap().take()
+                        {
+                            let _ = entered.send(());
+                            let _ = release.recv_timeout(Duration::from_secs(5));
+                        }
+                        let ids: Vec<String> = call[1]["ids"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect();
+                        let list: Vec<serde_json::Value> = ids
+                            .iter()
+                            .map(|id| {
+                                serde_json::json!({
+                                    "id": id,
+                                    "threadId": format!("t-{id}"),
+                                    "receivedAt": "2026-10-12T10:00:00Z",
+                                    "from": [],
+                                    "to": [],
+                                    "cc": [],
+                                    "subject": format!("Server {id}"),
+                                    "preview": "",
+                                    "size": 100,
+                                    "hasAttachment": false,
+                                    "mailboxIds": { "in": true },
+                                    "keywords": {}
+                                })
+                            })
+                            .collect();
+                        responses.push(serde_json::json!([
+                            "Email/get",
+                            { "accountId": "acc-1", "state": "e1", "list": list, "notFound": [] },
+                            call_id
+                        ]));
+                    }
+                    "Mailbox/get" => {
+                        self.mailbox_gets.fetch_add(1, Ordering::SeqCst);
+                        responses.push(serde_json::json!([
+                            "Mailbox/get",
+                            {
+                                "accountId": "acc-1",
+                                "state": "m1",
+                                "list": [
+                                    { "id": "in", "name": "Inbox", "role": "inbox", "sortOrder": 0, "totalEmails": 1, "unreadEmails": 1 },
+                                    { "id": "arch", "name": "Archive", "role": "archive", "sortOrder": 1, "totalEmails": 0, "unreadEmails": 0 }
+                                ]
+                            },
+                            call_id
+                        ]));
+                    }
+                    "Email/set" => {
+                        // Fail push so the stale mark left by skipped reconcile remains observable.
+                        return ResponseTemplate::new(500);
+                    }
+                    other => panic!("unexpected JMAP method {other}"),
+                }
+            }
+
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "methodResponses": responses }))
+        }
+    }
+
+    let barrier = SyncBarrier::new(2);
+    let (a_enter_tx, mut a_enter_rx) = tokio::sync::oneshot::channel();
+    let (a_rel_tx, a_rel_rx) = std::sync::mpsc::channel();
+    let a_mb_gets = Arc::new(AtomicUsize::new(0));
+    let b_mb_gets = Arc::new(AtomicUsize::new(0));
+
+    let (srv_a, client_a, srv_b, client_b) = runtime().block_on(async {
+        let srv_a = MockServer::start().await;
+        let srv_b = MockServer::start().await;
+
+        mount_sessions(&srv_a, Duration::ZERO).await;
+        mount_sessions(&srv_b, Duration::ZERO).await;
+
+        Mock::given(method("POST"))
+            .and(path("/api"))
+            .respond_with(ReconcileJmap {
+                account_prefix: "a".into(),
+                barrier: barrier.clone(),
+                hold_email_get: Arc::new(StdMutex::new(Some((a_enter_tx, a_rel_rx)))),
+                mailbox_gets: a_mb_gets.clone(),
+            })
+            .mount(&srv_a)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/api"))
+            .respond_with(ReconcileJmap {
+                account_prefix: "b".into(),
+                barrier: barrier.clone(),
+                hold_email_get: Arc::new(StdMutex::new(None)),
+                mailbox_gets: b_mb_gets.clone(),
+            })
+            .mount(&srv_b)
+            .await;
+
+        let ca = Connection::connect_jmap(&format!("{}/session", srv_a.uri()), "tok-a")
+            .await
+            .unwrap();
+        let cb = Connection::connect_jmap(&format!("{}/session", srv_b.uri()), "tok-b")
+            .await
+            .unwrap();
+
+        (srv_a, Arc::new(ca), srv_b, Arc::new(cb))
+    });
+
+    let mut sync_cfg = Config::default();
+    sync_cfg.accounts[0].id = "a".into();
+    sync_cfg.accounts[0].email = "a@example.com".into();
+    sync_cfg.accounts[0].session_url = format!("{}/session", srv_a.uri());
+    let mut acc_b = Account::new("b", "b@example.com");
+    acc_b.session_url = format!("{}/session", srv_b.uri());
+    sync_cfg.add_account(acc_b).unwrap();
+    sync_cfg.sync.refresh_minutes = 0;
+
+    let mut sync_ui = backend_with(sync_cfg);
+    sync_ui.clients.insert("a".into(), client_a.clone());
+    sync_ui.clients.insert("b".into(), client_b.clone());
+
+    let (sync_win, sync_state) = setup(sync_ui, cx);
+    let sync_store = cx.read(|cx| sync_state.read(cx).backend.store.clone());
+
+    sync_store
+        .upsert_mailboxes(&[
+            named_box("a", "in", "Inbox", Some("inbox"), None),
+            named_box("a", "arch", "Archive", Some("archive"), None),
+            named_box("b", "in", "Inbox", Some("inbox"), None),
+            named_box("b", "arch", "Archive", Some("archive"), None),
+        ])
+        .unwrap();
+    sync_store
+        .upsert_emails(&[
+            labelled_in("a", "a1", &["in"]),
+            labelled_in("b", "b1", &["in"]),
+        ])
+        .unwrap();
+    for acc in ["a", "b"] {
+        sync_store
+            .set_account_state(acc, "mailbox_state", "m1")
+            .unwrap();
+        sync_store
+            .set_account_state(acc, "email_state", "e1")
+            .unwrap();
+    }
+    sync_store.mark_stale("a", &["a1".into()]).unwrap();
+    sync_store.mark_stale("b", &["b1".into()]).unwrap();
+
+    let lock_dir = tempfile::tempdir().unwrap();
+    in_app(cx, &sync_state, |s, cx| {
+        s.sync_lock_path = Some(lock_dir.path().join("sync.lock"));
+        s.reload_mailboxes(cx);
+    });
+
+    let sync_done = Rc::new(Cell::new(false));
+    let sync_done_flag = sync_done.clone();
+    in_app(cx, &sync_state, |s, cx| {
+        let task = s.run_sync(true, cx);
+        cx.spawn(async move |_, _| {
+            task.await;
+            sync_done_flag.set(true);
+        })
+        .detach();
+    });
+
+    // Wait until both accounts passed the 2-party parallel reconcile barrier and `a` is held.
+    drive(cx, sync_win, &sync_state, |_| a_enter_rx.try_recv().is_ok());
+
+    // Queue a foreground optimistic Archive on a/a1 while `a`'s reconcile is in flight!
+    in_app(cx, &sync_state, |s, cx| {
+        s.act_on_emails(&[MsgRef::new("a", "a1")], actions::Action::Archive, cx)
+            .detach();
+    });
+
+    // Release `a`'s reconcile; `a` must see a1 owed and skip Mailbox/get, while `b` reconciles cleanly!
+    let _ = a_rel_tx.send(());
+    drive(cx, sync_win, &sync_state, |_| sync_done.get());
+
+    assert!(
+        sync_store.stale_ids("b").unwrap().is_empty(),
+        "account b stale mark must be cleared by parallel reconcile"
+    );
+    assert!(
+        b_mb_gets.load(Ordering::SeqCst) >= 1,
+        "account b must have reconciled its mailboxes"
+    );
+    assert!(
+        sync_store
+            .stale_ids("a")
+            .unwrap()
+            .contains(&"a1".to_string()),
+        "concurrent foreground optimistic action must preserve account a's stale mark"
+    );
+    // Drain the queued push (whose Email/set returns 500) so queue is idle.
+    drive(cx, sync_win, &sync_state, idle);
+
+    // Part (c.2): conn_rev change mid-reconcile aborts reconcile without clearing stale marks.
+    let abort_barrier = SyncBarrier::new(1);
+    let (ab_enter_tx, mut ab_enter_rx) = tokio::sync::oneshot::channel();
+    let (ab_rel_tx, ab_rel_rx) = std::sync::mpsc::channel();
+    let ab_mb_gets = Arc::new(AtomicUsize::new(0));
+
+    let (srv_c, client_c) = runtime().block_on(async {
+        let srv_c = MockServer::start().await;
+        mount_sessions(&srv_c, Duration::ZERO).await;
+        Mock::given(method("POST"))
+            .and(path("/api"))
+            .respond_with(ReconcileJmap {
+                account_prefix: "c".into(),
+                barrier: abort_barrier,
+                hold_email_get: Arc::new(StdMutex::new(Some((ab_enter_tx, ab_rel_rx)))),
+                mailbox_gets: ab_mb_gets.clone(),
+            })
+            .mount(&srv_c)
+            .await;
+        let cc = Connection::connect_jmap(&format!("{}/session", srv_c.uri()), "tok-c")
+            .await
+            .unwrap();
+        (srv_c, Arc::new(cc))
+    });
+
+    let mut abort_cfg = Config::default();
+    abort_cfg.accounts[0].id = "c".into();
+    abort_cfg.accounts[0].email = "c@example.com".into();
+    abort_cfg.accounts[0].session_url = format!("{}/session", srv_c.uri());
+    abort_cfg.sync.refresh_minutes = 0;
+
+    let mut abort_ui = backend_with(abort_cfg);
+    abort_ui.clients.insert("c".into(), client_c);
+    let (ab_win, ab_state) = setup(abort_ui, cx);
+    let ab_store = cx.read(|cx| ab_state.read(cx).backend.store.clone());
+
+    ab_store
+        .upsert_mailboxes(&[named_box("c", "in", "Inbox", Some("inbox"), None)])
+        .unwrap();
+    ab_store
+        .upsert_emails(&[labelled_in("c", "c1", &["in"])])
+        .unwrap();
+    ab_store
+        .set_account_state("c", "mailbox_state", "m1")
+        .unwrap();
+    ab_store
+        .set_account_state("c", "email_state", "e1")
+        .unwrap();
+    ab_store.mark_stale("c", &["c1".into()]).unwrap();
+
+    in_app(cx, &ab_state, |s, _| {
+        s.sync_lock_path = Some(lock_dir.path().join("sync-abort.lock"));
+    });
+
+    let ab_done = Rc::new(Cell::new(false));
+    let ab_done_flag = ab_done.clone();
+    in_app(cx, &ab_state, |s, cx| {
+        let task = s.run_sync(true, cx);
+        cx.spawn(async move |_, _| {
+            task.await;
+            ab_done_flag.set(true);
+        })
+        .detach();
+    });
+
+    drive(cx, ab_win, &ab_state, |_| ab_enter_rx.try_recv().is_ok());
+
+    // Bump conn_rev mid-reconcile, then release Email/get.
+    in_app(cx, &ab_state, |s, cx| s.reset_clients(cx));
+    let _ = ab_rel_tx.send(());
+    drive(cx, ab_win, &ab_state, |_| ab_done.get());
+
+    assert!(
+        ab_store.stale_ids("c").unwrap().contains(&"c1".to_string()),
+        "reconcile must abort on conn_rev change without clearing stale marks"
+    );
+    assert_eq!(
+        ab_mb_gets.load(Ordering::SeqCst),
+        0,
+        "reconcile aborted on conn_rev change must not fetch Mailbox/get"
     );
 }

@@ -16,7 +16,7 @@ use posto_core::{Error, Result, fixtures};
 use crate::app::AppState;
 
 /// What the message list shows when no search is active.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Folder {
     /// A mailbox group (see `posto_core::store::mailbox_groups`) listed as one:
     /// the members are looked up from the current mailboxes by `key`.
@@ -376,12 +376,24 @@ impl AppState {
         )
     }
 
+    /// Returns the per-account connect mutex for `account_id`, creating one if
+    /// needed so concurrent callers for the same account strictly serialize
+    /// while distinct accounts connect concurrently.
+    pub(crate) fn connect_lock(&self, account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.connecting.lock().unwrap_or_else(|e| e.into_inner());
+
+        locks
+            .entry(account_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
     /// Awaits `make` and caches its connection, unless the settings changed
     /// (`conn_rev`) since `rev`, the revision `make` was built from: not while
-    /// this call waited for the lock, nor while `make` ran. One connect at a time:
-    /// a caller that waited gets the connection the first one cached, so an
-    /// account never has two Proton sessions spending the same single-use refresh
-    /// token.
+    /// this call waited for the lock, nor while `make` ran. Serialized per
+    /// account: a caller that waited gets the connection the first one cached,
+    /// so an account never has two Proton sessions spending the same single-use
+    /// refresh token, while distinct accounts connect concurrently.
     pub(crate) fn connect_with<F>(
         &mut self,
         account_id: &str,
@@ -393,11 +405,11 @@ impl AppState {
         F: Future<Output = Result<Connection>> + Send + 'static,
     {
         let account_id = account_id.to_string();
-        let connecting = self.connecting.clone();
+        let lock = self.connect_lock(&account_id);
         let tokio = self.tokio.clone();
 
         cx.spawn(async move |this, cx| {
-            let _one = connecting.lock().await;
+            let _one = lock.lock().await;
             let pre = this.read_with(cx, |s, _| {
                 if let Some(client) = s.backend.clients.get(&account_id) {
                     return Ok(Some(client.clone()));

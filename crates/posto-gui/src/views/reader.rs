@@ -1,7 +1,8 @@
 //! Right pane: selected message reader, bulk action panel, remote-content
 //! consent bar, HTML/text body rendering, and attachment list.
 
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::alphabet::STANDARD as BASE64_STANDARD;
@@ -326,14 +327,119 @@ fn serif_font_family(cx: &App) -> SharedString {
     }
 }
 
-/// Cache key for [`resolve_body`] so transformations only run when inputs change.
+/// Maximum number of rendered body entries kept in [`RenderCache`].
+pub const RENDER_CACHE_CAPACITY: usize = 64;
+
+/// Cache key for [`RenderCache`], scoped by account+message id, per-message
+/// content revision, reader mode, and remote-content policy.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RenderCacheKey {
+    /// Account-scoped message identifier.
+    pub msg_ref: MsgRef,
+    /// Per-message body content revision (incremented only when body content changes).
+    pub content_rev: u64,
+    /// Whether serif reader mode is active.
+    pub reader_mode: bool,
+    /// Whether remote resources are allowed.
+    pub allow_remote: bool,
+}
+
+/// Bounded LRU cache of [`resolve_body`] outputs (`(BodyView, had_remote)`).
+pub struct RenderCache {
+    /// Maximum number of entries retained.
+    capacity: usize,
+    /// Recency queue: front is LRU, back is MRU.
+    order: VecDeque<RenderCacheKey>,
+    /// Cached rendered views keyed by [`RenderCacheKey`].
+    entries: HashMap<RenderCacheKey, (BodyView, bool)>,
+}
+
+impl Default for RenderCache {
+    fn default() -> Self {
+        Self::new(RENDER_CACHE_CAPACITY)
+    }
+}
+
+impl RenderCache {
+    /// Creates an empty cache holding at most `capacity` entries.
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            order: VecDeque::with_capacity(capacity),
+            entries: HashMap::with_capacity(capacity),
+        }
+    }
+
+    /// Number of entries currently stored.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// True when no entries are stored.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// True when `key` is currently cached (without altering recency).
+    pub fn contains(&self, key: &RenderCacheKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    /// True when any variant for `msg_ref` at `content_rev` is currently cached.
+    pub fn has_msg_at_rev(&self, msg_ref: &MsgRef, content_rev: u64) -> bool {
+        self.entries
+            .keys()
+            .any(|k| k.msg_ref == *msg_ref && k.content_rev == content_rev)
+    }
+
+    /// Looks up `key`, promoting it to MRU on hit.
+    pub fn get(&mut self, key: &RenderCacheKey) -> Option<(BodyView, bool)> {
+        let value = self.entries.get(key)?.clone();
+
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.clone());
+
+        Some(value)
+    }
+
+    /// Inserts or updates `key` with `value`, promoting it to MRU and evicting
+    /// the LRU entry when capacity would be exceeded.
+    pub fn insert(&mut self, key: RenderCacheKey, value: (BodyView, bool)) {
+        if self.capacity == 0 {
+            return;
+        }
+
+        if self.entries.contains_key(&key) {
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key.clone());
+            self.entries.insert(key, value);
+
+            return;
+        }
+
+        while self.entries.len() >= self.capacity {
+            let Some(evicted) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&evicted);
+        }
+
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+}
+
+/// View-local cache key for [`ReaderView`] so unchanged frames skip cache lookups.
 #[derive(Clone, PartialEq, Eq)]
 struct ReaderCacheKey {
     /// Focused message reference for the loaded body.
     msg_ref: Option<MsgRef>,
-    /// Monotonic generation of `AppState::body` so replacing a body for the
-    /// same `MsgRef` invalidates the cache without cloning raw HTML/text.
-    body_gen: u64,
+    /// Per-message content revision from `AppState::content_rev`.
+    content_rev: u64,
     /// Current body fetch error, if any.
     body_error: Option<String>,
     /// Whether reader mode is active.
@@ -436,39 +542,75 @@ impl ReaderView {
             .clone()
     }
 
-    /// Updates cached [`BodyView`] and `had_remote` in a single pass when the
-    /// [`ReaderCacheKey`] changes.
+    /// Updates cached [`BodyView`] and `had_remote` from the shared LRU
+    /// [`RenderCache`], falling back to a single-pass [`resolve_body`] on miss.
     fn sync_cache(
         &mut self,
+        render_cache: &Arc<Mutex<RenderCache>>,
         body: Option<&(MsgRef, Arc<EmailBody>)>,
-        body_gen: u64,
+        content_rev: u64,
         body_error: Option<&str>,
         reader_mode: bool,
         allow_remote: bool,
     ) {
         let key = ReaderCacheKey {
             msg_ref: body.map(|(r, _)| r.clone()),
-            body_gen,
+            content_rev,
             body_error: body_error.map(String::from),
             reader_mode,
             allow_remote,
         };
 
-        if self.cache_key.as_ref() != Some(&key) {
-            let (view, had_remote) = resolve_body(
-                body.map(|(_, b)| b.as_ref()),
-                body_error,
-                reader_mode,
-                allow_remote,
-            );
+        if self.cache_key.as_ref() == Some(&key) {
+            return;
+        }
 
+        if let Some(err) = body_error {
+            self.cached_body = BodyView::Error(err.to_string());
+            self.cached_had_remote = false;
+            self.cache_key = Some(key);
+
+            return;
+        }
+
+        let Some((msg_ref, body_data)) = body else {
+            self.cached_body = BodyView::Loading;
+            self.cached_had_remote = false;
+            self.cache_key = Some(key);
+
+            return;
+        };
+
+        let cache_key = RenderCacheKey {
+            msg_ref: msg_ref.clone(),
+            content_rev,
+            reader_mode,
+            allow_remote,
+        };
+
+        if let Ok(mut cache) = render_cache.lock()
+            && let Some((view, had_remote)) = cache.get(&cache_key)
+        {
             self.cached_body = view;
             self.cached_had_remote = had_remote;
             self.cache_key = Some(key);
-            #[cfg(test)]
-            {
-                self.resolve_calls += 1;
-            }
+
+            return;
+        }
+
+        let (view, had_remote) =
+            resolve_body(Some(body_data.as_ref()), None, reader_mode, allow_remote);
+
+        if let Ok(mut cache) = render_cache.lock() {
+            cache.insert(cache_key, (view.clone(), had_remote));
+        }
+
+        self.cached_body = view;
+        self.cached_had_remote = had_remote;
+        self.cache_key = Some(key);
+        #[cfg(test)]
+        {
+            self.resolve_calls += 1;
         }
     }
 
@@ -1048,8 +1190,9 @@ impl Render for ReaderView {
             selected_ref,
             email,
             badge,
+            render_cache,
             body,
-            body_gen,
+            content_rev,
             body_error,
             allow_remote,
             reader_mode,
@@ -1064,6 +1207,7 @@ impl Render for ReaderView {
                     None,
                     None,
                     None,
+                    s.render_cache.clone(),
                     None,
                     0,
                     None,
@@ -1098,14 +1242,16 @@ impl Render for ReaderView {
                             .collect()
                     })
                     .unwrap_or_default();
+                let content_rev = s.body.as_ref().map_or(0, |(r, _)| s.content_rev(r));
 
                 (
                     picked,
                     selected_ref,
                     email,
                     badge,
+                    s.render_cache.clone(),
                     s.body.clone(),
-                    s.body_gen,
+                    content_rev,
                     s.body_error.clone(),
                     s.allow_remote,
                     s.reader_mode,
@@ -1139,8 +1285,9 @@ impl Render for ReaderView {
         };
 
         self.sync_cache(
+            &render_cache,
             body.as_ref(),
-            body_gen,
+            content_rev,
             body_error.as_deref(),
             reader_mode,
             allow_remote,

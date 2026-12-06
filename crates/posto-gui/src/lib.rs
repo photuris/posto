@@ -123,7 +123,9 @@ pub fn run() {
             };
 
             let opened = gpui_kit::open_window(options, cx, |window, cx| {
-                let state = cx.new(|_| app::AppState::new(backend, tokio, Some(theme_path)));
+                let state = cx.new(|_| {
+                    app::AppState::new_with_theme(backend, tokio, Some(theme_path), detected, true)
+                });
                 cx.new(|cx| app::Shell::new(state, true, window, cx))
             });
 

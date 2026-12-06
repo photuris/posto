@@ -1056,10 +1056,21 @@ fn reader_cache_skips_recompute_on_unrelated_state_notify(cx: &mut TestAppContex
     remote_body.email_id = msg_ref.id.clone();
     store.put_body(&msg_ref.account_id, &remote_body).unwrap();
 
-    // 1. Select an HTML message with remote image in Mail mode and render -> 1 clean pass.
+    // 1. Select an HTML message with remote image in Mail mode: off-thread
+    //    load_body performs 1 worker clean, and foreground render hits RenderCache with 0 cleans.
+    let worker_before = cx.read(|cx| state.read(cx).worker_render_cleans.load(Ordering::SeqCst));
+
+    in_app(cx, &state, |s, cx| s.click_email(&key, Click::Plain, cx));
+    cx.run_until_parked();
+
+    let worker_after = cx.read(|cx| state.read(cx).worker_render_cleans.load(Ordering::SeqCst));
+    assert_eq!(
+        worker_after - worker_before,
+        1,
+        "off-thread load_body pre-render must perform a single ammonia clean pass"
+    );
+
     let (has_remote_bar, cleans) = posto_core::html::count_cleans_on_thread(|| {
-        in_app(cx, &state, |s, cx| s.click_email(&key, Click::Plain, cx));
-        cx.run_until_parked();
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.try_find("remote-bar").is_some()
@@ -1074,8 +1085,8 @@ fn reader_cache_skips_recompute_on_unrelated_state_notify(cx: &mut TestAppContex
             .is_some_and(|(r, _)| *r == msg_ref)
     }));
     assert_eq!(
-        cleans, 1,
-        "Mail mode render must perform a single ammonia clean pass"
+        cleans, 0,
+        "Mail mode render after off-thread pre-render must perform 0 foreground cleans"
     );
     assert!(has_remote_bar, "remote-bar should appear for remote image");
 
@@ -1091,7 +1102,7 @@ fn reader_cache_skips_recompute_on_unrelated_state_notify(cx: &mut TestAppContex
         "unrelated state notification must not re-sanitise the body"
     );
 
-    // 3. Toggle reader_mode = true -> 1 clean pass.
+    // 3. Toggle reader_mode = true -> 1 clean pass (first render of reader variant).
     let ((), cleans) = posto_core::html::count_cleans_on_thread(|| {
         in_app(cx, &state, |s, cx| {
             s.reader_mode = true;
@@ -1106,7 +1117,7 @@ fn reader_cache_skips_recompute_on_unrelated_state_notify(cx: &mut TestAppContex
         "reader mode render must perform a single ammonia clean pass"
     );
 
-    // Return to Mail mode so remote-bar is visible before replacing the body.
+    // Return to Mail mode -> 0 cleans (LRU RenderCache hit!) and remote-bar returns.
     let (has_remote_bar, cleans) = posto_core::html::count_cleans_on_thread(|| {
         in_app(cx, &state, |s, cx| {
             s.reader_mode = false;
@@ -1119,7 +1130,10 @@ fn reader_cache_skips_recompute_on_unrelated_state_notify(cx: &mut TestAppContex
         })
         .unwrap()
     });
-    assert_eq!(cleans, 1);
+    assert_eq!(
+        cleans, 0,
+        "toggling back to Mail mode must hit RenderCache with 0 cleans"
+    );
     assert!(has_remote_bar);
 
     // 4. Replace body under the same MsgRef via set_body -> 1 clean pass and remote-bar disappears.
@@ -1140,7 +1154,7 @@ fn reader_cache_skips_recompute_on_unrelated_state_notify(cx: &mut TestAppContex
     });
     assert_eq!(
         cleans, 1,
-        "set_body for same MsgRef must invalidate cache via body_gen"
+        "set_body for same MsgRef must invalidate cache via body_content_rev"
     );
     assert!(
         !has_remote_bar,
@@ -2424,5 +2438,397 @@ fn mail_text_view_authoritative_image_resolver_blocks_svg_and_files(cx: &mut Tes
         http_hits.load(Ordering::SeqCst),
         0,
         "mail SVG or file:// image reached HTTP client"
+    );
+}
+
+#[gpui_kit::test]
+fn render_cache_lru_hits_on_back_navigation_and_evicts_at_64(cx: &mut TestAppContext) {
+    use std::sync::Mutex as StdMutex;
+
+    use posto_core::config::Account;
+
+    use crate::app::{BodyLoadGateAction, BodyLoadKind};
+    use crate::views::reader::{BodyView, RENDER_CACHE_CAPACITY, RenderCache, RenderCacheKey};
+
+    let mut cfg = Config::default();
+    cfg.accounts[0].id = "a".into();
+    cfg.accounts[0].name = "Account A".into();
+    cfg.accounts[0].email = "a@example.com".into();
+    cfg.add_account(Account::new("b", "b@example.com")).unwrap();
+    cfg.accounts[1].name = "Account B".into();
+    cfg.sync.refresh_minutes = 0;
+
+    let mut ui = backend_with(cfg);
+    ui.ui_test = true;
+
+    let (window, state) = setup(ui, cx);
+    let store = cx.read(|cx| state.read(cx).backend.store.clone());
+
+    let mb = |account: &str, id: &str, name: &str, role: Option<&str>| Mailbox {
+        account_id: account.into(),
+        id: id.into(),
+        name: name.into(),
+        role: role.map(String::from),
+        parent_id: None,
+        sort_order: 0,
+        total: 0,
+        unread: 0,
+    };
+    let summary = |account: &str, id: &str, received_at: &str, subject: &str| EmailSummary {
+        account_id: account.into(),
+        id: id.into(),
+        thread_id: format!("t-{account}-{id}"),
+        received_at: received_at.into(),
+        from: vec![Address {
+            name: Some("Sender".into()),
+            email: "sender@example.org".into(),
+        }],
+        to: vec![],
+        cc: vec![],
+        subject: subject.into(),
+        preview: String::new(),
+        size: 0,
+        has_attachment: false,
+        mailbox_ids: vec!["in".into()],
+        keywords: vec![],
+    };
+
+    store
+        .upsert_mailboxes(&[
+            mb("a", "in", "Inbox", Some("inbox")),
+            mb("b", "in", "Inbox", Some("inbox")),
+        ])
+        .unwrap();
+    store
+        .upsert_emails(&[
+            summary("a", "e1", "2026-10-12T10:05:00Z", "A E1"),
+            summary("b", "e1", "2026-10-12T10:04:00Z", "B E1"),
+            summary("a", "e2", "2026-10-12T10:03:00Z", "A E2"),
+            summary("a", "e3", "2026-10-12T10:02:00Z", "A E3"),
+            summary("a", "w1", "2026-10-12T10:01:00Z", "A W1"),
+            summary("a", "w2", "2026-10-12T10:00:00Z", "A W2"),
+        ])
+        .unwrap();
+
+    let put = |account: &str, id: &str, html_body: &str| {
+        let mut b = make_body(None, Some(html_body));
+        b.email_id = id.into();
+        store.put_body(account, &b).unwrap();
+    };
+    put("a", "e1", "<p>Account A Body</p>");
+    put("b", "e1", "<p>Account B Body</p>");
+    put("a", "e2", "<p>Stale Rev 0 Body</p>");
+    put("a", "e3", "<p>Good Body E3</p>");
+    put("a", "w1", "<p>Warm Focus W1</p>");
+    put("a", "w2", "<p>Warm Neighbor W2</p>");
+
+    in_app(cx, &state, |s, cx| {
+        s.reload_mailboxes(cx);
+        s.select_mailbox(
+            Folder::Merged {
+                key: "role:inbox".into(),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    // (a) A -> B -> A hits RenderCache with 0 foreground AND 0 worker cleans,
+    //     and identical bare id "e1" in accounts "a" vs "b" do not collide.
+    let worker_before = cx.read(|cx| state.read(cx).worker_render_cleans.load(Ordering::SeqCst));
+    in_app(cx, &state, |s, cx| s.click_email("a/e1", Click::Plain, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| state.read(cx).worker_render_cleans.load(Ordering::SeqCst)) - worker_before,
+        1
+    );
+    let (a_text, a_fg_cleans) =
+        posto_core::html::count_cleans_on_thread(|| texts_in(cx, window, "reader-body").concat());
+    assert_eq!(a_fg_cleans, 0);
+    assert!(a_text.contains("Account A Body"), "{a_text}");
+
+    let worker_before = cx.read(|cx| state.read(cx).worker_render_cleans.load(Ordering::SeqCst));
+    in_app(cx, &state, |s, cx| s.click_email("b/e1", Click::Plain, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| state.read(cx).worker_render_cleans.load(Ordering::SeqCst)) - worker_before,
+        1,
+        "identical bare id e1 in account b must not collide with account a"
+    );
+    let (b_text, b_fg_cleans) =
+        posto_core::html::count_cleans_on_thread(|| texts_in(cx, window, "reader-body").concat());
+    assert_eq!(b_fg_cleans, 0);
+    assert!(b_text.contains("Account B Body"), "{b_text}");
+
+    // Return to a/e1: 0 worker cleans AND 0 foreground cleans!
+    let worker_before = cx.read(|cx| state.read(cx).worker_render_cleans.load(Ordering::SeqCst));
+    in_app(cx, &state, |s, cx| s.click_email("a/e1", Click::Plain, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| state.read(cx).worker_render_cleans.load(Ordering::SeqCst)) - worker_before,
+        0,
+        "returning to a/e1 must hit RenderCache with 0 worker cleans"
+    );
+    let (a_back_text, a_back_fg_cleans) =
+        posto_core::html::count_cleans_on_thread(|| texts_in(cx, window, "reader-body").concat());
+    assert_eq!(
+        a_back_fg_cleans, 0,
+        "returning to a/e1 must hit RenderCache with 0 foreground cleans"
+    );
+    assert!(a_back_text.contains("Account A Body"), "{a_back_text}");
+
+    // (b) Held-old-body vs direct set_body replacement.
+    let (enter_tx, mut enter_rx) = tokio::sync::oneshot::channel();
+    let (rel_tx, rel_rx) = tokio::sync::oneshot::channel();
+    let slot = Arc::new(StdMutex::new(Some((enter_tx, rel_rx))));
+    let slot_hook = slot.clone();
+    in_app(cx, &state, |s, _| {
+        s.body_load_gate = Some(Arc::new(move |kind| match kind {
+            BodyLoadKind::Primary { msg_ref, .. } if msg_ref == MsgRef::new("a", "e2") => slot_hook
+                .lock()
+                .unwrap()
+                .take()
+                .map(|(entered, release)| BodyLoadGateAction {
+                    entered: Some(entered),
+                    release,
+                }),
+            _ => None,
+        }));
+    });
+
+    in_app(cx, &state, |s, cx| s.click_email("a/e2", Click::Plain, cx));
+    cx.run_until_parked();
+    assert!(
+        enter_rx.try_recv().is_ok(),
+        "primary worker for a/e2 must have entered gate"
+    );
+
+    // Directly replace a/e2 via set_body (bumping content_rev to 1 and body_req_gen).
+    in_app(cx, &state, |s, cx| {
+        s.set_body(
+            MsgRef::new("a", "e2"),
+            make_body(None, Some("<p>Fresh Replaced Body</p>")),
+        );
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(
+        texts_in(cx, window, "reader-body")
+            .concat()
+            .contains("Fresh Replaced Body")
+    );
+
+    // Release the held revision-0 worker and verify both raw body and rendered text stay Fresh.
+    let _ = rel_tx.send(None);
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| {
+            state
+                .read(cx)
+                .body
+                .as_ref()
+                .and_then(|(_, b)| b.html.clone())
+        }),
+        Some("<p>Fresh Replaced Body</p>".to_string()),
+        "stale rev-0 worker must not overwrite raw body set via set_body"
+    );
+    let after_replace = texts_in(cx, window, "reader-body").concat();
+    assert!(
+        after_replace.contains("Fresh Replaced Body") && !after_replace.contains("Stale Rev 0"),
+        "stale rev-0 worker corrupted rendered text: {after_replace}"
+    );
+
+    // (c) Overlapping load_body(a/e3): req_gen_1 fails AFTER req_gen_2 succeeds -> stale error dropped.
+    let (e3_enter_tx, mut e3_enter_rx) = tokio::sync::oneshot::channel();
+    let (e3_rel_tx, e3_rel_rx) = tokio::sync::oneshot::channel();
+    let e3_slot = Arc::new(StdMutex::new(Some((e3_enter_tx, e3_rel_rx))));
+    let e3_hook = e3_slot.clone();
+    in_app(cx, &state, |s, _| {
+        s.body_load_gate = Some(Arc::new(move |kind| match kind {
+            BodyLoadKind::Primary { msg_ref, .. } if msg_ref == MsgRef::new("a", "e3") => e3_hook
+                .lock()
+                .unwrap()
+                .take()
+                .map(|(entered, release)| BodyLoadGateAction {
+                    entered: Some(entered),
+                    release,
+                }),
+            _ => None,
+        }));
+    });
+
+    in_app(cx, &state, |s, cx| s.click_email("a/e3", Click::Plain, cx));
+    cx.run_until_parked();
+    assert!(e3_enter_rx.try_recv().is_ok());
+
+    // Start overlapping load_body(a/e3) which is unheld and succeeds immediately.
+    in_app(cx, &state, |s, cx| {
+        s.load_body(MsgRef::new("a", "e3"), cx).detach();
+    });
+    cx.run_until_parked();
+    assert!(cx.read(|cx| state.read(cx).body_error.is_none()));
+    assert!(
+        texts_in(cx, window, "reader-body")
+            .concat()
+            .contains("Good Body E3")
+    );
+
+    // Now release the earlier req_gen with an error: stale error must be dropped!
+    let _ = e3_rel_tx.send(Some("stale network failure".into()));
+    cx.run_until_parked();
+    assert!(
+        cx.read(|cx| state.read(cx).body_error.is_none()),
+        "stale load_body error must be dropped and leave body_error None"
+    );
+
+    // (d) Held ±1 speculative warming after folder switch and remote toggle is discarded.
+    let w2_ref = MsgRef::new("a", "w2");
+    let w2_key = RenderCacheKey {
+        msg_ref: w2_ref.clone(),
+        content_rev: 0,
+        reader_mode: false,
+        allow_remote: false,
+    };
+
+    // d.1: folder switch discards held warm result.
+    let (w_enter_tx, mut w_enter_rx) = tokio::sync::oneshot::channel();
+    let (w_rel_tx, w_rel_rx) = tokio::sync::oneshot::channel();
+    let w_slot = Arc::new(StdMutex::new(Some((w_enter_tx, w_rel_rx))));
+    let w_hook = w_slot.clone();
+    in_app(cx, &state, |s, _| {
+        s.body_load_gate = Some(Arc::new(move |kind| match kind {
+            BodyLoadKind::Warm { msg_ref, .. } if msg_ref == MsgRef::new("a", "w2") => w_hook
+                .lock()
+                .unwrap()
+                .take()
+                .map(|(entered, release)| BodyLoadGateAction {
+                    entered: Some(entered),
+                    release,
+                }),
+            _ => None,
+        }));
+    });
+
+    in_app(cx, &state, |s, cx| s.click_email("a/w1", Click::Plain, cx));
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(25));
+    cx.run_until_parked();
+    assert!(
+        w_enter_rx.try_recv().is_ok(),
+        "±1 warming worker for a/w2 must enter gate after 25ms debounce"
+    );
+
+    in_app(cx, &state, |s, cx| s.select_mailbox(Folder::Triage, cx));
+    cx.run_until_parked();
+    let _ = w_rel_tx.send(None);
+    cx.run_until_parked();
+    assert!(
+        !cx.read(|cx| state
+            .read(cx)
+            .render_cache
+            .lock()
+            .unwrap()
+            .contains(&w2_key)),
+        "held ±1 warming must be discarded after folder switch"
+    );
+
+    // d.2: remote toggle discards held warm result.
+    in_app(cx, &state, |s, cx| {
+        s.select_mailbox(
+            Folder::Merged {
+                key: "role:inbox".into(),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    let (w2_enter_tx, mut w2_enter_rx) = tokio::sync::oneshot::channel();
+    let (w2_rel_tx, w2_rel_rx) = tokio::sync::oneshot::channel();
+    let w2_slot = Arc::new(StdMutex::new(Some((w2_enter_tx, w2_rel_rx))));
+    let w2_hook = w2_slot.clone();
+    in_app(cx, &state, |s, _| {
+        s.body_load_gate = Some(Arc::new(move |kind| match kind {
+            BodyLoadKind::Warm { msg_ref, .. } if msg_ref == MsgRef::new("a", "w2") => w2_hook
+                .lock()
+                .unwrap()
+                .take()
+                .map(|(entered, release)| BodyLoadGateAction {
+                    entered: Some(entered),
+                    release,
+                }),
+            _ => None,
+        }));
+    });
+
+    in_app(cx, &state, |s, cx| s.click_email("a/w1", Click::Plain, cx));
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(25));
+    cx.run_until_parked();
+    assert!(w2_enter_rx.try_recv().is_ok());
+
+    in_app(cx, &state, |s, cx| {
+        s.trust_domain("example.org", cx);
+    });
+    let _ = w2_rel_tx.send(None);
+    cx.run_until_parked();
+    assert!(
+        !cx.read(|cx| state
+            .read(cx)
+            .render_cache
+            .lock()
+            .unwrap()
+            .contains(&w2_key)),
+        "held ±1 warming must be discarded after remote trust toggle"
+    );
+
+    // Clear test gate.
+    in_app(cx, &state, |s, _| s.body_load_gate = None);
+
+    // (e) Inserting 65 distinct keys into RenderCache evicts key 0 and keeps len() == 64.
+    let mut cache = RenderCache::default();
+    assert_eq!(RENDER_CACHE_CAPACITY, 64);
+    for i in 0..=RENDER_CACHE_CAPACITY {
+        cache.insert(
+            RenderCacheKey {
+                msg_ref: MsgRef::new("a", &format!("k-{i}")),
+                content_rev: 0,
+                reader_mode: false,
+                allow_remote: false,
+            },
+            (BodyView::Text(format!("body {i}")), false),
+        );
+    }
+    assert_eq!(cache.len(), RENDER_CACHE_CAPACITY);
+    assert!(
+        cache
+            .get(&RenderCacheKey {
+                msg_ref: MsgRef::new("a", "k-0"),
+                content_rev: 0,
+                reader_mode: false,
+                allow_remote: false,
+            })
+            .is_none(),
+        "LRU key 0 must be evicted when inserting 65th distinct entry"
+    );
+    assert!(
+        cache
+            .get(&RenderCacheKey {
+                msg_ref: MsgRef::new("a", "k-1"),
+                content_rev: 0,
+                reader_mode: false,
+                allow_remote: false,
+            })
+            .is_some()
+    );
+    assert!(
+        cache
+            .get(&RenderCacheKey {
+                msg_ref: MsgRef::new("a", "k-64"),
+                content_rev: 0,
+                reader_mode: false,
+                allow_remote: false,
+            })
+            .is_some()
     );
 }

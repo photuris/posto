@@ -14,9 +14,8 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
     px,
 };
-use posto_core::store::mailbox_groups;
 
-use crate::app::{AppState, SidebarRow, enabled_ids, sidebar_rows};
+use crate::app::{AppState, SidebarRow, sidebar_rows};
 use crate::state::Folder;
 use crate::views::input::{Ownership, ValueSync, observe_value};
 use crate::views::{HEAD, RADIUS_SM, text};
@@ -75,6 +74,15 @@ fn render_eyebrow(title: &'static str, cx: &App) -> impl IntoElement {
         .child(text::text(title.to_uppercase()))
 }
 
+/// One cached display entry inside [`SidebarView`], rebuilt only when
+/// `AppState::sidebar_rev` advances.
+enum CachedSidebarItem {
+    /// Section eyebrow label (`"Mailboxes"` / `"Folders"`).
+    Eyebrow(&'static str),
+    /// Clickable folder or group row specification.
+    Row(RowSpec),
+}
+
 /// Properties for one clickable folder row in the sidebar.
 struct RowSpec {
     /// Element key under `("folder", key)`.
@@ -98,12 +106,15 @@ struct RowSpec {
 }
 
 /// Renders a single folder or group row in the sidebar.
-fn render_row(spec: RowSpec, state: Entity<AppState>, cx: &App) -> impl IntoElement {
-    let id = (ElementId::from("folder"), SharedString::from(spec.key));
+fn render_row(spec: &RowSpec, state: Entity<AppState>, cx: &App) -> impl IntoElement {
+    let id = (
+        ElementId::from("folder"),
+        SharedString::from(spec.key.clone()),
+    );
     let selected = spec.selected;
-    let folder = spec.folder;
-    let group_key = spec.group_key;
-    let empty_name = spec.empty_name;
+    let folder = spec.folder.clone();
+    let group_key = spec.group_key.clone();
+    let empty_name = spec.empty_name.clone();
     let icon_color = if selected {
         cx.theme().foreground
     } else {
@@ -162,7 +173,7 @@ fn render_row(spec: RowSpec, state: Entity<AppState>, cx: &App) -> impl IntoElem
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .child(text::text(spec.name)),
+                .child(text::text(spec.name.clone())),
         )
         .when(spec.unread > 0, |this| {
             this.child(
@@ -193,6 +204,13 @@ pub struct SidebarView {
     last_state_query: String,
     /// Last explicit replacement revision observed from `state.search_replace_rev`.
     last_replace_rev: u64,
+    /// Revision `cached_items` was built for (`AppState::sidebar_rev`).
+    cached_rev: Option<u64>,
+    /// Precomputed sidebar eyebrow and folder rows.
+    cached_items: Vec<CachedSidebarItem>,
+    /// Test-only counter of cached row rebuilds.
+    #[cfg(test)]
+    rebuild_count: usize,
     /// Subscriptions keeping the search input and state in sync.
     _subs: Vec<Subscription>,
 }
@@ -289,6 +307,10 @@ impl SidebarView {
             sync,
             last_state_query: initial_query,
             last_replace_rev: initial_replace_rev,
+            cached_rev: None,
+            cached_items: Vec::new(),
+            #[cfg(test)]
+            rebuild_count: 0,
             _subs: subs,
         }
     }
@@ -303,46 +325,30 @@ impl SidebarView {
     pub fn search_input(&self) -> Entity<InputState> {
         self.search.clone()
     }
-}
 
-impl Render for SidebarView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (
-            selected,
-            mailboxes,
-            unsure,
-            triage,
-            expanded,
-            show_settings,
-            accounts,
-            enabled_account_ids,
-        ) = {
-            let s = self.state.read(cx);
-            let accounts: Vec<(String, String, bool)> = s
-                .backend
-                .cfg
-                .accounts_enabled()
-                .map(|a| {
-                    (
-                        a.id.clone(),
-                        a.display_name().to_string(),
-                        s.backend.cfg.classify_enabled_for(a),
-                    )
-                })
-                .collect();
-            let ids = enabled_ids(&s.backend.cfg);
+    /// Returns how many times the cached sidebar row model has been rebuilt.
+    #[cfg(test)]
+    pub fn rebuild_count(&self) -> usize {
+        self.rebuild_count
+    }
 
-            (
-                s.selected_mailbox.clone(),
-                s.mailboxes.clone(),
-                s.unsure.clone(),
-                s.triage,
-                s.expanded.clone(),
-                s.show_settings,
-                accounts,
-                ids,
-            )
-        };
+    /// Rebuilds the cached sidebar row model from `AppState` for `sidebar_rev`.
+    fn rebuild_items(&mut self, sidebar_rev: u64, cx: &App) {
+        let s = self.state.read(cx);
+        let accounts: Vec<(String, String, bool)> = s
+            .backend
+            .cfg
+            .accounts_enabled()
+            .map(|a| {
+                (
+                    a.id.clone(),
+                    a.display_name().to_string(),
+                    s.backend.cfg.classify_enabled_for(a),
+                )
+            })
+            .collect();
+        let selected = &s.selected_mailbox;
+        let mailboxes = &s.mailboxes;
         let multi = accounts.len() > 1;
         let rows = if multi {
             let names: Vec<(String, String)> = accounts
@@ -350,12 +356,7 @@ impl Render for SidebarView {
                 .map(|(id, name, _)| (id.clone(), name.clone()))
                 .collect();
 
-            sidebar_rows(
-                &mailbox_groups(&mailboxes, &enabled_account_ids),
-                &expanded,
-                &names,
-                &mailboxes,
-            )
+            sidebar_rows(s.mailbox_groups(), &s.expanded, &names, mailboxes)
         } else {
             Vec::new()
         };
@@ -379,33 +380,25 @@ impl Render for SidebarView {
             })
             .collect();
         let own_roles: Vec<bool> = own.iter().map(|m| m.role.is_some()).collect();
-        let unsure_count: usize = unsure.values().sum();
+        let unsure_count: usize = s.unsure.values().sum();
         let classifying = accounts.iter().any(|(_, _, on)| *on);
-        let state = self.state.clone();
-        let mut items: Vec<gpui_kit::AnyElement> = Vec::new();
+        let mut items = Vec::new();
 
-        items.push(
-            render_row(
-                RowSpec {
-                    key: "triage".into(),
-                    icon: IconName::SquareCheck,
-                    name: "Triage".into(),
-                    unread: triage as i64,
-                    selected: selected == Some(Folder::Triage),
-                    folder: Folder::Triage,
-                    member: false,
-                    group_key: None,
-                    empty_name: None,
-                },
-                state.clone(),
-                cx,
-            )
-            .into_any_element(),
-        );
+        items.push(CachedSidebarItem::Row(RowSpec {
+            key: "triage".into(),
+            icon: IconName::SquareCheck,
+            name: "Triage".into(),
+            unread: s.triage as i64,
+            selected: *selected == Some(Folder::Triage),
+            folder: Folder::Triage,
+            member: false,
+            group_key: None,
+            empty_name: None,
+        }));
 
         for (at, row) in rows.into_iter().enumerate() {
             if let Some(title) = eyebrow(&group_roles, at) {
-                items.push(render_eyebrow(title, cx).into_any_element());
+                items.push(CachedSidebarItem::Eyebrow(title));
             }
 
             match row {
@@ -419,24 +412,17 @@ impl Render for SidebarView {
                     let folder = Folder::Merged { key: key.clone() };
                     let empty_name = emptyable(role.as_deref(), &name);
 
-                    items.push(
-                        render_row(
-                            RowSpec {
-                                key: key.clone(),
-                                icon: role_icon(role.as_deref()),
-                                name,
-                                unread,
-                                selected: selected.as_ref() == Some(&folder),
-                                folder,
-                                member: false,
-                                group_key: Some(key),
-                                empty_name,
-                            },
-                            state.clone(),
-                            cx,
-                        )
-                        .into_any_element(),
-                    );
+                    items.push(CachedSidebarItem::Row(RowSpec {
+                        key: key.clone(),
+                        icon: role_icon(role.as_deref()),
+                        name,
+                        unread,
+                        selected: selected.as_ref() == Some(&folder),
+                        folder,
+                        member: false,
+                        group_key: Some(key),
+                        empty_name,
+                    }));
                 }
                 SidebarRow::Member {
                     folder,
@@ -452,31 +438,24 @@ impl Render for SidebarView {
                         _ => None,
                     };
 
-                    items.push(
-                        render_row(
-                            RowSpec {
-                                key,
-                                icon: IconName::Folder,
-                                name: label,
-                                unread,
-                                selected: selected.as_ref() == Some(&folder),
-                                folder,
-                                member: true,
-                                group_key: None,
-                                empty_name,
-                            },
-                            state.clone(),
-                            cx,
-                        )
-                        .into_any_element(),
-                    );
+                    items.push(CachedSidebarItem::Row(RowSpec {
+                        key,
+                        icon: IconName::Folder,
+                        name: label,
+                        unread,
+                        selected: selected.as_ref() == Some(&folder),
+                        folder,
+                        member: true,
+                        group_key: None,
+                        empty_name,
+                    }));
                 }
             }
         }
 
         for (at, m) in own.into_iter().enumerate() {
             if let Some(title) = eyebrow(&own_roles, at) {
-                items.push(render_eyebrow(title, cx).into_any_element());
+                items.push(CachedSidebarItem::Eyebrow(title));
             }
 
             let folder = Folder::Mailbox {
@@ -484,46 +463,65 @@ impl Render for SidebarView {
                 id: m.id.clone(),
             };
 
-            items.push(
-                render_row(
-                    RowSpec {
-                        key: format!("{}/{}", m.account_id, m.id),
-                        icon: role_icon(m.role.as_deref()),
-                        name: m.name.clone(),
-                        unread: m.unread,
-                        selected: selected.as_ref() == Some(&folder),
-                        folder,
-                        member: false,
-                        group_key: None,
-                        empty_name: emptyable(m.role.as_deref(), &m.name),
-                    },
-                    state.clone(),
-                    cx,
-                )
-                .into_any_element(),
-            );
+            items.push(CachedSidebarItem::Row(RowSpec {
+                key: format!("{}/{}", m.account_id, m.id),
+                icon: role_icon(m.role.as_deref()),
+                name: m.name.clone(),
+                unread: m.unread,
+                selected: selected.as_ref() == Some(&folder),
+                folder,
+                member: false,
+                group_key: None,
+                empty_name: emptyable(m.role.as_deref(), &m.name),
+            }));
         }
 
         if classifying || unsure_count > 0 {
-            items.push(
-                render_row(
-                    RowSpec {
-                        key: "unsure".into(),
-                        icon: IconName::Flag,
-                        name: "Unsure".into(),
-                        unread: unsure_count as i64,
-                        selected: selected == Some(Folder::Unsure),
-                        folder: Folder::Unsure,
-                        member: false,
-                        group_key: None,
-                        empty_name: None,
-                    },
-                    state.clone(),
-                    cx,
-                )
-                .into_any_element(),
-            );
+            items.push(CachedSidebarItem::Row(RowSpec {
+                key: "unsure".into(),
+                icon: IconName::Flag,
+                name: "Unsure".into(),
+                unread: unsure_count as i64,
+                selected: *selected == Some(Folder::Unsure),
+                folder: Folder::Unsure,
+                member: false,
+                group_key: None,
+                empty_name: None,
+            }));
         }
+
+        self.cached_items = items;
+        self.cached_rev = Some(sidebar_rev);
+        #[cfg(test)]
+        {
+            self.rebuild_count += 1;
+        }
+    }
+}
+
+impl Render for SidebarView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (sidebar_rev, show_settings) = {
+            let s = self.state.read(cx);
+
+            (s.sidebar_rev, s.show_settings)
+        };
+
+        if self.cached_rev != Some(sidebar_rev) {
+            self.rebuild_items(sidebar_rev, cx);
+        }
+
+        let state = self.state.clone();
+        let items: Vec<gpui_kit::AnyElement> = self
+            .cached_items
+            .iter()
+            .map(|entry| match entry {
+                CachedSidebarItem::Eyebrow(title) => render_eyebrow(title, cx).into_any_element(),
+                CachedSidebarItem::Row(spec) => {
+                    render_row(spec, state.clone(), cx).into_any_element()
+                }
+            })
+            .collect();
 
         let has_search_text = !self.search.read(cx).value().is_empty();
         let head = h_flex()

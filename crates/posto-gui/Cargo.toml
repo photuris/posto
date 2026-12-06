@@ -17,6 +17,7 @@ test = false
 posto-core = { path = "../posto-core" }
 anyhow.workspace = true
 base64.workspace = true
+futures-util.workspace = true
 gpui-kit.workspace = true
 chrono.workspace = true
 dirs.workspace = true
@@ -29,7 +30,6 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-futures-util.workspace = true
 gpui-kit = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 wiremock.workspace = true

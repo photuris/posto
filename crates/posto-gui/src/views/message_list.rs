@@ -25,9 +25,8 @@ use gpui_kit::{
 };
 use posto_core::classify::Tray;
 use posto_core::shortcuts::Action;
-use posto_core::store::mailbox_groups;
 
-use crate::app::{AppState, enabled_ids, tray_label};
+use crate::app::{AppState, tray_label};
 use crate::format;
 use crate::selection::{Click, Selection};
 use crate::state::{Folder, row_key};
@@ -155,7 +154,6 @@ impl MessageListView {
         let now = chrono::Utc::now();
         let current = &s.selected_mailbox;
         let searching = !s.search_query.trim().is_empty();
-        let enabled = enabled_ids(&s.backend.cfg);
 
         self.mailbox_names.clear();
         self.mailbox_names.reserve(s.mailboxes.len());
@@ -173,9 +171,7 @@ impl MessageListView {
             _ => None,
         };
         let group = match current {
-            Some(Folder::Merged { key }) => mailbox_groups(&s.mailboxes, &enabled)
-                .into_iter()
-                .find(|g| g.key == *key),
+            Some(Folder::Merged { key }) => s.mailbox_groups().iter().find(|g| g.key == *key),
             _ => None,
         };
         let group_members: HashSet<(&str, &str)> = group

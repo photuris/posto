@@ -1,6 +1,7 @@
 //! Bridge from GPUI's foreground executor to a multi-thread Tokio runtime.
 
 use std::cell::Cell;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::io::Write as _;
@@ -201,12 +202,111 @@ impl<F: Future> Future for Gated<F> {
 
 /// Maximum response body size accepted for remote mail images (10 MiB).
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+/// Maximum total bytes retained in the in-memory remote mail image LRU cache (32 MiB).
+const MAX_IMAGE_CACHE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum size of a single remote mail image entry eligible for caching (4 MiB).
+const MAX_IMAGE_CACHE_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum HTTP redirect hops followed when loading a remote mail image.
 const MAX_IMAGE_REDIRECTS: usize = 5;
 /// Total request timeout for loading a remote mail image.
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Fixed `User-Agent` header sent on remote mail image requests.
 const IMAGE_USER_AGENT: &str = "Posto";
+
+/// Cached validated raster image response.
+struct CachedImage {
+    /// HTTP status code returned by the origin server.
+    status: u16,
+    /// Optional `Content-Type` response header.
+    content_type: Option<String>,
+    /// Validated raster image bytes.
+    bytes: Vec<u8>,
+}
+
+/// Bounded in-memory LRU cache of validated remote mail image responses.
+struct ImageCache {
+    /// Total byte capacity across all cached entries.
+    cap_bytes: usize,
+    /// Maximum byte size of any single cached entry.
+    max_entry_bytes: usize,
+    /// Sum of `bytes.len()` across all entries currently stored.
+    total_bytes: usize,
+    /// LRU order: front is least recently used, back is most recently used.
+    order: VecDeque<String>,
+    /// Cached image payloads keyed by canonical URI string.
+    entries: HashMap<String, CachedImage>,
+}
+
+impl ImageCache {
+    /// Creates an empty cache with the given total and per-entry byte caps.
+    fn new(cap_bytes: usize, max_entry_bytes: usize) -> Self {
+        Self {
+            cap_bytes,
+            max_entry_bytes,
+            total_bytes: 0,
+            order: VecDeque::new(),
+            entries: HashMap::new(),
+        }
+    }
+
+    /// Looks up `key`, promoting it to MRU on hit.
+    fn get(&mut self, key: &str) -> Option<(u16, Option<String>, Vec<u8>)> {
+        if key.is_empty() {
+            return None;
+        }
+
+        let entry = self.entries.get(key)?;
+        let out = (
+            entry.status,
+            entry.content_type.clone(),
+            entry.bytes.clone(),
+        );
+
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.to_string());
+
+        Some(out)
+    }
+
+    /// Stores `entry` under `key` when it fits within per-entry and total caps,
+    /// evicting LRU entries until `total_bytes <= cap_bytes`. Oversized entries
+    /// and empty keys are ignored without evicting existing entries.
+    fn insert(&mut self, key: String, entry: CachedImage) {
+        let new_len = entry.bytes.len();
+
+        if key.is_empty() || new_len > self.max_entry_bytes || new_len > self.cap_bytes {
+            return;
+        }
+
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes.len());
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+        }
+
+        while self.total_bytes.saturating_add(new_len) > self.cap_bytes {
+            let Some(evicted_key) = self.order.pop_front() else {
+                break;
+            };
+
+            if let Some(evicted) = self.entries.remove(&evicted_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes.len());
+            }
+        }
+
+        self.total_bytes = self.total_bytes.saturating_add(new_len);
+        self.order.push_back(key.clone());
+        self.entries.insert(key, entry);
+    }
+
+    /// Returns true when an image of `len` bytes is eligible for caching.
+    fn can_cache(&self, len: usize) -> bool {
+        len <= self.max_entry_bytes && len <= self.cap_bytes
+    }
+}
 
 /// True when a `Content-Type` header names SVG (ignoring case and parameters).
 fn is_svg_content_type(value: &str) -> bool {
@@ -233,7 +333,8 @@ pub fn is_allowed_raster_image(bytes: &[u8]) -> bool {
 /// GPUI [`HttpClient`] for remote mail images, executing `reqwest` on [`Tokio`].
 ///
 /// Only `GET` requests over `http` or `https` are permitted, with no cookie
-/// store, at most five redirects, a 30-second timeout, and a 10 MiB body cap.
+/// store, at most five redirects, a 30-second timeout, a 10 MiB body cap, and
+/// a bounded 32 MiB in-memory LRU cache for validated raster responses.
 pub struct MailImages {
     /// Tokio runtime handle used to run `reqwest` futures.
     tokio: Tokio,
@@ -243,12 +344,30 @@ pub struct MailImages {
     deny: bool,
     /// Fixed `User-Agent` header value reported by [`HttpClient::user_agent`].
     user_agent: HeaderValue,
+    /// Bounded LRU cache of validated raster image responses.
+    cache: Arc<Mutex<ImageCache>>,
 }
 
 impl MailImages {
     /// Creates a new image client running on `tokio`; when `deny` is true,
     /// every request is refused with an error and no network call is made.
     pub fn new(tokio: Tokio, deny: bool) -> Self {
+        Self::with_caps(
+            tokio,
+            deny,
+            MAX_IMAGE_CACHE_BYTES,
+            MAX_IMAGE_CACHE_ENTRY_BYTES,
+        )
+    }
+
+    /// Creates a new image client with an explicit total cache byte cap for tests.
+    #[cfg(test)]
+    pub(crate) fn with_cap_bytes(tokio: Tokio, deny: bool, cap_bytes: usize) -> Self {
+        Self::with_caps(tokio, deny, cap_bytes, MAX_IMAGE_CACHE_ENTRY_BYTES)
+    }
+
+    /// Creates a new image client with explicit total and per-entry cache caps.
+    fn with_caps(tokio: Tokio, deny: bool, cap_bytes: usize, max_entry_bytes: usize) -> Self {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::limited(MAX_IMAGE_REDIRECTS))
             .timeout(IMAGE_TIMEOUT)
@@ -261,8 +380,26 @@ impl MailImages {
             client,
             deny,
             user_agent: HeaderValue::from_static(IMAGE_USER_AGENT),
+            cache: Arc::new(Mutex::new(ImageCache::new(cap_bytes, max_entry_bytes))),
         }
     }
+}
+
+/// Builds an HTTP [`Response`] from status, optional content-type, and bytes.
+fn build_image_response(
+    status: u16,
+    content_type: Option<String>,
+    bytes: Vec<u8>,
+) -> anyhow::Result<Response<AsyncBody>> {
+    let mut builder = Response::builder().status(status);
+
+    if let Some(content_type) = content_type {
+        builder = builder.header("content-type", content_type);
+    }
+
+    builder
+        .body(AsyncBody::from(bytes))
+        .map_err(|_| anyhow::anyhow!("failed to build image response"))
 }
 
 impl HttpClient for MailImages {
@@ -293,8 +430,17 @@ impl HttpClient for MailImages {
         }
 
         let url = req.uri().to_string();
+
+        if !url.is_empty()
+            && let Ok(mut cache) = self.cache.lock()
+            && let Some((status, content_type, bytes)) = cache.get(&url)
+        {
+            return Box::pin(async move { build_image_response(status, content_type, bytes) });
+        }
+
         let tokio = self.tokio.clone();
         let client = self.client.clone();
+        let cache = self.cache.clone();
 
         Box::pin(async move {
             tokio
@@ -341,15 +487,22 @@ impl HttpClient for MailImages {
                         return Err(anyhow::anyhow!("unsupported mail image format"));
                     }
 
-                    let mut builder = Response::builder().status(status);
-
-                    if let Some(content_type) = content_type {
-                        builder = builder.header("content-type", content_type);
+                    if (200..300).contains(&status)
+                        && !url.is_empty()
+                        && let Ok(mut guard) = cache.lock()
+                        && guard.can_cache(bytes.len())
+                    {
+                        guard.insert(
+                            url,
+                            CachedImage {
+                                status,
+                                content_type: content_type.clone(),
+                                bytes: bytes.clone(),
+                            },
+                        );
                     }
 
-                    builder
-                        .body(AsyncBody::from(bytes))
-                        .map_err(|_| anyhow::anyhow!("failed to build image response"))
+                    build_image_response(status, content_type, bytes)
                 })
                 .await
                 .map_err(|e| anyhow::anyhow!("{e}"))?
@@ -394,6 +547,180 @@ mod tests {
                 .expect("bridged future succeeded");
 
             assert_eq!(finished, 42);
+        });
+    }
+
+    #[test]
+    fn mail_images_cache_serves_repeat_get_and_enforces_byte_cap() {
+        use futures_util::AsyncReadExt as _;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        let rt = runtime();
+        let mut huge_png = Vec::with_capacity(MAX_IMAGE_CACHE_ENTRY_BYTES + 1);
+        huge_png.extend_from_slice(PNG_1X1);
+        huge_png.resize(MAX_IMAGE_CACHE_ENTRY_BYTES + 1, 0u8);
+
+        let huge_for_server = huge_png.clone();
+
+        rt.block_on(async move {
+            let server = MockServer::start().await;
+
+            // 1. Repeat GET served from cache (wiremock expects exactly 1 request).
+            Mock::given(method("GET"))
+                .and(path("/repeat.png"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "image/png")
+                        .set_body_bytes(PNG_1X1.to_vec()),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            // 2. Oversized entry (> 4 MiB) served directly without caching or evicting smaller entries.
+            Mock::given(method("GET"))
+                .and(path("/small.png"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "image/png")
+                        .set_body_bytes(PNG_1X1.to_vec()),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/huge.png"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "image/png")
+                        .set_body_bytes(huge_for_server),
+                )
+                .expect(2)
+                .mount(&server)
+                .await;
+
+            let client = MailImages::new(Tokio::new(rt.handle().clone()), false);
+
+            async fn fetch(c: &MailImages, url: String) -> (u16, Vec<u8>) {
+                let req = Request::builder()
+                    .method(Method::GET)
+                    .uri(&url)
+                    .body(AsyncBody::empty())
+                    .unwrap();
+                let mut resp = c.send(req).await.expect("GET image succeeded");
+                let status = resp.status().as_u16();
+                let mut bytes = Vec::new();
+                resp.body_mut().read_to_end(&mut bytes).await.unwrap();
+                (status, bytes)
+            }
+
+            let repeat_url = format!("{}/repeat.png", server.uri());
+            let (s1, b1) = fetch(&client, repeat_url.clone()).await;
+            let (s2, b2) = fetch(&client, repeat_url.clone()).await;
+            assert_eq!(s1, 200);
+            assert_eq!(s2, 200);
+            assert_eq!(b1, PNG_1X1);
+            assert_eq!(b2, PNG_1X1);
+
+            // Edge input 1: empty URI key, schemeless URI, and non-GET method bypass cache without panicking.
+            {
+                let mut guard = client.cache.lock().unwrap();
+                guard.insert(
+                    String::new(),
+                    CachedImage {
+                        status: 200,
+                        content_type: Some("image/png".into()),
+                        bytes: PNG_1X1.to_vec(),
+                    },
+                );
+                assert!(guard.get("").is_none());
+            }
+
+            let schemeless_req = Request::builder()
+                .method(Method::GET)
+                .body(AsyncBody::empty())
+                .unwrap();
+            assert!(client.send(schemeless_req).await.is_err());
+
+            let post_req = Request::builder()
+                .method(Method::POST)
+                .uri(&repeat_url)
+                .body(AsyncBody::empty())
+                .unwrap();
+            assert!(client.send(post_req).await.is_err());
+
+            // Edge input 2: oversized entry (> 4 MiB) bypasses cache and does not evict smaller entries.
+            let small_url = format!("{}/small.png", server.uri());
+            let huge_url = format!("{}/huge.png", server.uri());
+            let (_, sb1) = fetch(&client, small_url.clone()).await;
+            assert_eq!(sb1, PNG_1X1);
+            let (_, hb1) = fetch(&client, huge_url.clone()).await;
+            let (_, hb2) = fetch(&client, huge_url).await;
+            assert_eq!(hb1.len(), MAX_IMAGE_CACHE_ENTRY_BYTES + 1);
+            assert_eq!(hb2.len(), MAX_IMAGE_CACHE_ENTRY_BYTES + 1);
+            let (_, sb2) = fetch(&client, small_url).await;
+            assert_eq!(sb2, PNG_1X1);
+
+            // Edge input 3: LRU byte cap eviction via `with_cap_bytes`.
+            let lru_server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/a.png"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "image/png")
+                        .set_body_bytes(PNG_1X1.to_vec()),
+                )
+                .expect(1)
+                .mount(&lru_server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/b.png"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "image/png")
+                        .set_body_bytes(PNG_1X1.to_vec()),
+                )
+                .expect(2)
+                .mount(&lru_server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/c.png"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "image/png")
+                        .set_body_bytes(PNG_1X1.to_vec()),
+                )
+                .expect(1)
+                .mount(&lru_server)
+                .await;
+
+            // Cap of 150 bytes fits two 67-byte PNGs (134 <= 150), not three (201 > 150).
+            let capped = MailImages::with_cap_bytes(Tokio::new(rt.handle().clone()), false, 150);
+            let url_a = format!("{}/a.png", lru_server.uri());
+            let url_b = format!("{}/b.png", lru_server.uri());
+            let url_c = format!("{}/c.png", lru_server.uri());
+
+            let (_, _) = fetch(&capped, url_a.clone()).await; // miss: [a]
+            let (_, _) = fetch(&capped, url_b.clone()).await; // miss: [a, b]
+            let (_, _) = fetch(&capped, url_a.clone()).await; // hit:  [b, a]
+            let (_, _) = fetch(&capped, url_c).await; // miss, evicts b: [a, c]
+            let (_, _) = fetch(&capped, url_a).await; // hit:  [c, a]
+            let (_, _) = fetch(&capped, url_b).await; // miss (was evicted): [a, b]
+
+            let total_bytes = capped.cache.lock().unwrap().total_bytes;
+            assert!(
+                total_bytes <= 150,
+                "cache exceeded cap: {total_bytes} > 150"
+            );
         });
     }
 }

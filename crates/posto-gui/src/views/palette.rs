@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 use posto_core::config::Config;
 use posto_core::shortcuts::{Action, Keymap};
-use posto_core::store::{Mailbox, mailbox_groups};
+use posto_core::store::{Mailbox, MailboxGroup, mailbox_groups};
 
 use crate::app::{AppState, enabled_ids};
 use crate::keymap;
@@ -59,6 +59,34 @@ pub fn palette_items(
     keymap: &Keymap,
     cfg: &Config,
     mailboxes: &[Mailbox],
+    has_selection: bool,
+    show_unsure: bool,
+) -> Vec<PaletteItem> {
+    let enabled = enabled_ids(cfg);
+    let groups = if enabled.len() > 1 {
+        mailbox_groups(mailboxes, &enabled)
+    } else {
+        Vec::new()
+    };
+
+    palette_items_with_groups(
+        query,
+        keymap,
+        cfg,
+        mailboxes,
+        &groups,
+        has_selection,
+        show_unsure,
+    )
+}
+
+/// Builds and filters the Command Palette entries using precomputed `groups`.
+fn palette_items_with_groups(
+    query: &str,
+    keymap: &Keymap,
+    cfg: &Config,
+    mailboxes: &[Mailbox],
+    groups: &[MailboxGroup],
     has_selection: bool,
     show_unsure: bool,
 ) -> Vec<PaletteItem> {
@@ -160,12 +188,12 @@ pub fn palette_items(
             }
         }
         _ => {
-            for g in mailbox_groups(mailboxes, &enabled) {
+            for g in groups {
                 items.push(PaletteItem {
                     key: format!("goto:group:{}", g.key),
                     label: format!("Go to: {}", g.name),
                     chord: None,
-                    action: PaletteAction::GoTo(Folder::Merged { key: g.key }),
+                    action: PaletteAction::GoTo(Folder::Merged { key: g.key.clone() }),
                 });
             }
         }
@@ -332,11 +360,12 @@ impl CommandPalette {
         let unsure_count: usize = s.unsure.values().sum();
         let show_unsure = classifying || unsure_count > 0;
 
-        palette_items(
+        palette_items_with_groups(
             &self.query,
             &s.keymap,
             &s.backend.cfg,
             &s.mailboxes,
+            s.mailbox_groups(),
             has_selection,
             show_unsure,
         )
