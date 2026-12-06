@@ -1772,3 +1772,461 @@ fn command_palette_opens_guards_stale_openings_and_preserves_target_focus(cx: &m
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn ui_elevation_spinner_destructive_confirm_and_keymap_hints(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+
+    use gpui_kit::component::button::ButtonVariant;
+    use gpui_kit::{
+        Bounds, Context, IntoElement, Render, Subscription, Window, WindowBounds, WindowOptions,
+    };
+    use posto_core::shortcuts::Keymap;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    let (window, state, _order) = seeded_shell(Config::default(), cx);
+
+    let shell_entity = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            Root::read(window, cx)
+                .view()
+                .clone()
+                .downcast::<Shell>()
+                .expect("window root view is Shell")
+        })
+        .unwrap()
+    };
+
+    // ── (a) Sidebar primary Compose CTA opens the composer ───────────────────
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("sidebar-compose").is_some(),
+            "sidebar must render primary sidebar-compose CTA when open"
+        );
+        window.click("sidebar-compose", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("composer").is_some(),
+            "clicking sidebar-compose must open the composer"
+        );
+        window.press("escape", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("composer").is_none());
+    })
+    .unwrap();
+
+    // ── (b) Real Spinner animation in isolated toolbar window with held sync ─
+    struct HeldJmap {
+        requested: Arc<AtomicBool>,
+        release: Arc<AtomicBool>,
+    }
+
+    impl Respond for HeldJmap {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            self.requested.store(true, Ordering::SeqCst);
+
+            let deadline = Instant::now() + WAIT;
+            while !self.release.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let mut responses = Vec::new();
+            for call in body["methodCalls"].as_array().unwrap() {
+                let name = call[0].as_str().unwrap();
+                let call_id = call[2].as_str().unwrap();
+                let res = match name {
+                    "Mailbox/get" => serde_json::json!({
+                        "accountId": "a",
+                        "state": "m1",
+                        "list": [],
+                        "notFound": []
+                    }),
+                    "Identity/get" => serde_json::json!({
+                        "accountId": "a",
+                        "state": "i1",
+                        "list": [],
+                        "notFound": []
+                    }),
+                    "Email/query" => serde_json::json!({
+                        "accountId": "a",
+                        "queryState": "q1",
+                        "canCalculateChanges": false,
+                        "position": 0,
+                        "ids": []
+                    }),
+                    "Email/changes" => serde_json::json!({
+                        "accountId": "a",
+                        "oldState": "e1",
+                        "newState": "e1",
+                        "hasMoreChanges": false,
+                        "created": [],
+                        "updated": [],
+                        "destroyed": []
+                    }),
+                    "Email/get" => serde_json::json!({
+                        "accountId": "a",
+                        "state": "e1",
+                        "list": [],
+                        "notFound": []
+                    }),
+                    other => panic!("unexpected JMAP method in spinner test: {other}"),
+                };
+
+                responses.push(serde_json::json!([name, res, call_id]));
+            }
+
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "methodResponses": responses }))
+        }
+    }
+
+    struct ReleaseOnDrop(Arc<AtomicBool>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct ToolbarHost {
+        state: Entity<AppState>,
+        _sub: Subscription,
+    }
+
+    impl Render for ToolbarHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            crate::views::toolbar::render(self.state.clone(), cx)
+        }
+    }
+
+    let requested = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let (server, client) = runtime().block_on(async {
+        let server = MockServer::start().await;
+        let session = include_str!("../../../posto-core/tests/fixtures/session.json")
+            .replace("{{base}}", &server.uri());
+
+        Mock::given(method("GET"))
+            .and(path("/session"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(session)
+                    .insert_header("content-type", "application/json"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api"))
+            .respond_with(HeldJmap {
+                requested: Arc::clone(&requested),
+                release: Arc::clone(&release),
+            })
+            .mount(&server)
+            .await;
+
+        let client = Connection::connect_jmap(&format!("{}/session", server.uri()), "tok")
+            .await
+            .unwrap();
+
+        (server, client)
+    });
+    let _keep_server = server;
+    let _release_guard = ReleaseOnDrop(Arc::clone(&release));
+
+    let lock_dir = tempfile::tempdir().unwrap();
+    let mut sync_cfg = Config::default();
+    sync_cfg.sync.refresh_minutes = 0;
+    sync_cfg.classify.enabled = false;
+
+    let mut sync_backend = backend_with(sync_cfg);
+    sync_backend.ui_test = false;
+    sync_backend
+        .clients
+        .insert("default".into(), Arc::new(client));
+
+    let sync_tokio = crate::bridge::Tokio::new(runtime().handle().clone());
+    let sync_state = cx.new(|_| {
+        let mut s = AppState::new(sync_backend, sync_tokio, None);
+        s.sync_lock_path = Some(lock_dir.path().join("sync.lock"));
+        s
+    });
+    let toolbar_window = cx.update(|cx| {
+        cx.set_reduce_motion(false);
+        let bounds = Bounds::centered(None, size(px(800.0), px(120.0)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            ..Default::default()
+        };
+        let st = sync_state.clone();
+
+        gpui_kit::open_window(options, cx, move |_, cx| {
+            cx.new(|cx| ToolbarHost {
+                _sub: cx.observe(&st, |_, _, cx| cx.notify()),
+                state: st,
+            })
+        })
+        .expect("open isolated toolbar window")
+        .0
+    });
+    cx.run_until_parked();
+
+    in_app(cx, &sync_state, |s, cx| {
+        s.run_sync(false, cx).detach();
+    });
+
+    let deadline = Instant::now() + WAIT;
+    while !requested.load(Ordering::SeqCst) && Instant::now() < deadline {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        requested.load(Ordering::SeqCst),
+        "held sync did not reach mock JMAP server within {WAIT:?}"
+    );
+    cx.run_until_parked();
+    assert!(cx.read(|cx| sync_state.read(cx).is_syncing()));
+
+    // b.1: reduce_motion = false & syncing == true -> Spinner requests animation frames + Syncing… indicator.
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let frames_syncing = cx
+        .update_window(toolbar_window, |_, window, cx| {
+            let _ = window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            window.simulate_next_frame(cx)
+        })
+        .unwrap();
+    assert!(
+        frames_syncing > 0,
+        "Spinner must request animation frames when syncing && !reduce_motion, got {frames_syncing}"
+    );
+    assert_eq!(
+        texts_in(cx, toolbar_window, "sync-indicator"),
+        vec!["Syncing…"]
+    );
+
+    // b.2: reduce_motion = true & syncing == true -> Spinner is static (0 frames).
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let frames_reduced = cx
+        .update_window(toolbar_window, |_, window, cx| {
+            let _ = window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            window.simulate_next_frame(cx)
+        })
+        .unwrap();
+    assert_eq!(
+        frames_reduced, 0,
+        "Spinner must request 0 frames when reduce_motion is true"
+    );
+
+    // b.3: release sync, restore reduce_motion = false, syncing == false -> 0 frames & indicator absent.
+    release.store(true, Ordering::SeqCst);
+    drive(cx, toolbar_window, &sync_state, |s| !s.is_syncing());
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let frames_idle = cx
+        .update_window(toolbar_window, |_, window, cx| {
+            let _ = window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("sync-indicator").is_none(),
+                "sync-indicator must disappear when syncing == false"
+            );
+            window.simulate_next_frame(cx)
+        })
+        .unwrap();
+    assert_eq!(
+        frames_idle, 0,
+        "static RefreshCw icon must request 0 frames when syncing == false"
+    );
+
+    // ── (c) Toolbar palette trigger pill opens Command Palette ───────────────
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("toolbar-palette").is_some(),
+            "toolbar must render toolbar-palette trigger pill"
+        );
+        window.click("toolbar-palette", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("palette").is_some(),
+            "clicking toolbar-palette must open command palette"
+        );
+        window.press("escape", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("palette").is_none());
+    })
+    .unwrap();
+
+    // ── (d) Destructive vs non-destructive ConfirmView button variant ────────
+    let shell = shell_entity(cx);
+
+    for (label, on_accept, expected_variant) in [
+        (
+            "Delete",
+            Accept::Action(Action::Delete),
+            ButtonVariant::Danger,
+        ),
+        (
+            "Empty",
+            Accept::Empty(Folder::Merged {
+                key: "role:trash".into(),
+            }),
+            ButtonVariant::Danger,
+        ),
+        (
+            "Archive",
+            Accept::Action(Action::Archive),
+            ButtonVariant::Primary,
+        ),
+    ] {
+        in_app(cx, &state, |s, cx| {
+            s.confirm = Some(Confirm {
+                title: format!("Confirm {label}"),
+                body: "Proceed?".into(),
+                accept_label: label.into(),
+                on_accept,
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("confirm").is_some());
+            assert!(window.try_find("confirm-accept").is_some());
+        })
+        .unwrap();
+
+        let confirm_view = cx
+            .read(|cx| shell.read(cx).confirm())
+            .expect("ConfirmView mounted");
+        assert_eq!(
+            cx.read(|cx| confirm_view.read(cx).last_accept_variant()),
+            Some(expected_variant),
+            "unexpected accept ButtonVariant for {label}"
+        );
+
+        in_app(cx, &state, |s, cx| {
+            s.confirm = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("confirm").is_none());
+        })
+        .unwrap();
+    }
+
+    // ── (e) Remapped shortcut hints (Sync in empty state, Escape in palette) ─
+    // Put message-list into an empty state via an unmatched search query.
+    in_app(cx, &state, |s, cx| {
+        s.search_query = "zzz-empty-ui-elevation-check".into();
+        s.reload_list(cx).detach();
+    });
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let empty_before = texts_in(cx, window, "message-list");
+    assert!(
+        empty_before.iter().any(|t| t == "No messages"),
+        "expected empty state title 'No messages': {empty_before:?}"
+    );
+    assert!(
+        empty_before.iter().any(|t| t == "g"),
+        "default Sync chord 'g' must render in empty state: {empty_before:?}"
+    );
+    assert!(
+        !empty_before.iter().any(|t| t == "r"),
+        "empty state must never hardcode 'r' for Sync: {empty_before:?}"
+    );
+
+    // Remap Sync -> f5 and Escape -> ctrl+q, then re-register key bindings.
+    let overrides = BTreeMap::from([
+        ("sync".to_string(), "f5".to_string()),
+        ("escape".to_string(), "ctrl+q".to_string()),
+    ]);
+    let remapped = Keymap::from_config(&overrides).expect("valid remapped keymap");
+    in_app(cx, &state, |s, cx| {
+        s.keymap = remapped;
+        s.apply_keymap(cx);
+    });
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let empty_after = texts_in(cx, window, "message-list");
+    assert!(
+        empty_after.iter().any(|t| t == "f5"),
+        "remapped Sync chord 'f5' must appear in empty state hints: {empty_after:?}"
+    );
+    assert!(
+        !empty_after.iter().any(|t| t == "g" || t == "r"),
+        "old/hardcoded Sync chords must not remain in empty state hints: {empty_after:?}"
+    );
+
+    // Open palette, verify footer reflects remapped Escape ('ctrl+q', never hardcoded 'Esc'/'escape'),
+    // and verify pressing secondary-q inside the palette closes it!
+    cx.update_window(window, |_, window, cx| {
+        window.press("secondary-k", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("palette").is_some());
+    })
+    .unwrap();
+
+    let footer_texts = texts_in(cx, window, "palette-footer");
+    assert!(
+        footer_texts.iter().any(|t| t == "ctrl+q"),
+        "palette footer must display remapped Escape chord 'ctrl+q': {footer_texts:?}"
+    );
+    assert!(
+        !footer_texts
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("esc") || t.eq_ignore_ascii_case("escape")),
+        "palette footer must not hardcode Esc/escape when remapped: {footer_texts:?}"
+    );
+
+    cx.update_window(window, |_, window, cx| {
+        window.press("secondary-q", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("palette").is_none(),
+            "pressing remapped Escape chord (secondary-q) inside palette must close it"
+        );
+    })
+    .unwrap();
+    assert!(
+        !cx.read(|cx| state.read(cx).show_palette),
+        "show_palette must be false after pressing remapped Escape chord"
+    );
+}

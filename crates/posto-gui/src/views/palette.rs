@@ -1,11 +1,12 @@
 //! Keyboard-first Command Palette modal overlay (`Ctrl+K`).
 
+use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, ElementId, Entity, FocusHandle, Focusable as _,
+    App, AppContext as _, Context, ElementId, Entity, FocusHandle, Focusable as _, Hsla,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, ScrollHandle,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
     Window, div, px,
@@ -19,7 +20,7 @@ use crate::keymap;
 use crate::state::Folder;
 use crate::views::input::{Ownership, observe_value};
 use crate::views::pickers::{PickerConfirm, PickerDown, PickerUp};
-use crate::views::{PALETTE_WIDTH, RADIUS_LG, RADIUS_SM, text};
+use crate::views::{PALETTE_WIDTH, RADIUS_LG, RADIUS_SM, categorical_color, role_color, text};
 
 /// What selecting a [`PaletteItem`] performs.
 #[derive(Clone, Debug, PartialEq)]
@@ -217,6 +218,139 @@ fn palette_items_with_groups(
     items
 }
 
+/// True when `item` belongs to the `GO TO` navigation section.
+fn is_goto_item(item: &PaletteItem) -> bool {
+    matches!(item.action, PaletteAction::GoTo(_))
+}
+
+/// Maps a logical `item_index` into its direct child index inside
+/// `palette-rows`, accounting for the section eyebrows (`ACTIONS`, `GO TO`)
+/// rendered above it.
+///
+/// Edge cases:
+/// - Empty `items`: returns `0`.
+/// - Single-section list: `item_index = 0` returns `1` (eyebrow at 0, row at 1).
+/// - Mixed Actions (`N`) then Go-To (`M`): `item_index = N` returns `N + 2`;
+///   out-of-bounds `item_index >= items.len()` saturates to the last valid item.
+pub(crate) fn palette_child_index(items: &[PaletteItem], item_index: usize) -> usize {
+    if items.is_empty() {
+        return 0;
+    }
+
+    let target = item_index.min(items.len() - 1);
+    let mut child_idx = 0usize;
+    let mut prev_is_goto: Option<bool> = None;
+
+    for (i, item) in items.iter().enumerate() {
+        let is_goto = is_goto_item(item);
+
+        if prev_is_goto != Some(is_goto) {
+            child_idx += 1;
+            prev_is_goto = Some(is_goto);
+        }
+
+        if i == target {
+            return child_idx;
+        }
+
+        child_idx += 1;
+    }
+
+    child_idx
+}
+
+/// Leading semantic icon and color for one [`PaletteItem`].
+fn palette_icon(item: &PaletteItem, mailboxes: &[Mailbox], cx: &App) -> (IconName, Hsla) {
+    let theme = cx.theme();
+
+    match &item.action {
+        PaletteAction::Core(action) => match action {
+            Action::Compose => (IconName::SquarePen, theme.primary),
+            Action::Search => (IconName::Search, theme.muted_foreground),
+            Action::Sync => (IconName::RefreshCw, theme.muted_foreground),
+            Action::ToggleSidebar => (IconName::PanelLeft, theme.muted_foreground),
+            Action::Reply => (IconName::Reply, theme.muted_foreground),
+            Action::ReplyAll => (IconName::ReplyAll, theme.muted_foreground),
+            Action::Archive => (IconName::Archive, theme.green),
+            Action::Delete | Action::DeleteConfirmed => (IconName::Trash, theme.danger),
+            Action::Junk => (IconName::Ban, theme.warning),
+            Action::Move => (IconName::FolderInput, theme.muted_foreground),
+            Action::Label => (IconName::Tag, theme.muted_foreground),
+            Action::Classify => (IconName::Sparkles, theme.primary),
+            Action::ToggleRead => (IconName::MailOpen, theme.muted_foreground),
+            Action::ToggleFlag => (IconName::Flag, theme.warning),
+            _ => (IconName::Command, theme.muted_foreground),
+        },
+        PaletteAction::ToggleUnread => (IconName::Mail, theme.primary),
+        PaletteAction::ToggleReaderMode => (IconName::BookOpen, theme.muted_foreground),
+        PaletteAction::OpenSettings => (IconName::Settings, theme.muted_foreground),
+        PaletteAction::GoTo(folder) => match folder {
+            Folder::Triage => (IconName::SquareCheck, theme.primary),
+            Folder::Unsure => (IconName::Flag, theme.warning),
+            Folder::Merged { key } => {
+                if let Some(role) = key.strip_prefix("role:") {
+                    let icon = match role {
+                        "inbox" => IconName::Inbox,
+                        "drafts" => IconName::SquarePen,
+                        "sent" => IconName::Send,
+                        "archive" => IconName::Archive,
+                        "junk" => IconName::Ban,
+                        "trash" => IconName::Trash,
+                        _ => IconName::Folder,
+                    };
+
+                    (icon, role_color(Some(role), theme))
+                } else {
+                    let name = key.strip_prefix("name:").unwrap_or(&item.label);
+
+                    (IconName::Folder, categorical_color(name, theme))
+                }
+            }
+            Folder::Mailbox { account_id, id } => {
+                let role = mailboxes
+                    .iter()
+                    .find(|m| m.account_id == *account_id && m.id == *id)
+                    .and_then(|m| m.role.as_deref());
+
+                match role {
+                    Some(r) => {
+                        let icon = match r {
+                            "inbox" => IconName::Inbox,
+                            "drafts" => IconName::SquarePen,
+                            "sent" => IconName::Send,
+                            "archive" => IconName::Archive,
+                            "junk" => IconName::Ban,
+                            "trash" => IconName::Trash,
+                            _ => IconName::Folder,
+                        };
+
+                        (icon, role_color(Some(r), theme))
+                    }
+                    None => {
+                        let name = item.label.strip_prefix("Go to: ").unwrap_or(&item.label);
+
+                        (IconName::Folder, categorical_color(name, theme))
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// Renders an uppercase 11px section eyebrow inside `palette-rows`.
+fn render_section_eyebrow(title: &'static str, first: bool, cx: &App) -> gpui_kit::AnyElement {
+    div()
+        .when(!first, |this| this.pt(px(8.0)))
+        .when(first, |this| this.pt(px(2.0)))
+        .px(px(10.0))
+        .pb(px(2.0))
+        .text_size(px(11.0))
+        .font_medium()
+        .text_color(cx.theme().muted_foreground)
+        .child(text::text(title))
+        .into_any_element()
+}
+
 /// Modal Command Palette view entity created once per opening and guarded by
 /// its opening counter, topmost layer status, and focus ownership.
 pub struct CommandPalette {
@@ -374,7 +508,8 @@ impl CommandPalette {
     /// Moves the active row highlight up or down within bounds using saturating
     /// arithmetic (safe when zero rows match).
     fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let len = self.rows(cx).len();
+        let rows = self.rows(cx);
+        let len = rows.len();
         let last = len.saturating_sub(1);
         let active = self.index.min(last);
 
@@ -385,7 +520,8 @@ impl CommandPalette {
         };
 
         if len > 0 {
-            self.scroll.scroll_to_item(self.index);
+            self.scroll
+                .scroll_to_item(palette_child_index(&rows, self.index));
         }
 
         cx.notify();
@@ -456,53 +592,132 @@ impl Render for CommandPalette {
         let empty = rows.is_empty();
         let last = rows.len().saturating_sub(1);
         let active = self.index.min(last);
+        let (mailboxes, close_chord) = {
+            let s = self.state.read(cx);
+            let close = s
+                .keymap
+                .chord_for(Action::Escape)
+                .map(|c| keymap::chord_text(&c));
 
-        let row_elements = rows.into_iter().enumerate().map(|(i, item)| {
+            (s.mailboxes.clone(), close)
+        };
+        let theme = cx.theme();
+
+        let mut list_children: Vec<gpui_kit::AnyElement> = Vec::with_capacity(rows.len() + 2);
+        let mut prev_is_goto: Option<bool> = None;
+
+        for (i, item) in rows.into_iter().enumerate() {
+            let is_goto = is_goto_item(&item);
+
+            if prev_is_goto != Some(is_goto) {
+                let heading = if is_goto { "GO TO" } else { "ACTIONS" };
+
+                list_children.push(render_section_eyebrow(heading, prev_is_goto.is_none(), cx));
+                prev_is_goto = Some(is_goto);
+            }
+
+            let (icon_name, icon_color) = palette_icon(&item, &mailboxes, cx);
             let key_shared = SharedString::from(item.key);
             let action_for_click = item.action;
             let is_active = i == active;
 
-            h_flex()
-                .id((ElementId::from("palette-row"), key_shared))
-                .test_support()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .py(px(6.0))
-                .px(px(10.0))
-                .rounded(px(RADIUS_SM))
-                .cursor_pointer()
-                .when(is_active, |this| this.bg(cx.theme().list_active))
-                .when(!is_active, |this| {
-                    this.hover(|style| style.bg(cx.theme().list_hover))
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
+            list_children.push(
+                h_flex()
+                    .id((ElementId::from("palette-row"), key_shared))
+                    .test_support()
+                    .relative()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .py(px(6.0))
+                    .pl(px(12.0))
+                    .pr(px(10.0))
+                    .rounded(px(RADIUS_SM))
+                    .cursor_pointer()
+                    .when(is_active, |this| {
+                        this.bg(theme.list_active)
+                            .font_semibold()
+                            .text_color(theme.foreground)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(0.0))
+                                    .top(px(5.0))
+                                    .bottom(px(5.0))
+                                    .w(px(3.0))
+                                    .rounded_r(px(2.0))
+                                    .bg(theme.primary),
+                            )
+                    })
+                    .when(!is_active, |this| {
+                        this.hover(|style| style.bg(theme.list_hover))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
 
-                    if this.is_topmost_opening(cx) {
-                        this.execute(action_for_click.clone(), cx);
-                    }
-                }))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(text::text(item.label)),
-                )
-                .when_some(item.chord, |this, hint| {
-                    this.child(
+                        if this.is_topmost_opening(cx) {
+                            this.execute(action_for_click.clone(), cx);
+                        }
+                    }))
+                    .child(Icon::new(icon_name).size_4().text_color(icon_color))
+                    .child(
                         div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(text::text(hint)),
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(text::text(item.label)),
                     )
-                })
-        });
+                    .when_some(item.chord, |this, hint| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(theme.secondary)
+                                .border_1()
+                                .border_color(theme.border)
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(text::text(hint)),
+                        )
+                    })
+                    .into_any_element(),
+            );
+        }
+
+        let footer = h_flex()
+            .id("palette-footer")
+            .test_support()
+            .flex_none()
+            .items_center()
+            .gap(px(6.0))
+            .pt(px(8.0))
+            .px(px(4.0))
+            .border_t_1()
+            .border_color(theme.border)
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(text::text("↑↓ navigate · ↵ select"))
+            .when_some(close_chord, |this, chord| {
+                this.child(text::text("·"))
+                    .child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(theme.secondary)
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .child(text::text(chord)),
+                    )
+                    .child(text::text("close"))
+            });
 
         let card = v_flex()
             .id("palette")
@@ -513,9 +728,9 @@ impl Render for CommandPalette {
             .p(px(12.0))
             .gap(px(8.0))
             .rounded(px(RADIUS_LG))
-            .bg(cx.theme().background)
+            .bg(theme.background)
             .border_1()
-            .border_color(cx.theme().border)
+            .border_color(theme.border)
             .shadow_lg()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -555,12 +770,13 @@ impl Render for CommandPalette {
                             div()
                                 .py(px(8.0))
                                 .px(px(10.0))
-                                .text_color(cx.theme().muted_foreground)
+                                .text_color(theme.muted_foreground)
                                 .child(text::text("No matching commands")),
                         )
                     })
-                    .when(!empty, |this| this.children(row_elements)),
+                    .when(!empty, |this| this.children(list_children)),
             )
+            .child(footer)
             .focus_trap("palette", &self.card_focus);
 
         div()
@@ -769,5 +985,53 @@ mod tests {
 
         // Non-matching query returns empty vec.
         assert!(palette_items("zzzz", &keymap, &cfg2, &boxes, true, true).is_empty());
+    }
+
+    #[test]
+    fn palette_child_index_accounts_for_section_headers() {
+        let act = |i: usize| PaletteItem {
+            key: format!("act:{i}"),
+            label: format!("Action {i}"),
+            chord: None,
+            action: PaletteAction::Core(Action::Sync),
+        };
+        let goto = |i: usize| PaletteItem {
+            key: format!("goto:{i}"),
+            label: format!("Go to: Folder {i}"),
+            chord: None,
+            action: PaletteAction::GoTo(Folder::Triage),
+        };
+
+        // 1. Empty slice always maps to 0.
+        assert_eq!(palette_child_index(&[], 0), 0);
+        assert_eq!(palette_child_index(&[], 4), 0);
+
+        // 2. Single-section list (all actions): 1 eyebrow at child 0.
+        let actions_only: Vec<PaletteItem> = (0..16).map(act).collect();
+        assert_eq!(palette_child_index(&actions_only, 0), 1);
+        assert_eq!(palette_child_index(&actions_only, 14), 15);
+        assert_eq!(palette_child_index(&actions_only, 15), 16);
+        assert_eq!(palette_child_index(&actions_only, 99), 16);
+
+        // Single-section list (all go-to): 1 eyebrow at child 0.
+        let goto_only: Vec<PaletteItem> = (0..3).map(goto).collect();
+        assert_eq!(palette_child_index(&goto_only, 0), 1);
+        assert_eq!(palette_child_index(&goto_only, 2), 3);
+        assert_eq!(palette_child_index(&goto_only, 10), 3);
+
+        // 3. Mixed Actions (N = 15) then Go-To (M = 4):
+        //    - index 0 -> 1 (ACTIONS eyebrow above it)
+        //    - index N - 1 (14) -> 15 (still in ACTIONS section)
+        //    - index N (15) -> 17 (ACTIONS eyebrow + 15 actions + GO TO eyebrow)
+        //    - out-of-bounds saturates to last valid item's child index (15 + 4 + 1 = 20).
+        let n = 15usize;
+        let m = 4usize;
+        let mixed: Vec<PaletteItem> = (0..n).map(act).chain((0..m).map(goto)).collect();
+
+        assert_eq!(palette_child_index(&mixed, 0), 1);
+        assert_eq!(palette_child_index(&mixed, n - 1), n);
+        assert_eq!(palette_child_index(&mixed, n), n + 2);
+        assert_eq!(palette_child_index(&mixed, n + m - 1), n + m + 1);
+        assert_eq!(palette_child_index(&mixed, n + m + 5), n + m + 1);
     }
 }

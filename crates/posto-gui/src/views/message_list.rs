@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use chrono::NaiveDate;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
@@ -28,9 +28,14 @@ use posto_core::shortcuts::Action;
 
 use crate::app::{AppState, tray_label};
 use crate::format;
+use crate::keymap;
 use crate::selection::{Click, Selection};
 use crate::state::{Folder, row_key};
-use crate::views::{HEAD, RADIUS_MD, hue_color, on_hue_color, sidebar, text};
+use crate::theme::mix_hsla;
+use crate::views::{
+    HEAD, RADIUS_MD, RADIUS_SM, avatar_colors, categorical_color, pill_colors, sidebar, text,
+    tray_color,
+};
 
 /// Base height of a row with sender + subject only (px), excluding the vertical gutter.
 const ROW_BASE_HEIGHT: f32 = 60.0;
@@ -43,6 +48,16 @@ const ROW_GUTTER: f32 = 2.0;
 /// Height of the trailing "Load more" item when `has_more` is true (px).
 const LOAD_MORE_HEIGHT: f32 = 44.0;
 
+/// One account or mailbox chip rendered on a message row.
+struct PreparedChip {
+    /// Display label painted inside the chip.
+    label: SharedString,
+    /// Stable seed passed to [`categorical_color`] (`account_id` for account chips, name for labels).
+    color_seed: SharedString,
+    /// True when this chip identifies the message's account (shows a leading color dot).
+    is_account: bool,
+}
+
 /// Precomputed display data for a single email row, rebuilt only when
 /// `(AppState::list_rev, local_date)` changes.
 struct PreparedRow {
@@ -54,8 +69,8 @@ struct PreparedRow {
     name: SharedString,
     /// Avatar initials derived from `name`.
     initials: SharedString,
-    /// Deterministic avatar hue in `0..360`.
-    hue: u16,
+    /// Stable seed for theme-harmonized [`avatar_colors`].
+    avatar_seed: SharedString,
     /// Subject line text.
     subject: SharedString,
     /// Preview snippet (empty when none).
@@ -68,10 +83,12 @@ struct PreparedRow {
     is_flagged: bool,
     /// Whether the email has attachments.
     has_attachment: bool,
-    /// Account + mailbox label chips `(label, hue)`.
-    chips: Vec<(SharedString, u16)>,
-    /// Unapplied classifier tray chip, if shown.
-    tray_chip: Option<SharedString>,
+    /// Account + mailbox label chips.
+    chips: Vec<PreparedChip>,
+    /// Effective classifier tray key (passed to [`tray_color`], preserved across renames).
+    tray_key: Option<String>,
+    /// Unapplied classifier tray display label, if shown.
+    tray_label: Option<SharedString>,
     /// Whether to show the `Unsure` classifier chip.
     unsure_chip: bool,
     /// Total height supplied to `v_virtual_list` (including [`ROW_GUTTER`]).
@@ -246,12 +263,15 @@ impl MessageListView {
             let person = people.first();
             let name = person.map(format::who).unwrap_or("(unknown)");
             let seed = person.map_or(name, |a| a.email.as_str());
-            let hue = format::avatar_hue(seed);
             let account_chip = tag_accounts
                 .then(|| account_names.get(e.account_id.as_str()).copied())
                 .flatten()
-                .map(|acc_name| (SharedString::from(acc_name), format::avatar_hue(acc_name)));
-            let chips: Vec<(SharedString, u16)> = account_chip
+                .map(|acc_name| PreparedChip {
+                    label: SharedString::from(acc_name),
+                    color_seed: SharedString::from(e.account_id.clone()),
+                    is_account: true,
+                });
+            let chips: Vec<PreparedChip> = account_chip
                 .into_iter()
                 .chain(e.mailbox_ids.iter().filter_map(|id| {
                     let hide = match current {
@@ -273,11 +293,15 @@ impl MessageListView {
                         .get(&(e.account_id.as_str(), id.as_str()))
                         .copied()?;
 
-                    Some((SharedString::from(m_name), format::avatar_hue(m_name)))
+                    Some(PreparedChip {
+                        label: SharedString::from(m_name),
+                        color_seed: SharedString::from(m_name),
+                        is_account: false,
+                    })
                 }))
                 .collect();
             // The tray's mailbox name, unless a mailbox chip or the open folder says it.
-            let (tray_chip, unsure_chip) = match s.classified.get(&key) {
+            let (tray_key, tray_label_opt, unsure_chip) = match s.classified.get(&key) {
                 Some((tray, unsure)) => {
                     let tray_name = Tray::parse_in(&s.backend.cfg.classify, tray)
                         .ok()
@@ -286,7 +310,7 @@ impl MessageListView {
                         .filter(|n| {
                             !chips
                                 .iter()
-                                .any(|(c, _)| c.as_ref().eq_ignore_ascii_case(n))
+                                .any(|c| c.label.as_ref().eq_ignore_ascii_case(n))
                                 && mailbox.is_none_or(|m| !m.name.eq_ignore_ascii_case(n))
                                 && group.as_ref().is_none_or(|g| {
                                     // Grouping trims and lower-cases names; so does this.
@@ -295,13 +319,14 @@ impl MessageListView {
                                 })
                         })
                         .map(SharedString::from);
+                    let effective_key = shown.as_ref().map(|_| tray.clone());
 
-                    (shown, *unsure)
+                    (effective_key, shown, *unsure)
                 }
-                None => (None, false),
+                None => (None, None, false),
             };
             let has_preview = !e.preview.is_empty();
-            let has_chips = !chips.is_empty() || tray_chip.is_some() || unsure_chip;
+            let has_chips = !chips.is_empty() || tray_label_opt.is_some() || unsure_chip;
             let row_height = ROW_BASE_HEIGHT
                 + if has_preview { ROW_PREVIEW_HEIGHT } else { 0.0 }
                 + if has_chips { ROW_CHIPS_HEIGHT } else { 0.0 }
@@ -316,7 +341,7 @@ impl MessageListView {
                 group_name,
                 name: SharedString::from(name),
                 initials,
-                hue,
+                avatar_seed: SharedString::from(seed),
                 subject: SharedString::from(e.subject.clone()),
                 preview: SharedString::from(e.preview.clone()),
                 date_text,
@@ -324,7 +349,8 @@ impl MessageListView {
                 is_flagged: e.is_flagged(),
                 has_attachment: e.has_attachment,
                 chips,
-                tray_chip,
+                tray_key,
+                tray_label: tray_label_opt,
                 unsure_chip,
                 row_height,
             });
@@ -361,32 +387,73 @@ impl MessageListView {
         #[cfg(test)]
         self.row_build_count.set(self.row_build_count.get() + 1);
 
+        let theme = cx.theme();
         let key = row.key.as_ref();
         let is_selected = selection.is_selected(key);
         let is_focused = selection.focus.as_deref() == Some(key);
+        let is_active = is_selected || is_focused;
         let key_shared = row.key.clone();
         let group_name = row.group_name.clone();
         let row_id = row.key.clone();
         let menu_id = row.key.clone();
+        let read_id = row.key.clone();
+        let flag_id = row.key.clone();
         let archive_id = row.key.clone();
         let delete_id = row.key.clone();
         let state = self.state.clone();
+
+        // Solid opaque surface matching the row's active or hover surface so
+        // the floating quick-actions pill never lets preview text bleed through.
+        let active_surface = mix_hsla(
+            theme.list_active,
+            f64::from(theme.list_active.a),
+            theme.background,
+        );
+        let hover_surface = mix_hsla(
+            theme.list_hover,
+            f64::from(theme.list_hover.a),
+            theme.background,
+        );
+        let row_surface = if is_active {
+            active_surface
+        } else {
+            theme.background
+        };
+        let quick_pill_bg = if is_active {
+            active_surface
+        } else {
+            hover_surface
+        };
+        let subject_color = if row.is_unread {
+            theme.foreground
+        } else {
+            mix_hsla(theme.foreground, 0.78, theme.background)
+        };
+        let divider_color = mix_hsla(theme.border, 0.5, theme.background);
+        let avatar = avatar_colors(row.avatar_seed.as_ref(), theme);
+        let read_icon = if row.is_unread {
+            IconName::MailOpen
+        } else {
+            IconName::Mail
+        };
+        let read_tip = if row.is_unread {
+            "Mark read"
+        } else {
+            "Mark unread"
+        };
+        let flag_tip = if row.is_flagged { "Unflag" } else { "Flag" };
+        let delete_hover_style = ButtonCustomVariant::new(cx)
+            .color(theme.transparent)
+            .foreground(theme.muted_foreground)
+            .hover(theme.danger.opacity(0.14))
+            .active(theme.danger.opacity(0.22));
+        let danger_color = theme.danger;
 
         let top_line = h_flex()
             .relative()
             .items_center()
             .line_height(px(18.0))
             .gap(px(6.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .when(row.is_unread, |this| this.font_bold())
-                    .child(text::text(row.name.clone())),
-            )
             .when(row.is_unread, |this| {
                 this.child(
                     div()
@@ -394,11 +461,23 @@ impl MessageListView {
                         .aria_label("Unread")
                         .tooltip(|window, cx| Tooltip::new("Unread").build(window, cx))
                         .flex_none()
-                        .size(px(8.0))
+                        .size(px(6.0))
                         .rounded_full()
-                        .bg(cx.theme().primary),
+                        .bg(theme.primary),
                 )
             })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(theme.foreground)
+                    .when(row.is_unread, |this| this.font_semibold())
+                    .when(!row.is_unread, |this| this.font_normal())
+                    .child(text::text(row.name.clone())),
+            )
             .when(row.is_flagged, |this| {
                 this.child(
                     div()
@@ -411,7 +490,7 @@ impl MessageListView {
                         .child(
                             Icon::new(IconName::Flag)
                                 .size(px(12.0))
-                                .text_color(cx.theme().primary),
+                                .text_color(theme.warning),
                         ),
                 )
             })
@@ -427,7 +506,7 @@ impl MessageListView {
                         .child(
                             Icon::new(IconName::Paperclip)
                                 .size(px(12.0))
-                                .text_color(cx.theme().muted_foreground),
+                                .text_color(theme.muted_foreground),
                         ),
                 )
             })
@@ -437,7 +516,7 @@ impl MessageListView {
                     .min_w(px(42.0))
                     .text_right()
                     .text_xs()
-                    .text_color(cx.theme().muted_foreground)
+                    .text_color(theme.muted_foreground)
                     .group_hover(group_name.clone(), |style| style.invisible())
                     .child(text::text(row.date_text.clone())),
             )
@@ -445,12 +524,58 @@ impl MessageListView {
                 h_flex()
                     .absolute()
                     .right_0()
-                    .top_0()
-                    .bottom_0()
+                    .top(px(-3.0))
                     .items_center()
-                    .gap(px(2.0))
+                    .gap(px(1.0))
+                    .px(px(2.0))
+                    .py(px(1.0))
+                    .rounded(px(RADIUS_SM))
+                    .bg(quick_pill_bg)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_sm()
                     .invisible()
                     .group_hover(group_name.clone(), |style| style.visible())
+                    .child(
+                        Button::new((ElementId::from("row-toggle-read"), key_shared.clone()))
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(read_icon).size(px(14.0)))
+                            .accessibility_label(read_tip)
+                            .tooltip(read_tip)
+                            .on_click({
+                                let state = state.clone();
+                                move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    state.update(cx, |s, cx| {
+                                        s.click_email(read_id.as_ref(), Click::Plain, cx);
+                                        s.dispatch(Action::ToggleRead, false, cx);
+                                    });
+                                }
+                            }),
+                    )
+                    .child(
+                        Button::new((ElementId::from("row-toggle-flag"), key_shared.clone()))
+                            .ghost()
+                            .xsmall()
+                            .icon(
+                                Icon::new(IconName::Flag)
+                                    .size(px(14.0))
+                                    .when(row.is_flagged, |ic| ic.text_color(theme.warning)),
+                            )
+                            .accessibility_label(flag_tip)
+                            .tooltip(flag_tip)
+                            .on_click({
+                                let state = state.clone();
+                                move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    state.update(cx, |s, cx| {
+                                        s.click_email(flag_id.as_ref(), Click::Plain, cx);
+                                        s.dispatch(Action::ToggleFlag, false, cx);
+                                    });
+                                }
+                            }),
+                    )
                     .child(
                         Button::new((ElementId::from("row-archive"), key_shared.clone()))
                             .ghost()
@@ -469,47 +594,70 @@ impl MessageListView {
                                 }
                             }),
                     )
-                    .child(
-                        Button::new((ElementId::from("row-delete"), key_shared.clone()))
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(IconName::Trash).size(px(14.0)))
-                            .accessibility_label("Delete")
-                            .tooltip("Delete")
-                            .on_click({
-                                let state = state.clone();
-                                move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    state.update(cx, |s, cx| {
-                                        s.click_email(delete_id.as_ref(), Click::Plain, cx);
-                                        s.dispatch(Action::Delete, false, cx);
-                                    });
-                                }
-                            }),
-                    ),
+                    .child({
+                        let delete_group = SharedString::from(format!("row-delete-hover-{key}"));
+
+                        div().group(delete_group.clone()).child(
+                            Button::new((ElementId::from("row-delete"), key_shared.clone()))
+                                .custom(delete_hover_style)
+                                .xsmall()
+                                .w(px(22.0))
+                                .px(px(0.0))
+                                .accessibility_label("Delete")
+                                .tooltip("Delete")
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .group_hover(delete_group, move |style| {
+                                            style.text_color(danger_color)
+                                        })
+                                        .child(Icon::new(IconName::Trash).size(px(14.0))),
+                                )
+                                .on_click({
+                                    let state = state.clone();
+                                    move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        state.update(cx, |s, cx| {
+                                            s.click_email(delete_id.as_ref(), Click::Plain, cx);
+                                            s.dispatch(Action::Delete, false, cx);
+                                        });
+                                    }
+                                }),
+                        )
+                    }),
             );
 
-        let has_chips = !row.chips.is_empty() || row.tray_chip.is_some() || row.unsure_chip;
+        let has_chips = !row.chips.is_empty() || row.tray_label.is_some() || row.unsure_chip;
         let row_el = h_flex()
             .id((ElementId::from("row"), key_shared.clone()))
             .test_support()
+            .relative()
             .group(group_name)
             .w_full()
             .items_start()
             .gap(px(10.0))
             .py(px(8.0))
-            .px(px(10.0))
+            .pl(px(12.0))
+            .pr(px(10.0))
             .rounded(px(RADIUS_MD))
-            .border_2()
-            .border_color(if is_focused {
-                cx.theme().primary
-            } else {
-                cx.theme().transparent
-            })
             .cursor_pointer()
-            .when(is_selected, |this| this.bg(cx.theme().list_active))
-            .when(!is_selected, |this| {
-                this.hover(|style| style.bg(cx.theme().list_hover))
+            .when(is_active, |this| this.bg(theme.list_active))
+            .when(!is_active, |this| {
+                this.hover(|style| style.bg(theme.list_hover))
+            })
+            .when(is_focused, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(6.0))
+                        .bottom(px(6.0))
+                        .w(px(3.0))
+                        .rounded_r(px(2.0))
+                        .bg(theme.primary),
+                )
             })
             .on_click({
                 let state = state.clone();
@@ -545,8 +693,10 @@ impl MessageListView {
                     .flex_none()
                     .size(px(36.0))
                     .rounded_full()
-                    .bg(hue_color(row.hue))
-                    .text_color(on_hue_color(row.hue))
+                    .bg(avatar.bg)
+                    .border_1()
+                    .border_color(avatar.border)
+                    .text_color(avatar.fg)
                     .text_xs()
                     .font_semibold()
                     .flex()
@@ -566,7 +716,8 @@ impl MessageListView {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .when(row.is_unread, |this| this.font_bold())
+                            .text_color(subject_color)
+                            .when(row.is_unread, |this| this.font_semibold())
                             .child(text::text(row.subject.clone())),
                     )
                     .when(!row.preview.is_empty(), |this| {
@@ -574,7 +725,7 @@ impl MessageListView {
                             div()
                                 .text_xs()
                                 .line_height(px(16.0))
-                                .text_color(cx.theme().muted_foreground)
+                                .text_color(theme.muted_foreground)
                                 .overflow_hidden()
                                 .max_h(px(32.0))
                                 .child(text::text(row.preview.clone())),
@@ -588,18 +739,40 @@ impl MessageListView {
                                 .items_center()
                                 .gap(px(4.0))
                                 .mt(px(4.0))
-                                .children(row.chips.iter().map(|(chip, chip_hue)| {
-                                    div()
+                                .children(row.chips.iter().map(|chip| {
+                                    let accent = categorical_color(chip.color_seed.as_ref(), theme);
+                                    let pill = pill_colors(accent, row_surface);
+
+                                    h_flex()
                                         .flex_none()
+                                        .items_center()
+                                        .gap(px(4.0))
                                         .whitespace_nowrap()
                                         .text_size(px(11.0))
-                                        .px(px(7.0))
+                                        .px(px(6.0))
                                         .rounded(px(10.0))
-                                        .bg(hue_color(*chip_hue).opacity(0.2))
-                                        .text_color(cx.theme().foreground)
-                                        .child(text::text(chip.clone()))
+                                        .bg(pill.bg)
+                                        .border_1()
+                                        .border_color(pill.border)
+                                        .text_color(pill.fg)
+                                        .when(chip.is_account, |el| {
+                                            el.child(
+                                                div()
+                                                    .flex_none()
+                                                    .size(px(5.0))
+                                                    .rounded_full()
+                                                    .bg(accent),
+                                            )
+                                        })
+                                        .child(text::text(chip.label.clone()))
                                 }))
-                                .when_some(row.tray_chip.clone(), |this, tray_name| {
+                                .when_some(row.tray_label.clone(), |this, tray_name| {
+                                    let accent = row.tray_key.as_deref().map_or_else(
+                                        || theme.muted_foreground,
+                                        |k| tray_color(k, theme),
+                                    );
+                                    let pill = pill_colors(accent, row_surface);
+
                                     this.child(
                                         div()
                                             .id((ElementId::from("row-tray"), key_shared.clone()))
@@ -610,14 +783,19 @@ impl MessageListView {
                                             .flex_none()
                                             .whitespace_nowrap()
                                             .text_size(px(11.0))
-                                            .px(px(7.0))
+                                            .px(px(6.0))
                                             .rounded(px(10.0))
-                                            .bg(cx.theme().secondary)
-                                            .text_color(cx.theme().muted_foreground)
+                                            .bg(pill.bg)
+                                            .border_1()
+                                            .border_color(pill.border)
+                                            .text_color(pill.fg)
                                             .child(text::text(tray_name)),
                                     )
                                 })
                                 .when(row.unsure_chip, |this| {
+                                    let pill =
+                                        pill_colors(tray_color("unsure", theme), row_surface);
+
                                     this.child(
                                         div()
                                             .id((ElementId::from("row-unsure"), key_shared.clone()))
@@ -629,10 +807,13 @@ impl MessageListView {
                                             .flex_none()
                                             .whitespace_nowrap()
                                             .text_size(px(11.0))
-                                            .px(px(7.0))
+                                            .font_medium()
+                                            .px(px(6.0))
                                             .rounded(px(10.0))
-                                            .bg(cx.theme().primary)
-                                            .text_color(cx.theme().primary_foreground)
+                                            .bg(pill.bg)
+                                            .border_1()
+                                            .border_color(pill.border)
+                                            .text_color(pill.fg)
                                             .child(text::text("Unsure")),
                                     )
                                 }),
@@ -644,6 +825,8 @@ impl MessageListView {
             .w_full()
             .h(px(row.row_height))
             .pb(px(ROW_GUTTER))
+            .border_b_1()
+            .border_color(divider_color)
             .overflow_hidden()
             .child(row_el)
             .into_any_element()
@@ -679,10 +862,26 @@ impl MessageListView {
 impl Render for MessageListView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let today = chrono::Local::now().date_naive();
-        let (list_rev, picked, sidebar_open, unread_only) = {
+        let (list_rev, picked, sidebar_open, unread_only, is_triage_empty, empty_hints) = {
             let s = self.state.read(cx);
+            let searching = !s.search_query.trim().is_empty();
+            let is_triage = s.selected_mailbox == Some(Folder::Triage) && !searching;
+            let mut hints = Vec::new();
+            if let Some(chord) = s.keymap.chord_for(Action::Compose) {
+                hints.push((keymap::chord_text(&chord), "Compose"));
+            }
+            if let Some(chord) = s.keymap.chord_for(Action::Sync) {
+                hints.push((keymap::chord_text(&chord), "Sync"));
+            }
 
-            (s.list_rev, s.selection.len(), s.sidebar_open, s.unread_only)
+            (
+                s.list_rev,
+                s.selection.len(),
+                s.sidebar_open,
+                s.unread_only,
+                is_triage,
+                hints,
+            )
         };
 
         if self.cache_key != Some((list_rev, today)) {
@@ -750,17 +949,57 @@ impl Render for MessageListView {
             ));
 
         let body = if self.rows.is_empty() {
+            let theme = cx.theme();
+            let (empty_icon, icon_color) = if is_triage_empty {
+                (IconName::CircleCheck, theme.success)
+            } else {
+                (IconName::Inbox, theme.muted_foreground)
+            };
+
             v_flex()
                 .id("rows")
                 .size_full()
-                .p(px(6.0))
+                .items_center()
+                .justify_center()
+                .p(px(24.0))
+                .gap(px(10.0))
+                .child(Icon::new(empty_icon).size(px(32.0)).text_color(icon_color))
                 .child(
                     div()
-                        .p(px(24.0))
-                        .text_center()
-                        .text_color(cx.theme().muted_foreground)
+                        .text_size(px(16.0))
+                        .font_semibold()
+                        .text_color(theme.foreground)
                         .child(text::text(self.empty_label)),
                 )
+                .when(!empty_hints.is_empty(), |this| {
+                    this.child(
+                        h_flex()
+                            .flex_wrap()
+                            .justify_center()
+                            .gap(px(10.0))
+                            .mt(px(4.0))
+                            .children(empty_hints.into_iter().map(|(chord, label)| {
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(theme.secondary)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .child(text::text(chord)),
+                                    )
+                                    .child(text::text(label))
+                            })),
+                    )
+                })
                 .into_any_element()
         } else {
             let scroll_handle = self.scroll_handle.clone();

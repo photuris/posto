@@ -1,7 +1,8 @@
 //! Right-click context menu driven by [`AppState::menu`].
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement, KeyBinding,
@@ -14,6 +15,34 @@ use posto_core::store::EmailSummary;
 use crate::app::{AppState, MenuKind, selected_emails};
 use crate::keymap;
 use crate::views::{MENU_MIN_WIDTH, RADIUS_MD, text};
+
+/// Leading Lucide icon for a message context-menu action.
+fn action_icon(action: Action, label: &str) -> IconName {
+    match action {
+        Action::Reply => IconName::Reply,
+        Action::ReplyAll => IconName::ReplyAll,
+        Action::ToggleRead if label == "Mark read" => IconName::MailOpen,
+        Action::ToggleRead => IconName::Mail,
+        Action::ToggleFlag => IconName::Flag,
+        Action::Move => IconName::FolderInput,
+        Action::Label => IconName::Tag,
+        Action::Classify => IconName::Sparkles,
+        Action::Archive => IconName::Archive,
+        Action::Junk => IconName::Ban,
+        Action::Delete | Action::DeleteConfirmed => IconName::Trash,
+        _ => IconName::Command,
+    }
+}
+
+/// Hairline horizontal separator between context-menu action groups.
+fn menu_separator(cx: &App) -> gpui_kit::AnyElement {
+    div()
+        .h(px(1.0))
+        .w_full()
+        .my(px(4.0))
+        .bg(cx.theme().border)
+        .into_any_element()
+}
 
 gpui_kit::actions!(posto_menu, [MenuClose]);
 
@@ -111,18 +140,41 @@ impl ContextMenuView {
         });
     }
 
-    /// Builds a left-aligned menu action button with an optional right-aligned
-    /// shortcut chord hint.
+    /// Builds a left-aligned menu action button with leading icon, optional
+    /// right-aligned `<kbd>` shortcut hint, and destructive danger tint when set.
     fn item_button(
         id: &'static str,
+        icon: IconName,
         label: String,
         chord: Option<String>,
+        destructive: bool,
         cx: &App,
         on_click: impl Fn(&mut Window, &mut gpui_kit::App) + 'static,
     ) -> impl IntoElement {
-        Button::new(id)
-            .ghost()
-            .small()
+        let theme = cx.theme();
+        let icon_color = if destructive {
+            theme.danger
+        } else {
+            theme.muted_foreground
+        };
+        let label_color = if destructive {
+            theme.danger
+        } else {
+            theme.foreground
+        };
+        let btn = if destructive {
+            let style = ButtonCustomVariant::new(cx)
+                .color(theme.transparent)
+                .foreground(theme.danger)
+                .hover(theme.danger.opacity(0.12))
+                .active(theme.danger.opacity(0.20));
+
+            Button::new(id).custom(style)
+        } else {
+            Button::new(id).ghost()
+        };
+
+        btn.small()
             .w_full()
             .accessibility_label(label.clone())
             .child(
@@ -131,22 +183,37 @@ impl ContextMenuView {
                     .min_w_0()
                     .items_center()
                     .justify_between()
-                    .gap(px(16.0))
+                    .gap(px(14.0))
                     .child(
-                        div()
+                        h_flex()
                             .flex_1()
                             .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(text::text(label)),
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(Icon::new(icon).size(px(14.0)).text_color(icon_color))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_color(label_color)
+                                    .child(text::text(label)),
+                            ),
                     )
                     .when_some(chord, |this, hint| {
                         this.child(
                             div()
                                 .flex_none()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(theme.secondary)
+                                .border_1()
+                                .border_color(theme.border)
                                 .text_xs()
-                                .text_color(cx.theme().muted_foreground)
+                                .text_color(theme.muted_foreground)
                                 .child(text::text(hint)),
                         )
                     }),
@@ -171,8 +238,10 @@ impl Render for ContextMenuView {
                 items.push(
                     Self::item_button(
                         "menu-empty",
+                        IconName::Trash,
                         format!("Empty {name}…"),
                         None,
+                        true,
                         cx,
                         move |_, cx| {
                             state.update(cx, |s, cx| s.confirm_empty(cx));
@@ -190,10 +259,16 @@ impl Render for ContextMenuView {
                 };
 
                 for (id, label, action, chord) in menu_entries {
+                    if matches!(action, Action::Move | Action::Junk) && !items.is_empty() {
+                        items.push(menu_separator(cx));
+                    }
+
+                    let icon = action_icon(action, &label);
+                    let destructive = matches!(action, Action::Delete | Action::DeleteConfirmed);
                     let state = state.clone();
 
                     items.push(
-                        Self::item_button(id, label, chord, cx, move |_, cx| {
+                        Self::item_button(id, icon, label, chord, destructive, cx, move |_, cx| {
                             state.update(cx, |s, cx| s.menu_action(action, cx));
                         })
                         .into_any_element(),

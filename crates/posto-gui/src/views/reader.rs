@@ -11,6 +11,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::{ScrollbarHandle, SelectableText};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Selectable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
@@ -31,7 +32,11 @@ use posto_core::store::{Address, Attachment, Classified, EmailBody, EmailSummary
 
 use crate::app::{AppState, tray_label};
 use crate::format;
-use crate::views::{RADIUS_MD, READER_MAX_WIDTH, hue_color, mail_view, on_hue_color, text};
+use crate::keymap;
+use crate::views::{
+    RADIUS_MD, READER_MAX_WIDTH, avatar_colors, categorical_color, mail_view, pill_colors, text,
+    tray_color,
+};
 
 gpui_kit::actions!(posto_reader, [ReaderPageDown, ReaderPageUp]);
 
@@ -723,15 +728,21 @@ impl ReaderView {
         &self,
         email: &EmailSummary,
         chips: Vec<String>,
-        badge: Option<(String, String)>,
+        badge: Option<(String, String, String)>,
         can_unsubscribe: bool,
         reader_mode: bool,
         cx: &App,
     ) -> impl IntoElement {
+        let theme = cx.theme();
         let sender = email.from.first();
         let name = sender.map_or_else(|| "(unknown)".to_string(), |a| format::who(a).to_string());
         let address = sender.map(|a| a.email.clone()).unwrap_or_default();
-        let hue = format::avatar_hue(&address);
+        let avatar_seed = if address.is_empty() {
+            name.as_str()
+        } else {
+            address.as_str()
+        };
+        let avatar = avatar_colors(avatar_seed, theme);
         let initials = format::initials(&name);
         let to_line = format!("To: {}", people(&email.to));
         let cc_line = (!email.cc.is_empty()).then(|| format!("Cc: {}", people(&email.cc)));
@@ -743,17 +754,17 @@ impl ReaderView {
 
         v_flex()
             .flex_none()
-            .pt(px(14.0))
+            .p(px(16.0))
             .px(px(20.0))
-            .pb(px(10.0))
+            .bg(theme.secondary)
             .border_b_1()
-            .border_color(cx.theme().border)
+            .border_color(theme.border)
             .child(
                 div()
-                    .mb(px(10.0))
-                    .text_size(px(18.0))
+                    .mb(px(12.0))
+                    .text_size(px(20.0))
                     .font_semibold()
-                    .text_color(cx.theme().foreground)
+                    .text_color(theme.foreground)
                     .child(text::text(email.subject.clone())),
             )
             .child(
@@ -765,8 +776,10 @@ impl ReaderView {
                             .flex_none()
                             .size(px(40.0))
                             .rounded_full()
-                            .bg(hue_color(hue))
-                            .text_color(on_hue_color(hue))
+                            .bg(avatar.bg)
+                            .border_1()
+                            .border_color(avatar.border)
+                            .text_color(avatar.fg)
                             .font_semibold()
                             .flex()
                             .items_center()
@@ -787,20 +800,20 @@ impl ReaderView {
                                     .when(!address.is_empty(), |this| {
                                         this.child(
                                             div()
-                                                .text_color(cx.theme().muted_foreground)
+                                                .text_color(theme.muted_foreground)
                                                 .child(text::text(address)),
                                         )
                                     }),
                             )
                             .child(
                                 div()
-                                    .text_color(cx.theme().muted_foreground)
+                                    .text_color(theme.muted_foreground)
                                     .child(text::text(to_line)),
                             )
                             .when_some(cc_line, |this, line| {
                                 this.child(
                                     div()
-                                        .text_color(cx.theme().muted_foreground)
+                                        .text_color(theme.muted_foreground)
                                         .child(text::text(line)),
                                 )
                             })
@@ -809,35 +822,53 @@ impl ReaderView {
                                     h_flex()
                                         .flex_wrap()
                                         .gap(px(4.0))
-                                        .mt(px(4.0))
+                                        .mt(px(6.0))
                                         .children(chips.into_iter().map(|chip| {
-                                            let chip_hue = format::avatar_hue(&chip);
+                                            let pill = pill_colors(
+                                                categorical_color(&chip, theme),
+                                                theme.secondary,
+                                            );
 
                                             div()
                                                 .text_size(px(11.0))
                                                 .px(px(7.0))
+                                                .py(px(1.0))
                                                 .rounded(px(10.0))
-                                                .bg(hue_color(chip_hue).opacity(0.2))
-                                                .text_color(cx.theme().foreground)
+                                                .bg(pill.bg)
+                                                .border_1()
+                                                .border_color(pill.border)
+                                                .text_color(pill.fg)
                                                 .child(text::text(chip))
                                         }))
-                                        .when_some(badge, |this, (short_label, detail)| {
-                                            this.child(
-                                                div()
-                                                    .id("reader-classification")
-                                                    .test_support()
-                                                    .text_size(px(11.0))
-                                                    .px(px(7.0))
-                                                    .rounded(px(10.0))
-                                                    .bg(cx.theme().secondary)
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .tooltip(move |window, cx| {
-                                                        Tooltip::new(detail.clone())
-                                                            .build(window, cx)
-                                                    })
-                                                    .child(text::text(short_label)),
-                                            )
-                                        }),
+                                        .when_some(
+                                            badge,
+                                            |this, (short_label, detail, tray_key)| {
+                                                let pill = pill_colors(
+                                                    tray_color(&tray_key, theme),
+                                                    theme.secondary,
+                                                );
+
+                                                this.child(
+                                                    div()
+                                                        .id("reader-classification")
+                                                        .test_support()
+                                                        .text_size(px(11.0))
+                                                        .font_medium()
+                                                        .px(px(7.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(10.0))
+                                                        .bg(pill.bg)
+                                                        .border_1()
+                                                        .border_color(pill.border)
+                                                        .text_color(pill.fg)
+                                                        .tooltip(move |window, cx| {
+                                                            Tooltip::new(detail.clone())
+                                                                .build(window, cx)
+                                                        })
+                                                        .child(text::text(short_label)),
+                                                )
+                                            },
+                                        ),
                                 )
                             }),
                     )
@@ -1036,15 +1067,36 @@ impl ReaderView {
                     plain.clone(),
                 ))
                 .into_any_element(),
-            BodyView::Loading => v_flex()
-                .flex_1()
-                .min_h_0()
+            BodyView::Loading => div()
                 .w_full()
-                .items_center()
+                .flex()
                 .justify_center()
-                .p(px(24.0))
-                .text_color(cx.theme().muted_foreground)
-                .child(text::text("Loading…"))
+                .child(
+                    v_flex()
+                        .id("reader-loading")
+                        .test_support()
+                        .w_full()
+                        .max_w(px(READER_MAX_WIDTH))
+                        .px(px(24.0))
+                        .py(px(28.0))
+                        .gap(px(12.0))
+                        .child(Skeleton::new().w(px(260.0)).h(px(18.0)).rounded(px(4.0)))
+                        .child(Skeleton::new().w_full().h(px(14.0)).rounded(px(4.0)))
+                        .child(
+                            Skeleton::new()
+                                .secondary()
+                                .w(relative(0.88))
+                                .h(px(14.0))
+                                .rounded(px(4.0)),
+                        )
+                        .child(
+                            Skeleton::new()
+                                .secondary()
+                                .w(relative(0.64))
+                                .h(px(14.0))
+                                .rounded(px(4.0)),
+                        ),
+                )
                 .into_any_element(),
             BodyView::MailHtml(doc) => div()
                 .w_full()
@@ -1228,7 +1280,16 @@ impl Render for ReaderView {
                     s.focused_classification
                         .as_ref()
                         .filter(|c| c.account_id == r.account_id && c.email_id == r.id)
-                        .map(|c| classification_badge(&s.backend.cfg, c))
+                        .map(|c| {
+                            let (short_label, detail) = classification_badge(&s.backend.cfg, c);
+                            let tray_key = if c.unsure && c.corrected_tray.is_none() {
+                                "unsure".to_string()
+                            } else {
+                                c.effective_tray().to_string()
+                            };
+
+                            (short_label, detail, tray_key)
+                        })
                 });
                 let chips = email
                     .as_ref()
@@ -1270,6 +1331,23 @@ impl Render for ReaderView {
         }
 
         let Some(email) = selected_ref.and(email) else {
+            let hints = {
+                let s = self.state.read(cx);
+                let mut out = Vec::new();
+                for (action, label) in [
+                    (Action::Next, "Next"),
+                    (Action::Prev, "Previous"),
+                    (Action::Compose, "Compose"),
+                    (Action::CommandPalette, "Commands"),
+                ] {
+                    if let Some(chord) = s.keymap.chord_for(action) {
+                        out.push((keymap::chord_text(&chord), label));
+                    }
+                }
+                out
+            };
+            let theme = cx.theme();
+
             return v_flex()
                 .id("reader")
                 .test_support()
@@ -1278,9 +1356,50 @@ impl Render for ReaderView {
                 .w_full()
                 .items_center()
                 .justify_center()
-                .bg(cx.theme().background)
-                .text_color(cx.theme().muted_foreground)
-                .child(text::text("Select a message"))
+                .gap(px(12.0))
+                .p(px(24.0))
+                .bg(theme.background)
+                .child(
+                    Icon::new(IconName::Mail)
+                        .size(px(32.0))
+                        .text_color(theme.muted_foreground),
+                )
+                .child(
+                    div()
+                        .text_size(px(16.0))
+                        .font_semibold()
+                        .text_color(theme.foreground)
+                        .child(text::text("Select a message to read")),
+                )
+                .when(!hints.is_empty(), |this| {
+                    this.child(
+                        h_flex()
+                            .flex_wrap()
+                            .justify_center()
+                            .gap(px(12.0))
+                            .mt(px(4.0))
+                            .children(hints.into_iter().map(|(chord, label)| {
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(theme.secondary)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .child(text::text(chord)),
+                                    )
+                                    .child(text::text(label))
+                            })),
+                    )
+                })
                 .into_any_element();
         };
 

@@ -19,9 +19,10 @@ use crate::app::{
     AppState, LabelState, enabled_ids, label_intent, label_removable, label_state, selected_emails,
     tray_label,
 };
-use crate::format;
 use crate::views::input::{Ownership, observe_value};
-use crate::views::{PICKER_WIDTH, RADIUS_LG, RADIUS_SM, hue_color, text};
+use crate::views::{
+    PICKER_WIDTH, RADIUS_LG, RADIUS_SM, categorical_color, role_color, text, tray_color,
+};
 
 gpui_kit::actions!(posto_picker, [PickerUp, PickerDown, PickerConfirm]);
 
@@ -45,14 +46,26 @@ pub enum PickerKind {
     Classify,
 }
 
+/// How a [`PickerRow`]'s color dot is tinted from the active theme.
+enum PickerDot {
+    /// Mailbox role (when present) or label name via [`role_color`] / [`categorical_color`].
+    Mailbox { role: Option<String>, name: String },
+    /// Label name via [`categorical_color`].
+    Label(String),
+    /// Effective classifier tray key via [`tray_color`].
+    Tray(String),
+}
+
 /// One filtered row displayed inside [`ListPicker`].
 struct PickerRow {
     /// Group key or tray key passed back on selection.
     key: String,
     /// Visible row label.
     label: String,
-    /// Label-picker specific decoration: `(hue, check_state, blocked)`.
-    label_meta: Option<(u16, LabelState, bool)>,
+    /// Leading harmonized color dot source.
+    dot: PickerDot,
+    /// Label-picker specific decoration: `(check_state, blocked)`.
+    label_meta: Option<(LabelState, bool)>,
 }
 
 /// Filterable list picker shared by the Move, Label, and Classify modals.
@@ -186,10 +199,18 @@ impl ListPicker {
                 mailbox_groups(&s.mailboxes, &ids)
                     .into_iter()
                     .filter(|g| g.name.to_lowercase().contains(&needle))
-                    .map(|g| PickerRow {
-                        key: g.key,
-                        label: g.name,
-                        label_meta: None,
+                    .map(|g| {
+                        let dot = PickerDot::Mailbox {
+                            role: g.role,
+                            name: g.name.clone(),
+                        };
+
+                        PickerRow {
+                            key: g.key,
+                            label: g.name,
+                            dot,
+                            label_meta: None,
+                        }
                     })
                     .collect()
             }
@@ -211,13 +232,14 @@ impl ListPicker {
                     .map(|g| {
                         let blocked = label_intent(&selected, &g.members) == Some(false)
                             && !label_removable(&selected, &g.members);
-                        let hue = format::avatar_hue(&g.name);
                         let state = label_state(&selected, &g.members);
+                        let dot = PickerDot::Label(g.name.clone());
 
                         PickerRow {
                             key: g.key,
                             label: g.name,
-                            label_meta: Some((hue, state, blocked)),
+                            dot,
+                            label_meta: Some((state, blocked)),
                         }
                     })
                     .collect()
@@ -226,10 +248,15 @@ impl ListPicker {
                 .into_iter()
                 .map(|t| (t.as_str().to_string(), tray_label(&s.backend.cfg, &t)))
                 .filter(|(_, label)| label.to_lowercase().contains(&needle))
-                .map(|(key, label)| PickerRow {
-                    key,
-                    label,
-                    label_meta: None,
+                .map(|(key, label)| {
+                    let dot = PickerDot::Tray(key.clone());
+
+                    PickerRow {
+                        key,
+                        label,
+                        dot,
+                        label_meta: None,
+                    }
                 })
                 .collect(),
         }
@@ -292,21 +319,33 @@ impl Render for ListPicker {
         let is_label = self.kind == PickerKind::Label;
         let filter_for_rows = self.filter.clone();
 
+        let theme = cx.theme();
         let row_elements = rows.into_iter().enumerate().map(|(i, row)| {
             let key_shared = SharedString::from(row.key.clone());
             let key_for_click = row.key;
             let is_active = i == active;
-            let blocked = row.label_meta.is_some_and(|(_, _, b)| b);
+            let blocked = row.label_meta.is_some_and(|(_, b)| b);
             let filter_for_click = filter_for_rows.clone();
+            let dot_color = match &row.dot {
+                PickerDot::Mailbox {
+                    role: Some(role), ..
+                } => role_color(Some(role.as_str()), theme),
+                PickerDot::Mailbox { role: None, name } | PickerDot::Label(name) => {
+                    categorical_color(name, theme)
+                }
+                PickerDot::Tray(key) => tray_color(key, theme),
+            };
 
             h_flex()
                 .id((ElementId::from("picker-row"), key_shared))
                 .test_support()
+                .relative()
                 .w_full()
                 .items_center()
                 .gap(px(8.0))
                 .py(px(6.0))
-                .px(px(10.0))
+                .pl(px(12.0))
+                .pr(px(10.0))
                 .rounded(px(RADIUS_SM))
                 .when(blocked, |this| {
                     this.opacity(0.5)
@@ -316,9 +355,23 @@ impl Render for ListPicker {
                         })
                 })
                 .when(!blocked, |this| this.cursor_pointer())
-                .when(is_active, |this| this.bg(cx.theme().list_active))
+                .when(is_active, |this| {
+                    this.bg(theme.list_active)
+                        .font_semibold()
+                        .text_color(theme.foreground)
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(0.0))
+                                .top(px(5.0))
+                                .bottom(px(5.0))
+                                .w(px(3.0))
+                                .rounded_r(px(2.0))
+                                .bg(theme.primary),
+                        )
+                })
                 .when(!is_active, |this| {
-                    this.hover(|style| style.bg(cx.theme().list_hover))
+                    this.hover(|style| style.bg(theme.list_hover))
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
@@ -328,21 +381,16 @@ impl Render for ListPicker {
                         filter_for_click.update(cx, |input, cx| input.focus(window, cx));
                     }
                 }))
-                .when_some(row.label_meta, |this, (hue, state, _)| {
-                    let icon = match state {
-                        LabelState::All => IconName::SquareCheck,
-                        LabelState::Some => IconName::SquareMinus,
-                        LabelState::None => IconName::Square,
+                .when_some(row.label_meta, |this, (state, _)| {
+                    let (icon, icon_color) = match state {
+                        LabelState::All => (IconName::SquareCheck, theme.primary),
+                        LabelState::Some => (IconName::SquareMinus, theme.primary),
+                        LabelState::None => (IconName::Square, theme.muted_foreground),
                     };
 
-                    this.child(Icon::new(icon).size_4()).child(
-                        div()
-                            .flex_none()
-                            .size(px(8.0))
-                            .rounded_full()
-                            .bg(hue_color(hue)),
-                    )
+                    this.child(Icon::new(icon).size_4().text_color(icon_color))
                 })
+                .child(div().flex_none().size(px(8.0)).rounded_full().bg(dot_color))
                 .child(
                     div()
                         .flex_1()

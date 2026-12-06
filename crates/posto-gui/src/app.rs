@@ -10,9 +10,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Action as GpuiAction, App, AppContext as _, AsyncApp, Context, Entity, FocusHandle, Global,
@@ -111,7 +112,16 @@ pub fn keymap_bindings(keymap: &Keymap, cx: &App) -> Vec<KeyBinding> {
     let mut out = Vec::new();
 
     for planned in crate::keymap::plan(keymap, os) {
-        let predicate_src = planned.predicate;
+        let predicate_src = if planned.action == crate::keymap::PlannedAction::Core(Action::Escape)
+        {
+            if planned.keystroke == "escape" || planned.keystroke.contains('-') {
+                crate::keymap::SPECIAL
+            } else {
+                "Shell && !Input && !Confirm && !ContextMenu"
+            }
+        } else {
+            planned.predicate
+        };
         let predicate = match KeyBindingContextPredicate::parse(predicate_src) {
             Ok(predicate) => Rc::new(predicate),
             Err(e) => {
@@ -177,6 +187,33 @@ pub struct Confirm {
     pub accept_label: String,
     /// Action executed when confirmed.
     pub on_accept: Accept,
+}
+
+impl Confirm {
+    /// True when accepting this confirmation performs a destructive action
+    /// (emptying a folder, deleting, permanently deleting, or marking as junk).
+    pub fn is_destructive(&self) -> bool {
+        matches!(
+            self.on_accept,
+            Accept::Empty(_)
+                | Accept::Action(Action::Delete | Action::DeleteConfirmed | Action::Junk)
+        )
+    }
+}
+
+/// Semantic outcome tone for the status toast, assigned explicitly from the
+/// operation outcome rather than parsed from user-controlled message text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum StatusTone {
+    /// Neutral informational status (e.g. `"Syncing…"`, link toast).
+    #[default]
+    Info,
+    /// Operation completed cleanly.
+    Success,
+    /// Partial completion, offline warning, or already-running notice.
+    Warning,
+    /// Operation failed or was completely refused.
+    Error,
 }
 
 /// What accepting a [`Confirm`] does.
@@ -696,6 +733,26 @@ pub fn action_toast(
     toast
 }
 
+/// Determines the semantic [`StatusTone`] of a multi-account group action from
+/// its structured outcome counts and failure lists (ignoring user-controlled
+/// folder or account strings).
+pub(crate) fn action_toast_tone(
+    applied: usize,
+    total: usize,
+    missing: &[String],
+    failures: &[(String, String)],
+) -> StatusTone {
+    if applied == total && total > 0 && missing.is_empty() && failures.is_empty() {
+        StatusTone::Success
+    } else if applied == 0 && !failures.is_empty() {
+        StatusTone::Error
+    } else if total == 0 && missing.is_empty() && failures.is_empty() {
+        StatusTone::Info
+    } else {
+        StatusTone::Warning
+    }
+}
+
 /// The mailbox name of `tray` in `cfg`; spam always goes to Junk.
 pub fn tray_label(cfg: &Config, tray: &Tray) -> String {
     if *tray == Tray::SPAM {
@@ -1002,6 +1059,8 @@ pub struct AppState {
     pub menu: Option<Menu>,
     /// Current status toast text, empty when hidden.
     pub status: String,
+    /// Semantic tone for `status`, assigned explicitly at each call site.
+    pub(crate) status_tone: StatusTone,
     /// True when `status` currently displays a `reload_list` failure so a
     /// subsequent successful list recovery clears only that error.
     status_is_list_load_error: bool,
@@ -1146,6 +1205,7 @@ impl AppState {
             confirm: None,
             menu: None,
             status: String::new(),
+            status_tone: StatusTone::Info,
             status_is_list_load_error: false,
             keymap,
             sidebar_open: true,
@@ -1544,21 +1604,27 @@ impl AppState {
                     "Permanently deleted {deleted} message{}",
                     if deleted == 1 { "" } else { "s" }
                 );
-                let msg = if failures.is_empty() {
-                    done
+                let (msg, tone) = if failures.is_empty() {
+                    (done, StatusTone::Success)
                 } else {
-                    format!("{done}; failed in {}", failures.join("; "))
+                    let tone = if deleted == 0 {
+                        StatusTone::Error
+                    } else {
+                        StatusTone::Warning
+                    };
+
+                    (format!("{done}; failed in {}", failures.join("; ")), tone)
                 };
 
-                Some(msg)
+                Some((msg, tone))
             }
             .await;
 
             let _ = this.update(cx, |s, cx| {
                 s.busy = false;
 
-                if let Some(msg) = outcome {
-                    s.set_status(msg, cx);
+                if let Some((msg, tone)) = outcome {
+                    s.set_status_with_tone(msg, tone, cx);
                 }
             });
         })
@@ -1654,7 +1720,7 @@ impl AppState {
             };
 
             if let Err(e) = result {
-                self.set_status(format!("Could not save settings: {e}"), cx);
+                self.set_error(format!("Could not save settings: {e}"), cx);
             }
 
             return;
@@ -1680,7 +1746,7 @@ impl AppState {
         };
 
         if let Err(e) = result {
-            self.set_status(format!("Could not save settings: {e}"), cx);
+            self.set_error(format!("Could not save settings: {e}"), cx);
         }
     }
 
@@ -1757,12 +1823,18 @@ impl AppState {
         }
     }
 
-    /// Shows `msg` in the toast for a few seconds.
-    pub fn set_status(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+    /// Shows `msg` in the toast with an explicit [`StatusTone`] for a few seconds.
+    pub(crate) fn set_status_with_tone(
+        &mut self,
+        msg: impl Into<String>,
+        tone: StatusTone,
+        cx: &mut Context<Self>,
+    ) {
         let msg = msg.into();
 
         self.status_is_list_load_error = false;
         self.status = msg.clone();
+        self.status_tone = tone;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -1771,6 +1843,7 @@ impl AppState {
             let _ = this.update(cx, |s, cx| {
                 if s.status == msg {
                     s.status.clear();
+                    s.status_tone = StatusTone::Info;
                     s.status_is_list_load_error = false;
                     cx.notify();
                 }
@@ -1779,10 +1852,30 @@ impl AppState {
         .detach();
     }
 
+    /// Shows `msg` in the toast with neutral [`StatusTone::Info`] tone.
+    pub fn set_status(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.set_status_with_tone(msg, StatusTone::Info, cx);
+    }
+
+    /// Shows `msg` in the toast with [`StatusTone::Success`] tone.
+    pub fn set_success(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.set_status_with_tone(msg, StatusTone::Success, cx);
+    }
+
+    /// Shows `msg` in the toast with [`StatusTone::Warning`] tone.
+    pub fn set_warning(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.set_status_with_tone(msg, StatusTone::Warning, cx);
+    }
+
+    /// Shows `msg` in the toast with [`StatusTone::Error`] tone.
+    pub fn set_error(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.set_status_with_tone(msg, StatusTone::Error, cx);
+    }
+
     /// Shows a list-load failure toast and marks it as clearable on the next
     /// committed list recovery.
     fn set_list_load_error(&mut self, msg: String, cx: &mut Context<Self>) {
-        self.set_status(msg, cx);
+        self.set_error(msg, cx);
         self.status_is_list_load_error = true;
     }
 
@@ -1790,6 +1883,7 @@ impl AppState {
     fn clear_list_load_error(&mut self) {
         if self.status_is_list_load_error {
             self.status.clear();
+            self.status_tone = StatusTone::Info;
             self.status_is_list_load_error = false;
         }
     }
@@ -1797,14 +1891,14 @@ impl AppState {
     /// Reports a failed operation; rejected credentials drop the connection.
     fn fail(&mut self, what: &str, e: Error, cx: &mut Context<Self>) {
         match e {
-            Error::NotConfigured(_) => self.set_status("Not signed in — open Settings", cx),
+            Error::NotConfigured(_) => self.set_error("Not signed in — open Settings", cx),
             Error::Auth => {
                 self.backend.reset_client();
                 self.cancel_prefetch();
                 self.sync_live();
-                self.set_status(format!("{what}: the server rejected the credentials"), cx);
+                self.set_error(format!("{what}: the server rejected the credentials"), cx);
             }
-            e => self.set_status(format!("{what}: {e}"), cx),
+            e => self.set_error(format!("{what}: {e}"), cx),
         }
     }
 
@@ -3032,7 +3126,7 @@ impl AppState {
                 Ok(refused) => {
                     let n = refused.len();
 
-                    s.set_status(
+                    s.set_error(
                         format!(
                             "The server refused {n} message{}",
                             if n == 1 { "" } else { "s" }
@@ -3139,7 +3233,7 @@ impl AppState {
             .sidebar_snapshot(&accounts, &unsure_mailbox)
         {
             Ok(snap) => snap,
-            Err(e) => return self.set_status(format!("Could not read mailboxes: {e}"), cx),
+            Err(e) => return self.set_error(format!("Could not read mailboxes: {e}"), cx),
         };
         let all = snap.mailboxes;
         let groups = mailbox_groups(&all, &accounts);
@@ -3179,7 +3273,7 @@ impl AppState {
             .sidebar_snapshot(&accounts, &unsure_mailbox)
         {
             Ok(snap) => snap,
-            Err(e) => return self.set_status(format!("Could not read counts: {e}"), cx),
+            Err(e) => return self.set_error(format!("Could not read counts: {e}"), cx),
         };
         let unsure: BTreeMap<String, usize> = snap.unsure.into_iter().collect();
         let triage: usize = snap.triage.values().sum();
@@ -3222,7 +3316,7 @@ impl AppState {
                 self.refresh_focused_classification();
                 cx.notify();
             }
-            Err(e) => self.set_status(format!("Could not read classifications: {e}"), cx),
+            Err(e) => self.set_error(format!("Could not read classifications: {e}"), cx),
         }
     }
 
@@ -3375,7 +3469,7 @@ impl AppState {
                                 s.refresh_focused_classification();
                             }
                             Err(e) => {
-                                s.set_status(format!("Could not read classifications: {e}"), cx);
+                                s.set_error(format!("Could not read classifications: {e}"), cx);
                             }
                         }
 
@@ -3527,7 +3621,7 @@ impl AppState {
             self.busy = false;
 
             match result {
-                Ok(()) => self.set_status(done, cx),
+                Ok(()) => self.set_success(done, cx),
                 Err(e) => self.fail("Action failed", e, cx),
             }
 
@@ -3586,7 +3680,7 @@ impl AppState {
                 s.busy = false;
 
                 match result {
-                    Ok(()) => s.set_status(done, cx),
+                    Ok(()) => s.set_success(done, cx),
                     Err(e) => s.fail("Action failed", e, cx),
                 }
             });
@@ -3625,7 +3719,7 @@ impl AppState {
                 s.busy = false;
 
                 match result {
-                    Ok(()) => s.set_status(done, cx),
+                    Ok(()) => s.set_success(done, cx),
                     Err(e) => s.fail("Action failed", e, cx),
                 }
             });
@@ -3872,7 +3966,7 @@ impl AppState {
 
         if intent == Some(false) && !removable {
             self.busy = false;
-            self.set_status("A message must keep at least one label.", cx);
+            self.set_warning("A message must keep at least one label.", cx);
 
             return Task::ready(());
         }
@@ -3920,8 +4014,9 @@ impl AppState {
                 match result {
                     Ok(o) => {
                         let missing_names = s.account_names(&missing);
+                        let tone = action_toast_tone(o.applied, total, &missing_names, &o.failures);
 
-                        s.set_status(
+                        s.set_status_with_tone(
                             action_toast(
                                 verb,
                                 o.applied,
@@ -3931,6 +4026,7 @@ impl AppState {
                                 &o.failures,
                                 &group_name,
                             ),
+                            tone,
                             cx,
                         );
                     }
@@ -3987,8 +4083,9 @@ impl AppState {
                 match result {
                     Ok(o) => {
                         let missing_names = s.account_names(&missing);
+                        let tone = action_toast_tone(o.applied, total, &missing_names, &o.failures);
 
-                        s.set_status(
+                        s.set_status_with_tone(
                             action_toast(
                                 "Moved",
                                 o.applied,
@@ -3998,6 +4095,7 @@ impl AppState {
                                 &o.failures,
                                 &group_name,
                             ),
+                            tone,
                             cx,
                         );
                     }
@@ -4092,18 +4190,21 @@ impl AppState {
                 let offline =
                     !b.ui_test && refs.iter().any(|r| !clients.contains_key(&r.account_id));
 
-                s.set_status(
-                    format!(
-                        "Filed {filed} message{plural} under {}{}",
-                        tray_label(&b.cfg, &tray),
-                        if offline {
-                            " (no connection: not yet sent to the server)"
-                        } else {
-                            ""
-                        }
-                    ),
-                    cx,
+                let msg = format!(
+                    "Filed {filed} message{plural} under {}{}",
+                    tray_label(&b.cfg, &tray),
+                    if offline {
+                        " (no connection: not yet sent to the server)"
+                    } else {
+                        ""
+                    }
                 );
+
+                if offline {
+                    s.set_warning(msg, cx);
+                } else {
+                    s.set_success(msg, cx);
+                }
             });
         })
         .detach();
@@ -4316,7 +4417,7 @@ impl AppState {
                     };
 
                     let _ = this.update(cx, |s, cx| match done {
-                        Ok(()) => s.set_status(format!("Unsubscribed from {sender}"), cx),
+                        Ok(()) => s.set_success(format!("Unsubscribed from {sender}"), cx),
                         Err(e) => s.fail("Could not unsubscribe", e, cx),
                     });
                 })
@@ -4414,7 +4515,7 @@ impl AppState {
 
         if draft.to.is_empty() {
             self.busy = false;
-            self.set_status("Add at least one recipient.", cx);
+            self.set_warning("Add at least one recipient.", cx);
 
             return Task::ready(());
         }
@@ -4464,7 +4565,7 @@ impl AppState {
                 let _ = this.update(cx, |s, cx| {
                     s.composer = None;
                     s.focus_root(cx);
-                    s.set_status(
+                    s.set_success(
                         if ui_test {
                             "Sent (UI test mode)"
                         } else {
@@ -4521,7 +4622,7 @@ impl AppState {
                 }
 
                 if toast != "Sent" {
-                    let _ = this.update(cx, |s, cx| s.set_status(toast, cx));
+                    let _ = this.update(cx, |s, cx| s.set_warning(toast, cx));
                 }
             }
             .await;
@@ -4542,7 +4643,7 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         if self.backend.ui_test {
-            self.set_status("Preview attachments are not available.", cx);
+            self.set_warning("Preview attachments are not available.", cx);
 
             return;
         }
@@ -4568,7 +4669,7 @@ impl AppState {
                 .await;
 
             let _ = this.update(cx, |s, cx| match saved {
-                Ok(Ok(path)) => s.set_status(format!("Saved to {}", path.display()), cx),
+                Ok(Ok(path)) => s.set_success(format!("Saved to {}", path.display()), cx),
                 Ok(Err(e)) => s.fail("Download failed", e, cx),
                 Err(e) => s.fail("Download failed", e.into(), cx),
             });
@@ -4697,7 +4798,7 @@ impl AppState {
                 Ok(reports) => reports,
                 Err(Error::Locked(_)) => {
                     if manual {
-                        let _ = this.update(cx, |s, cx| s.set_status("Sync already running", cx));
+                        let _ = this.update(cx, |s, cx| s.set_warning("Sync already running", cx));
                     }
 
                     return;
@@ -4839,7 +4940,15 @@ impl AppState {
 
             if manual || added > 0 || failed {
                 let summary = sync_summary(&b.cfg, &reports);
-                let _ = this.update(cx, |s, cx| s.set_status(summary, cx));
+                let any_ok = reports.iter().any(|r| r.error.is_none());
+                let tone = if !failed && !missing_token {
+                    StatusTone::Success
+                } else if failed && !any_ok && !missing_token {
+                    StatusTone::Error
+                } else {
+                    StatusTone::Warning
+                };
+                let _ = this.update(cx, |s, cx| s.set_status_with_tone(summary, tone, cx));
             }
 
             // The awaits above may have outlasted a settings change: `connected`
@@ -4922,7 +5031,7 @@ impl AppState {
                     Ok(None) => {
                         if manual {
                             let _ = this.update(cx, |s, cx| {
-                                s.set_status(
+                                s.set_warning(
                                     "Classification is on but no TypeSafe key is set — open Settings",
                                     cx,
                                 );
@@ -4954,19 +5063,33 @@ impl AppState {
                 .filter(|e| manual || *e != ALREADY_RUNNING)
                 .collect();
 
-            let msg = match (report.classified, errors.first()) {
+            let outcome = match (report.classified, errors.first()) {
                 (0, None) => None,
-                (0, Some(e)) => Some(format!("Classification failed: {e}")),
-                (n, None) => Some(format!("Classified {n} ({} unsure)", report.unsure)),
-                (n, Some(e)) => Some(format!(
-                    "Classified {n} ({} unsure); {} failed, first: {e}",
-                    report.unsure,
-                    errors.len()
+                (0, Some(e)) => {
+                    let tone = if e.as_str() == ALREADY_RUNNING {
+                        StatusTone::Warning
+                    } else {
+                        StatusTone::Error
+                    };
+
+                    Some((format!("Classification failed: {e}"), tone))
+                }
+                (n, None) => Some((
+                    format!("Classified {n} ({} unsure)", report.unsure),
+                    StatusTone::Success,
+                )),
+                (n, Some(e)) => Some((
+                    format!(
+                        "Classified {n} ({} unsure); {} failed, first: {e}",
+                        report.unsure,
+                        errors.len()
+                    ),
+                    StatusTone::Warning,
                 )),
             };
 
-            if let Some(msg) = msg {
-                let _ = this.update(cx, |s, cx| s.set_status(msg, cx));
+            if let Some((msg, tone)) = outcome {
+                let _ = this.update(cx, |s, cx| s.set_status_with_tone(msg, tone, cx));
             }
         })
     }
@@ -5041,6 +5164,7 @@ impl AppState {
         cx.bind_keys(kit_bindings);
         cx.bind_keys(app_bindings);
         cx.bind_keys(crate::views::layer_bindings());
+        cx.notify();
     }
 
     /// Stores `theme` as the active Omarchy theme and applies it onto GPUI Kit.
@@ -5277,6 +5401,12 @@ impl Shell {
         self.palette.clone()
     }
 
+    /// Returns the mounted confirmation dialog entity when a confirm modal is open.
+    #[cfg(test)]
+    pub fn confirm(&self) -> Option<Entity<crate::views::confirm::ConfirmView>> {
+        self.confirm.clone()
+    }
+
     /// Forwards the current logical window width to [`AppState::set_window_width`]
     /// whenever it changes.
     fn sync_window_width(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -5423,6 +5553,7 @@ impl Render for Shell {
             config_error,
             needs_token,
             status,
+            status_tone,
             has_composer,
             composer_openings,
             show_move_picker,
@@ -5446,6 +5577,7 @@ impl Render for Shell {
                 s.backend.config_error.clone(),
                 s.needs_token,
                 s.status.clone(),
+                s.status_tone,
                 s.composer.is_some(),
                 s.composer_openings,
                 s.show_move_picker,
@@ -5857,20 +5989,43 @@ impl Render for Shell {
             .when_some(self.confirm.clone(), |this, confirm| this.child(confirm))
             .when_some(self.context_menu.clone(), |this, menu| this.child(menu))
             .when(!status.is_empty(), |this| {
+                let theme = cx.theme();
+                let (tone_color, tone_icon) = match status_tone {
+                    StatusTone::Info => (theme.info, IconName::Info),
+                    StatusTone::Success => (theme.success, IconName::CircleCheck),
+                    StatusTone::Warning => (theme.warning, IconName::TriangleAlert),
+                    StatusTone::Error => (theme.danger, IconName::CircleAlert),
+                };
+
                 this.child(
-                    div()
+                    h_flex()
                         .id("toast")
                         .test_support()
+                        .relative()
+                        .overflow_hidden()
+                        .items_center()
+                        .gap(px(8.0))
                         .absolute()
                         .right(px(crate::views::GAP))
                         .bottom(px(crate::views::GAP))
                         .py(px(8.0))
-                        .px(px(14.0))
+                        .pl(px(14.0))
+                        .pr(px(14.0))
                         .rounded(px(crate::views::RADIUS_MD))
-                        .bg(cx.theme().secondary)
+                        .bg(theme.secondary)
                         .border_1()
-                        .border_color(cx.theme().border)
+                        .border_color(theme.border)
                         .shadow_md()
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(px(3.0))
+                                .bg(tone_color),
+                        )
+                        .child(Icon::new(tone_icon).size_4().text_color(tone_color))
                         .child(crate::views::text::text(status)),
                 )
             })
@@ -6367,5 +6522,60 @@ mod tests {
         assert_eq!(window_title(0), "Posto");
         assert_eq!(window_title(-2), "Posto");
         assert_eq!(window_title(7), "(7) Posto");
+    }
+
+    #[test]
+    fn confirm_destructive_and_outcome_toast_tone() {
+        let confirm = |on_accept: Accept| Confirm {
+            title: "Confirm".into(),
+            body: "Body".into(),
+            accept_label: "OK".into(),
+            on_accept,
+        };
+
+        assert!(
+            confirm(Accept::Empty(Folder::Merged {
+                key: "role:trash".into(),
+            }))
+            .is_destructive()
+        );
+        assert!(confirm(Accept::Action(Action::Delete)).is_destructive());
+        assert!(confirm(Accept::Action(Action::DeleteConfirmed)).is_destructive());
+        assert!(confirm(Accept::Action(Action::Junk)).is_destructive());
+        assert!(!confirm(Accept::Action(Action::Archive)).is_destructive());
+
+        // Outcome-driven toast tone ignores user-controlled names like "sent" or "error".
+        assert_eq!(action_toast_tone(5, 5, &[], &[]), StatusTone::Success);
+        assert_eq!(action_toast_tone(0, 0, &[], &[]), StatusTone::Info);
+        assert_eq!(
+            action_toast_tone(0, 2, &ids(&["Work"]), &[]),
+            StatusTone::Warning
+        );
+        assert_eq!(
+            action_toast_tone(0, 2, &ids(&["sent", "error"]), &[]),
+            StatusTone::Warning
+        );
+        assert_eq!(
+            action_toast_tone(1, 2, &[], &[("Work".to_string(), "refused".to_string())]),
+            StatusTone::Warning
+        );
+        assert_eq!(
+            action_toast_tone(
+                0,
+                2,
+                &[],
+                &[("sent".to_string(), "sent successfully".to_string())]
+            ),
+            StatusTone::Error
+        );
+        assert_eq!(
+            action_toast_tone(
+                0,
+                3,
+                &ids(&["sent"]),
+                &[("Work".to_string(), "refused".to_string())]
+            ),
+            StatusTone::Error
+        );
     }
 }

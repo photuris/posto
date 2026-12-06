@@ -1,6 +1,8 @@
 //! Mailbox sidebar view: search box, folder list with unread badges, and
 //! Settings footer button.
 
+use std::sync::{Arc, LazyLock};
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -9,16 +11,26 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, ElementId, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, MouseButton, ParentElement as _, Render, SharedString,
+    App, AppContext as _, Context, ElementId, Entity, Focusable as _, FontFeatures,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
     px,
 };
+use posto_core::shortcuts::Action;
 
 use crate::app::{AppState, SidebarRow, sidebar_rows};
+use crate::keymap;
 use crate::state::Folder;
 use crate::views::input::{Ownership, ValueSync, observe_value};
-use crate::views::{HEAD, RADIUS_SM, text};
+use crate::views::{HEAD, RADIUS_SM, categorical_color, pill_colors, role_color, text};
+
+/// OpenType tabular-numerals font feature (`tnum = 1`) for aligned badge counts.
+fn tabular_nums() -> FontFeatures {
+    static TNUM: LazyLock<Arc<Vec<(String, u32)>>> =
+        LazyLock::new(|| Arc::new(vec![("tnum".to_string(), 1)]));
+
+    FontFeatures(TNUM.clone())
+}
 
 /// Maps a mailbox role to its Lucide [`IconName`].
 fn role_icon(role: Option<&str>) -> IconName {
@@ -39,12 +51,12 @@ fn emptyable(role: Option<&str>, name: &str) -> Option<String> {
 }
 
 /// The eyebrow before row `at` of a list whose rows have `roles`: `"Mailboxes"`
-/// above the first row when it has a role, `"Folders"` above the first row
+/// above the first row when it has a role, `"Labels"` above the first row
 /// without a role.
 fn eyebrow(roles: &[bool], at: usize) -> Option<&'static str> {
     match (at, roles.get(at)) {
         (0, _) if roles.first() == Some(&true) => Some("Mailboxes"),
-        (_, Some(false)) if !roles[..at].contains(&false) => Some("Folders"),
+        (_, Some(false)) if !roles[..at].contains(&false) => Some("Labels"),
         _ => None,
     }
 }
@@ -67,17 +79,44 @@ pub fn sidebar_open_button(state: Entity<AppState>) -> impl IntoElement {
 fn render_eyebrow(title: &'static str, cx: &App) -> impl IntoElement {
     div()
         .pt(px(12.0))
-        .px(px(8.0))
+        .px(px(10.0))
         .pb(px(4.0))
         .text_size(px(11.0))
+        .font_medium()
         .text_color(cx.theme().muted_foreground)
         .child(text::text(title.to_uppercase()))
+}
+
+/// Leading visual marker for a sidebar navigation row.
+#[derive(Clone)]
+enum RowMarker {
+    /// Triage focus row (`theme.primary` tint).
+    Triage(IconName),
+    /// Unsure focus row (`theme.warning` tint).
+    Unsure(IconName),
+    /// Standard mailbox role icon tinted via [`role_color`].
+    Role(IconName, String),
+    /// Custom label folder tinted via [`categorical_color`].
+    Label(IconName, String),
+    /// Expanded account sub-row dot tinted by `account_id` via [`categorical_color`].
+    AccountDot(String),
+}
+
+/// Count badge tier for a sidebar row.
+#[derive(Clone, Copy)]
+enum BadgeTier {
+    /// High-signal primary tinted pill (Triage, Inbox).
+    Primary,
+    /// Attention warning tinted pill (Unsure).
+    Warning,
+    /// Calm muted tabular numeral (all other mailboxes and labels).
+    Muted,
 }
 
 /// One cached display entry inside [`SidebarView`], rebuilt only when
 /// `AppState::sidebar_rev` advances.
 enum CachedSidebarItem {
-    /// Section eyebrow label (`"Mailboxes"` / `"Folders"`).
+    /// Section eyebrow label (`"Focus"` / `"Mailboxes"` / `"Labels"`).
     Eyebrow(&'static str),
     /// Clickable folder or group row specification.
     Row(RowSpec),
@@ -87,12 +126,14 @@ enum CachedSidebarItem {
 struct RowSpec {
     /// Element key under `("folder", key)`.
     key: String,
-    /// Leading Lucide icon.
-    icon: IconName,
+    /// Leading semantic icon or account dot.
+    marker: RowMarker,
     /// Display label.
     name: String,
     /// Unread message count shown when positive.
     unread: i64,
+    /// Badge prominence tier.
+    badge_tier: BadgeTier,
     /// Whether this row is the active folder.
     selected: bool,
     /// Folder selected on click.
@@ -107,6 +148,7 @@ struct RowSpec {
 
 /// Renders a single folder or group row in the sidebar.
 fn render_row(spec: &RowSpec, state: Entity<AppState>, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
     let id = (
         ElementId::from("folder"),
         SharedString::from(spec.key.clone()),
@@ -115,28 +157,66 @@ fn render_row(spec: &RowSpec, state: Entity<AppState>, cx: &App) -> impl IntoEle
     let folder = spec.folder.clone();
     let group_key = spec.group_key.clone();
     let empty_name = spec.empty_name.clone();
-    let icon_color = if selected {
-        cx.theme().foreground
+    let row_surface = if selected {
+        theme.list_active
     } else {
-        cx.theme().muted_foreground
+        theme.sidebar
+    };
+    let leading = match &spec.marker {
+        RowMarker::Triage(icon) => Icon::new(*icon)
+            .size_4()
+            .text_color(theme.primary)
+            .into_any_element(),
+        RowMarker::Unsure(icon) => Icon::new(*icon)
+            .size_4()
+            .text_color(theme.warning)
+            .into_any_element(),
+        RowMarker::Role(icon, role) => Icon::new(*icon)
+            .size_4()
+            .text_color(role_color(Some(role.as_str()), theme))
+            .into_any_element(),
+        RowMarker::Label(icon, name) => Icon::new(*icon)
+            .size_4()
+            .text_color(categorical_color(name, theme))
+            .into_any_element(),
+        RowMarker::AccountDot(account_id) => div()
+            .flex_none()
+            .size(px(8.0))
+            .mx(px(4.0))
+            .rounded_full()
+            .bg(categorical_color(account_id, theme))
+            .into_any_element(),
     };
 
     h_flex()
         .id(id)
         .test_support()
+        .relative()
         .w_full()
         .items_center()
         .gap(px(8.0))
         .py(px(6.0))
         .pr(px(8.0))
-        .pl(px(if spec.member { 32.0 } else { 8.0 }))
+        .pl(px(if spec.member { 30.0 } else { 10.0 }))
         .rounded(px(RADIUS_SM))
         .cursor_pointer()
         .when(selected, |this| {
-            this.bg(cx.theme().list_active).font_semibold()
+            this.bg(theme.list_active)
+                .font_semibold()
+                .text_color(theme.foreground)
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(5.0))
+                        .bottom(px(5.0))
+                        .w(px(3.0))
+                        .rounded_r(px(2.0))
+                        .bg(theme.primary),
+                )
         })
         .when(!selected, |this| {
-            this.hover(|style| style.bg(cx.theme().list_hover))
+            this.hover(|style| style.bg(theme.list_hover))
         })
         .on_click({
             let state = state.clone();
@@ -165,7 +245,7 @@ fn render_row(spec: &RowSpec, state: Entity<AppState>, cx: &App) -> impl IntoEle
                 });
             })
         })
-        .child(Icon::new(spec.icon).size_4().text_color(icon_color))
+        .child(leading)
         .child(
             div()
                 .flex_1()
@@ -176,19 +256,63 @@ fn render_row(spec: &RowSpec, state: Entity<AppState>, cx: &App) -> impl IntoEle
                 .child(text::text(spec.name.clone())),
         )
         .when(spec.unread > 0, |this| {
-            this.child(
-                div()
-                    .flex_none()
-                    .min_w(px(18.0))
-                    .px(px(6.0))
-                    .rounded(px(9.0))
-                    .bg(cx.theme().primary)
-                    .text_color(cx.theme().primary_foreground)
-                    .text_size(px(11.0))
-                    .font_semibold()
-                    .text_center()
-                    .child(text::text(spec.unread.to_string())),
-            )
+            let count_text = spec.unread.to_string();
+
+            match spec.badge_tier {
+                BadgeTier::Primary => {
+                    let pill = pill_colors(theme.primary, row_surface);
+
+                    this.child(
+                        div()
+                            .flex_none()
+                            .min_w(px(20.0))
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(9.0))
+                            .bg(pill.bg)
+                            .border_1()
+                            .border_color(pill.border)
+                            .text_color(pill.fg)
+                            .text_size(px(11.0))
+                            .font_semibold()
+                            .font_features(tabular_nums())
+                            .text_center()
+                            .child(text::text(count_text)),
+                    )
+                }
+                BadgeTier::Warning => {
+                    let pill = pill_colors(theme.warning, row_surface);
+
+                    this.child(
+                        div()
+                            .flex_none()
+                            .min_w(px(20.0))
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(9.0))
+                            .bg(pill.bg)
+                            .border_1()
+                            .border_color(pill.border)
+                            .text_color(pill.fg)
+                            .text_size(px(11.0))
+                            .font_semibold()
+                            .font_features(tabular_nums())
+                            .text_center()
+                            .child(text::text(count_text)),
+                    )
+                }
+                BadgeTier::Muted => this.child(
+                    div()
+                        .flex_none()
+                        .px(px(4.0))
+                        .text_color(theme.muted_foreground)
+                        .text_size(px(11.0))
+                        .font_normal()
+                        .font_features(tabular_nums())
+                        .text_right()
+                        .child(text::text(count_text)),
+                ),
+            }
         })
 }
 
@@ -384,17 +508,34 @@ impl SidebarView {
         let classifying = accounts.iter().any(|(_, _, on)| *on);
         let mut items = Vec::new();
 
+        items.push(CachedSidebarItem::Eyebrow("Focus"));
         items.push(CachedSidebarItem::Row(RowSpec {
             key: "triage".into(),
-            icon: IconName::SquareCheck,
+            marker: RowMarker::Triage(IconName::SquareCheck),
             name: "Triage".into(),
             unread: s.triage as i64,
+            badge_tier: BadgeTier::Primary,
             selected: *selected == Some(Folder::Triage),
             folder: Folder::Triage,
             member: false,
             group_key: None,
             empty_name: None,
         }));
+
+        if classifying || unsure_count > 0 {
+            items.push(CachedSidebarItem::Row(RowSpec {
+                key: "unsure".into(),
+                marker: RowMarker::Unsure(IconName::Flag),
+                name: "Unsure".into(),
+                unread: unsure_count as i64,
+                badge_tier: BadgeTier::Warning,
+                selected: *selected == Some(Folder::Unsure),
+                folder: Folder::Unsure,
+                member: false,
+                group_key: None,
+                empty_name: None,
+            }));
+        }
 
         for (at, row) in rows.into_iter().enumerate() {
             if let Some(title) = eyebrow(&group_roles, at) {
@@ -411,12 +552,23 @@ impl SidebarView {
                 } => {
                     let folder = Folder::Merged { key: key.clone() };
                     let empty_name = emptyable(role.as_deref(), &name);
+                    let badge_tier = if role.as_deref() == Some("inbox") {
+                        BadgeTier::Primary
+                    } else {
+                        BadgeTier::Muted
+                    };
+                    let icon = role_icon(role.as_deref());
+                    let marker = match role {
+                        Some(r) => RowMarker::Role(icon, r),
+                        None => RowMarker::Label(icon, name.clone()),
+                    };
 
                     items.push(CachedSidebarItem::Row(RowSpec {
                         key: key.clone(),
-                        icon: role_icon(role.as_deref()),
+                        marker,
                         name,
                         unread,
+                        badge_tier,
                         selected: selected.as_ref() == Some(&folder),
                         folder,
                         member: false,
@@ -430,19 +582,23 @@ impl SidebarView {
                     unread,
                 } => {
                     let key = format!("{folder:?}");
-                    let empty_name = match &folder {
-                        Folder::Mailbox { account_id, id } => mailboxes
-                            .iter()
-                            .find(|m| m.account_id == *account_id && m.id == *id)
-                            .and_then(|m| emptyable(m.role.as_deref(), &label)),
-                        _ => None,
+                    let (account_id, empty_name) = match &folder {
+                        Folder::Mailbox { account_id, id } => {
+                            let empty = mailboxes
+                                .iter()
+                                .find(|m| m.account_id == *account_id && m.id == *id)
+                                .and_then(|m| emptyable(m.role.as_deref(), &label));
+                            (account_id.clone(), empty)
+                        }
+                        _ => (String::new(), None),
                     };
 
                     items.push(CachedSidebarItem::Row(RowSpec {
                         key,
-                        icon: IconName::Folder,
+                        marker: RowMarker::AccountDot(account_id),
                         name: label,
                         unread,
+                        badge_tier: BadgeTier::Muted,
                         selected: selected.as_ref() == Some(&folder),
                         folder,
                         member: true,
@@ -462,31 +618,28 @@ impl SidebarView {
                 account_id: m.account_id.clone(),
                 id: m.id.clone(),
             };
+            let badge_tier = if m.role.as_deref() == Some("inbox") {
+                BadgeTier::Primary
+            } else {
+                BadgeTier::Muted
+            };
+            let icon = role_icon(m.role.as_deref());
+            let marker = match m.role.as_deref() {
+                Some(r) => RowMarker::Role(icon, r.to_string()),
+                None => RowMarker::Label(icon, m.name.clone()),
+            };
 
             items.push(CachedSidebarItem::Row(RowSpec {
                 key: format!("{}/{}", m.account_id, m.id),
-                icon: role_icon(m.role.as_deref()),
+                marker,
                 name: m.name.clone(),
                 unread: m.unread,
+                badge_tier,
                 selected: selected.as_ref() == Some(&folder),
                 folder,
                 member: false,
                 group_key: None,
                 empty_name: emptyable(m.role.as_deref(), &m.name),
-            }));
-        }
-
-        if classifying || unsure_count > 0 {
-            items.push(CachedSidebarItem::Row(RowSpec {
-                key: "unsure".into(),
-                icon: IconName::Flag,
-                name: "Unsure".into(),
-                unread: unsure_count as i64,
-                selected: *selected == Some(Folder::Unsure),
-                folder: Folder::Unsure,
-                member: false,
-                group_key: None,
-                empty_name: None,
             }));
         }
 
@@ -501,10 +654,14 @@ impl SidebarView {
 
 impl Render for SidebarView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (sidebar_rev, show_settings) = {
+        let (sidebar_rev, show_settings, compose_chord) = {
             let s = self.state.read(cx);
+            let chord = s
+                .keymap
+                .chord_for(Action::Compose)
+                .map(|c| keymap::chord_text(&c));
 
-            (s.sidebar_rev, s.show_settings)
+            (s.sidebar_rev, s.show_settings, chord)
         };
 
         if self.cached_rev != Some(sidebar_rev) {
@@ -568,6 +725,43 @@ impl Render for SidebarView {
                 )
             });
 
+        let compose_cta = div().flex_none().px(px(8.0)).pt(px(8.0)).pb(px(4.0)).child(
+            Button::new("sidebar-compose")
+                .primary()
+                .small()
+                .w_full()
+                .icon(Icon::new(IconName::SquarePen).size_4())
+                .accessibility_label("Compose")
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(div().font_medium().child(text::text("Compose")))
+                        .when_some(compose_chord, |this, chord| {
+                            this.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(cx.theme().primary_foreground.opacity(0.16))
+                                    .text_size(px(11.0))
+                                    .text_color(cx.theme().primary_foreground.opacity(0.9))
+                                    .child(text::text(chord)),
+                            )
+                        }),
+                )
+                .on_click({
+                    let state = state.clone();
+                    move |_, _, cx| {
+                        state.update(cx, |s, cx| s.dispatch(Action::Compose, false, cx));
+                    }
+                }),
+        );
+
         let footer = div()
             .flex_none()
             .p(px(8.0))
@@ -602,6 +796,7 @@ impl Render for SidebarView {
             .bg(cx.theme().sidebar)
             .text_color(cx.theme().foreground)
             .child(head)
+            .child(compose_cta)
             .child(
                 v_flex()
                     .id("mailboxes")
@@ -609,7 +804,7 @@ impl Render for SidebarView {
                     .min_h_0()
                     .overflow_y_scroll()
                     .px(px(8.0))
-                    .pt(px(4.0))
+                    .pt(px(2.0))
                     .pb(px(8.0))
                     .gap(px(2.0))
                     .children(items),
@@ -628,9 +823,9 @@ mod tests {
 
         assert_eq!(eyebrow(&roles, 0), Some("Mailboxes"));
         assert_eq!(eyebrow(&roles, 1), None);
-        assert_eq!(eyebrow(&roles, 2), Some("Folders"));
+        assert_eq!(eyebrow(&roles, 2), Some("Labels"));
         assert_eq!(eyebrow(&roles, 3), None);
-        assert_eq!(eyebrow(&[false], 0), Some("Folders"));
+        assert_eq!(eyebrow(&[false], 0), Some("Labels"));
         assert_eq!(eyebrow(&[], 0), None);
     }
 }

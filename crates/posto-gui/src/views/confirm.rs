@@ -1,7 +1,7 @@
 //! Small yes/no confirmation modal driven by [`AppState::confirm`].
 
 use gpui_kit::base::FocusTrapElement as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
     Context, Entity, FocusHandle, InteractiveElement as _, IntoElement, KeyBinding, MouseButton,
@@ -30,6 +30,9 @@ pub struct ConfirmView {
     state: Entity<AppState>,
     /// Focus handle for the modal card and its focus trap.
     focus: FocusHandle,
+    /// Last button variant passed to `confirm-accept` (for UI tests).
+    #[cfg(test)]
+    last_accept_variant: Option<ButtonVariant>,
     /// Subscription observing `state`.
     _sub: Subscription,
 }
@@ -45,8 +48,16 @@ impl ConfirmView {
         Self {
             state,
             focus,
+            #[cfg(test)]
+            last_accept_variant: None,
             _sub: sub,
         }
+    }
+
+    /// Returns the last [`ButtonVariant`] rendered on `confirm-accept`.
+    #[cfg(test)]
+    pub fn last_accept_variant(&self) -> Option<ButtonVariant> {
+        self.last_accept_variant
     }
 
     /// Returns the focus handle for the confirmation card.
@@ -74,6 +85,15 @@ impl Render for ConfirmView {
         let Some(confirm) = self.state.read(cx).confirm.clone() else {
             return div().into_any_element();
         };
+        let variant = if confirm.is_destructive() {
+            ButtonVariant::Danger
+        } else {
+            ButtonVariant::Primary
+        };
+        #[cfg(test)]
+        {
+            self.last_accept_variant = Some(variant);
+        }
         let accept_label = confirm.accept_label;
         let card = v_flex()
             .id("confirm")
@@ -125,7 +145,7 @@ impl Render for ConfirmView {
                     ))
                     .child(text::labelled(
                         Button::new("confirm-accept")
-                            .primary()
+                            .with_variant(variant)
                             .small()
                             .label(accept_label.clone())
                             .on_click(cx.listener(|this, _, _, cx| {
