@@ -1002,6 +1002,9 @@ pub struct AppState {
     pub menu: Option<Menu>,
     /// Current status toast text, empty when hidden.
     pub status: String,
+    /// True when `status` currently displays a `reload_list` failure so a
+    /// subsequent successful list recovery clears only that error.
+    status_is_list_load_error: bool,
     /// Active keyboard shortcut map.
     pub keymap: Keymap,
     /// Whether the sidebar pane is visible.
@@ -1143,6 +1146,7 @@ impl AppState {
             confirm: None,
             menu: None,
             status: String::new(),
+            status_is_list_load_error: false,
             keymap,
             sidebar_open: true,
             sidebar_folded: false,
@@ -1757,6 +1761,7 @@ impl AppState {
     pub fn set_status(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
         let msg = msg.into();
 
+        self.status_is_list_load_error = false;
         self.status = msg.clone();
         cx.notify();
 
@@ -1766,11 +1771,27 @@ impl AppState {
             let _ = this.update(cx, |s, cx| {
                 if s.status == msg {
                     s.status.clear();
+                    s.status_is_list_load_error = false;
                     cx.notify();
                 }
             });
         })
         .detach();
+    }
+
+    /// Shows a list-load failure toast and marks it as clearable on the next
+    /// committed list recovery.
+    fn set_list_load_error(&mut self, msg: String, cx: &mut Context<Self>) {
+        self.set_status(msg, cx);
+        self.status_is_list_load_error = true;
+    }
+
+    /// Clears `self.status` if (and only if) it currently holds a list-load error.
+    fn clear_list_load_error(&mut self) {
+        if self.status_is_list_load_error {
+            self.status.clear();
+            self.status_is_list_load_error = false;
+        }
     }
 
     /// Reports a failed operation; rejected credentials drop the connection.
@@ -3024,10 +3045,11 @@ impl AppState {
         })
     }
 
-    /// Replaces the visible row of a message with its current state.
-    fn refresh_row(&mut self, r: &MsgRef, cx: &mut Context<Self>) {
+    /// Replaces the visible row of `r` in place without scheduling a reload.
+    /// Returns true if any displayed row or focused summary was updated.
+    fn refresh_row_in_place(&mut self, r: &MsgRef) -> bool {
         let Ok(Some(fresh)) = self.backend.store.email(&r.account_id, &r.id) else {
-            return;
+            return false;
         };
         let mut changed = false;
 
@@ -3043,9 +3065,27 @@ impl AppState {
             changed = true;
         }
 
-        if changed {
+        changed
+    }
+
+    /// Finalises one or more in-place row refreshes: if an async `reload_list`
+    /// is in flight, invalidates it and starts a replacement reload so the stale
+    /// pre-mutation snapshot cannot overwrite the updated row while loading
+    /// still settles; otherwise notifies if anything changed.
+    fn finish_row_refresh(&mut self, changed: bool, cx: &mut Context<Self>) {
+        if self.list_loading {
+            self.reload_list(cx).detach();
+        } else if changed {
             cx.notify();
         }
+    }
+
+    /// Replaces the visible row of a message with its current state and
+    /// invalidates/replaces any in-flight list reload that could overwrite it.
+    fn refresh_row(&mut self, r: &MsgRef, cx: &mut Context<Self>) {
+        let changed = self.refresh_row_in_place(r);
+
+        self.finish_row_refresh(changed, cx);
     }
 
     /// Re-reads every account's cached sending identities and masked emails in a
@@ -3322,6 +3362,7 @@ impl AppState {
 
                 match loaded {
                     Ok((emails, classified_res, has_more)) => {
+                        s.clear_list_load_error();
                         s.has_more = has_more;
                         s.emails = emails;
                         s.displayed_query = Some(identity);
@@ -3344,7 +3385,7 @@ impl AppState {
                         Some(generation)
                     }
                     Err(e) => {
-                        s.set_status(format!("Could not load messages: {e}"), cx);
+                        s.set_list_load_error(format!("Could not load messages: {e}"), cx);
 
                         None
                     }
@@ -3393,6 +3434,7 @@ impl AppState {
 
         match loaded {
             Ok(list) => {
+                self.clear_list_load_error();
                 // Before blocked senders are removed: a full page may still have more behind it.
                 self.has_more = list.len() >= limit as usize;
                 self.emails = list
@@ -3412,7 +3454,7 @@ impl AppState {
                 self.drop_disabled_accounts_from_selection(cx);
                 cx.notify();
             }
-            Err(e) => self.set_status(format!("Could not load messages: {e}"), cx),
+            Err(e) => self.set_list_load_error(format!("Could not load messages: {e}"), cx),
         }
     }
 
@@ -4130,9 +4172,13 @@ impl AppState {
 
                 match result {
                     Ok(_) => {
+                        let mut changed = false;
+
                         for r in &refs {
-                            s.refresh_row(r, cx);
+                            changed |= s.refresh_row_in_place(r);
                         }
+
+                        s.finish_row_refresh(changed, cx);
                     }
                     Err(e) => s.fail("Action failed", e, cx),
                 }
@@ -4463,7 +4509,9 @@ impl AppState {
 
                 if !archive && let Some(r) = &replied {
                     let settle = this.update(cx, |s, cx| {
-                        s.refresh_row(r, cx);
+                        if s.refresh_row_in_place(r) {
+                            cx.notify();
+                        }
                         s.settle_selection(Task::ready(Ok(())), cx)
                     });
 

@@ -3751,6 +3751,150 @@ fn reload_list_async_races_loading_ownership_and_sync_invalidation(cx: &mut Test
         Some("default/f3".to_string()),
         "settle_selection must skip restore_selection when multi-selection membership changed even with unchanged focus"
     );
+
+    // (f) R1-01: held same-query reload must never overwrite optimistic Flag or delayed mark-read.
+    in_app(cx, &state, |s, cx| {
+        s.list_load_gate = None;
+        s.select_mailbox(inbox_folder.clone(), cx);
+    });
+    cx.run_until_parked();
+    in_app(cx, &state, |s, cx| {
+        s.click_email("default/e3", Click::Plain, cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        !cx.read(|cx| state.read(cx).emails[0].is_flagged()),
+        "e3 must start unflagged"
+    );
+
+    let (mut flag_enter, flag_rel) = install_gate(cx, &state, inbox_folder.clone());
+    in_app(cx, &state, |s, cx| s.reload_list(cx).detach());
+    cx.run_until_parked();
+    assert!(flag_enter.try_recv().is_ok());
+
+    in_app(cx, &state, |s, cx| {
+        s.list_load_gate = None;
+        s.dispatch(Action::ToggleFlag, false, cx);
+    });
+    cx.run_until_parked();
+    assert!(store.email("default", "e3").unwrap().unwrap().is_flagged());
+    cx.read(|cx| {
+        let s = state.read(cx);
+        assert!(s.emails[0].is_flagged(), "e3 row must show flagged");
+        assert!(!s.list_loading, "replacement list reload must settle");
+    });
+
+    // Release the held pre-flag snapshot: optimistic flag must remain intact!
+    let _ = flag_rel.send(None);
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let s = state.read(cx);
+        assert!(
+            s.emails[0].is_flagged(),
+            "held reload must not overwrite optimistic flag on displayed row"
+        );
+        assert!(
+            s.focused_email.as_ref().is_some_and(|e| e.is_flagged()),
+            "held reload must not overwrite optimistic flag on focused_email"
+        );
+    });
+
+    // Delayed mark_read_later against a held same-query reload must also keep the row read.
+    store
+        .upsert_emails(&[make_email("m1", "2026-10-12T12:00:00Z", &["in"])])
+        .unwrap();
+    put_body("m1", "Body of m1");
+    in_app(cx, &state, |s, cx| s.reload_list(cx).detach());
+    cx.run_until_parked();
+    in_app(cx, &state, |s, cx| {
+        s.click_email("default/m1", Click::Plain, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.read(|cx| state.read(cx).emails[0].is_unread()));
+
+    let (mut read_enter, read_rel) = install_gate(cx, &state, inbox_folder.clone());
+    in_app(cx, &state, |s, cx| s.reload_list(cx).detach());
+    cx.run_until_parked();
+    assert!(read_enter.try_recv().is_ok());
+
+    in_app(cx, &state, |s, _| s.list_load_gate = None);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(!store.email("default", "m1").unwrap().unwrap().is_unread());
+    assert!(!cx.read(|cx| state.read(cx).emails[0].is_unread()));
+
+    let _ = read_rel.send(None);
+    cx.run_until_parked();
+    assert!(
+        !cx.read(|cx| state.read(cx).emails[0].is_unread()),
+        "held reload must not overwrite delayed mark_read_later"
+    );
+
+    // (g) R1-02: consecutive list-load errors keep prior same-query rows, successful
+    //     recovery clears the list-load error immediately, and unrelated newer status survives.
+    let prior_order = cx.read(|cx| state.read(cx).list_order());
+    assert!(!prior_order.is_empty());
+
+    for err in ["disk hiccup 1", "disk hiccup 2"] {
+        let (mut err_enter, err_rel) = install_gate(cx, &state, inbox_folder.clone());
+        in_app(cx, &state, |s, cx| s.reload_list(cx).detach());
+        cx.run_until_parked();
+        assert!(err_enter.try_recv().is_ok());
+
+        let _ = err_rel.send(Some(err.into()));
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let s = state.read(cx);
+            assert_eq!(s.status, format!("Could not load messages: {err}"));
+            assert!(!s.list_loading);
+            assert_eq!(
+                s.list_order(),
+                prior_order,
+                "same-query failure must preserve prior rows"
+            );
+        });
+    }
+
+    // Recovery succeeds before toast timer expires -> list-load error is cleared!
+    in_app(cx, &state, |s, cx| {
+        s.list_load_gate = None;
+        s.reload_list(cx).detach();
+    });
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let s = state.read(cx);
+        assert!(
+            s.status.is_empty(),
+            "successful list recovery must clear prior list-load error, got {:?}",
+            s.status
+        );
+        assert!(!s.list_loading);
+        assert_eq!(s.list_order(), prior_order);
+    });
+
+    // Unrelated newer status must NOT be cleared by a subsequent successful list reload.
+    let (mut err3_enter, err3_rel) = install_gate(cx, &state, inbox_folder.clone());
+    in_app(cx, &state, |s, cx| s.reload_list(cx).detach());
+    cx.run_until_parked();
+    assert!(err3_enter.try_recv().is_ok());
+    let _ = err3_rel.send(Some("disk hiccup 3".into()));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| state.read(cx).status.clone()),
+        "Could not load messages: disk hiccup 3"
+    );
+
+    in_app(cx, &state, |s, cx| {
+        s.list_load_gate = None;
+        s.set_status("Archived 1 message", cx);
+        s.reload_list(cx).detach();
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| state.read(cx).status.clone()),
+        "Archived 1 message",
+        "successful list recovery must preserve an unrelated newer status message"
+    );
 }
 
 #[gpui_kit::test]
