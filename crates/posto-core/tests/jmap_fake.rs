@@ -3135,12 +3135,16 @@ async fn fetch_summaries_chunks_run_concurrently_in_order() -> Result<()> {
     use std::time::Duration;
 
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let chunk1_sent = Arc::new(tokio::sync::Notify::new());
+    let reply_order = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let chunk_hits = Arc::new(AtomicUsize::new(0));
     let email_get_hits = Arc::new(AtomicUsize::new(0));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("http://{}", listener.local_addr()?);
     let base_loop = base.clone();
     let barrier_s = Arc::clone(&barrier);
+    let chunk1_sent_s = Arc::clone(&chunk1_sent);
+    let reply_order_s = Arc::clone(&reply_order);
     let chunk_hits_s = Arc::clone(&chunk_hits);
     let email_get_hits_s = Arc::clone(&email_get_hits);
 
@@ -3151,6 +3155,8 @@ async fn fetch_summaries_chunks_run_concurrently_in_order() -> Result<()> {
         while let Ok((mut stream, _)) = listener.accept().await {
             let base = base_loop.clone();
             let barrier = Arc::clone(&barrier_s);
+            let chunk1_sent = Arc::clone(&chunk1_sent_s);
+            let reply_order = Arc::clone(&reply_order_s);
             let chunk_hits = Arc::clone(&chunk_hits_s);
             let email_get_hits = Arc::clone(&email_get_hits_s);
             let many_ids = Arc::clone(&many_ids_s);
@@ -3233,9 +3239,23 @@ async fn fetch_summaries_chunks_run_concurrently_in_order() -> Result<()> {
                                     return;
                                 }
                                 chunk_hits.fetch_add(1, Ordering::SeqCst);
-                                // Delay chunk 0 slightly so chunk 1 completes first; order must stay intact.
-                                if first_id == "e000" {
-                                    tokio::time::sleep(Duration::from_millis(30)).await;
+                                // Hold chunk 0 until chunk 1 has finished sending its response so
+                                // reverse-order completion is deterministic without sleeps.
+                                if first_id == "e000"
+                                    && tokio::time::timeout(
+                                        Duration::from_secs(2),
+                                        chunk1_sent.notified(),
+                                    )
+                                    .await
+                                    .is_err()
+                                {
+                                    write_http_json(
+                                        &mut stream,
+                                        "500 Internal Server Error",
+                                        r#"{"error":"chunk 1 notify timed out"}"#,
+                                    )
+                                    .await;
+                                    return;
                                 }
                             }
 
@@ -3252,6 +3272,13 @@ async fn fetch_summaries_chunks_run_concurrently_in_order() -> Result<()> {
                                 ]]
                             });
                             write_http_json(&mut stream, "200 OK", &reply.to_string()).await;
+
+                            if first_id == "e000" || first_id == "e100" {
+                                reply_order.lock().unwrap().push(first_id.to_owned());
+                                if first_id == "e100" {
+                                    chunk1_sent.notify_one();
+                                }
+                            }
                         }
                         _ => {
                             let reply = json!({
@@ -3314,6 +3341,11 @@ async fn fetch_summaries_chunks_run_concurrently_in_order() -> Result<()> {
         panic!("expected Delta::Page");
     };
     assert_eq!(chunk_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *reply_order.lock().unwrap(),
+        ["e100", "e000"],
+        "chunk 1 must send its response before chunk 0"
+    );
     let got_ids: Vec<String> = many_page.emails.into_iter().map(|e| e.id).collect();
     assert_eq!(
         got_ids, many_ids,

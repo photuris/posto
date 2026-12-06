@@ -12,6 +12,10 @@ use crate::error::{Error, Result};
 use crate::provider::{Connection, Delta};
 use crate::store::{EmailSummary, Store};
 
+/// Sync state key recording that a `local_counts()` account committed email or
+/// mailbox changes that have not yet been recounted.
+const RECOUNT_PENDING: &str = "recount_pending";
+
 /// What one sync run of one account changed.
 #[derive(Debug, Default, Serialize)]
 pub struct SyncReport {
@@ -173,6 +177,16 @@ async fn sync_one(
             conn.masked_emails(),
         );
         mailboxes_res?;
+        if conn.local_counts() {
+            let after_mailbox_ids: HashSet<String> = store
+                .mailboxes(account)?
+                .into_iter()
+                .map(|m| m.id)
+                .collect();
+            if after_mailbox_ids != prior_mailbox_ids {
+                store.set_account_state(account, RECOUNT_PENDING, "1")?;
+            }
+        }
         mailboxes_changed =
             apply_delta_loop(cfg, store, account, conn, first_delta_res?, &mut report).await?;
         (identities, masked)
@@ -184,16 +198,35 @@ async fn sync_one(
             conn.masked_emails(),
         );
         mailboxes_res?;
+        if conn.local_counts() {
+            let after_mailbox_ids: HashSet<String> = store
+                .mailboxes(account)?
+                .into_iter()
+                .map(|m| m.id)
+                .collect();
+            if after_mailbox_ids != prior_mailbox_ids {
+                store.set_account_state(account, RECOUNT_PENDING, "1")?;
+            }
+        }
         let (emails, s0) = initial_res?;
-        apply_initial(store, account, &emails, &s0, &mut report)?;
+        apply_initial(
+            store,
+            account,
+            conn.local_counts(),
+            &emails,
+            &s0,
+            &mut report,
+        )?;
         (identities, masked)
     };
 
     let current_mailboxes = store.mailboxes(account)?;
     if conn.local_counts() {
+        let recount_pending = get_state(store, account, RECOUNT_PENDING)?.is_some();
         let current_mailbox_ids: HashSet<String> =
             current_mailboxes.iter().map(|m| m.id.clone()).collect();
-        if report.initial
+        if recount_pending
+            || report.initial
             || report.emails_added > 0
             || report.emails_updated > 0
             || report.emails_removed > 0
@@ -201,6 +234,7 @@ async fn sync_one(
             || current_mailbox_ids != prior_mailbox_ids
         {
             store.recount_mailboxes(account)?;
+            store.set_account_state(account, RECOUNT_PENDING, "")?;
         }
     }
 
@@ -321,6 +355,9 @@ async fn apply_delta_loop(
             Delta::Page(page) => page,
             Delta::Resync => {
                 tracing::debug!("email state expired; full resync");
+                if conn.local_counts() {
+                    store.set_account_state(account, RECOUNT_PENDING, "1")?;
+                }
                 store.clear_emails(account)?;
                 store.set_account_state(account, "email_state", "")?;
                 *report = SyncReport::default();
@@ -331,6 +368,12 @@ async fn apply_delta_loop(
         };
         let (added, updated) = count_known(store, &page.emails)?;
         let inbox_added = newly_in_inbox(store, account, &page.emails)?;
+
+        if conn.local_counts()
+            && (!page.emails.is_empty() || !page.destroyed.is_empty() || page.mailboxes_changed)
+        {
+            store.set_account_state(account, RECOUNT_PENDING, "1")?;
+        }
 
         // One transaction per page: a crash never leaves a cursor ahead of its rows.
         store.apply_delta_page(
@@ -362,6 +405,7 @@ async fn apply_delta_loop(
 fn apply_initial(
     store: &Store,
     account: &str,
+    local_counts: bool,
     emails: &[EmailSummary],
     s0: &str,
     report: &mut SyncReport,
@@ -369,6 +413,10 @@ fn apply_initial(
     report.initial = true;
 
     let (added, updated) = count_known(store, emails)?;
+
+    if local_counts {
+        store.set_account_state(account, RECOUNT_PENDING, "1")?;
+    }
 
     store.upsert_emails(emails)?;
 
@@ -389,7 +437,7 @@ async fn sync_emails_initial(
         .initial(account, cfg.sync.initial_limit as usize)
         .await?;
 
-    apply_initial(store, account, &emails, &s0, report)
+    apply_initial(store, account, conn.local_counts(), &emails, &s0, report)
 }
 
 #[cfg(test)]

@@ -1884,3 +1884,126 @@ async fn proton_fetch_emails_sibling_failure_preserves_consumed_refresh() {
 async fn proton_delta_sibling_failure_preserves_consumed_refresh() {
     assert_sibling_failure_preserves_consumed_refresh(true).await;
 }
+
+#[tokio::test]
+async fn failed_sync_then_noop_repairs_counts() {
+    use posto_core::config::{Account, Config, Provider};
+    use posto_core::provider::Connection;
+    use posto_core::sync::sync_account;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let server = MockServer::start().await;
+    let nothing = no_labels();
+    mount_labels(&server, &nothing, &nothing, &nothing).await;
+
+    let label_calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&label_calls);
+    Mock::given(method("GET"))
+        .and(path("/core/v4/labels"))
+        .and(query_param("Type", "1"))
+        .respond_with(move |_: &wiremock::Request| {
+            if counter.fetch_add(1, Ordering::SeqCst) == 1 {
+                ResponseTemplate::new(500).set_body_json(json!({"Code": 2000, "Error": "failure"}))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({"Code": 1000, "Labels": []}))
+            }
+        })
+        .with_priority(1)
+        .mount(&server)
+        .await;
+
+    mount_get(
+        &server,
+        "/core/v4/addresses",
+        json!({"Code": 1000, "Addresses": []}),
+    )
+    .await;
+    mount_get(
+        &server,
+        "/core/v4/events/ev0",
+        json!({
+            "Code": 1000,
+            "EventID": "ev1",
+            "More": 0,
+            "Refresh": 0,
+            "Messages": [{"ID": "m1", "Action": 1}],
+            "Labels": [{"ID": "l1", "Action": 2, "Label": {"ID": "l1", "Name": "x", "Type": 1}}]
+        }),
+    )
+    .await;
+    mount_get(
+        &server,
+        "/core/v4/events/ev1",
+        json!({
+            "Code": 1000,
+            "EventID": "ev1",
+            "More": 0,
+            "Refresh": 0,
+            "Messages": [],
+            "Labels": []
+        }),
+    )
+    .await;
+    mount_message(&server, "m1", json!({})).await;
+
+    let store = Store::open_memory().unwrap();
+    store
+        .set_account_state("a", "account_id", "user-1")
+        .unwrap();
+    store.set_account_state("a", "email_state", "ev0").unwrap();
+    let conn = Connection::Proton(plain(&server, None));
+    let mut account = Account::new("a", "me@proton.me");
+    account.provider = Provider::Proton;
+    let cfg = Config {
+        accounts: vec![account],
+        ..Config::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let lock = dir.path().join("sync.lock");
+
+    let failed = sync_account(&lock, &cfg, "a", &store, &conn).await;
+    assert!(failed.is_err(), "post-delta mailbox refresh must fail");
+    assert!(
+        store.email("a", "m1").unwrap().is_some(),
+        "page committed before failure"
+    );
+    assert_eq!(
+        store.account_state("a", "email_state").unwrap().as_deref(),
+        Some("ev1")
+    );
+
+    let report = sync_account(&lock, &cfg, "a", &store, &conn).await.unwrap();
+    assert_eq!(
+        (
+            report.emails_added,
+            report.emails_updated,
+            report.emails_removed
+        ),
+        (0, 0, 0)
+    );
+
+    let mut inbox = store.mailbox_by_role("a", "inbox").unwrap().unwrap();
+    assert_eq!(
+        (inbox.total, inbox.unread),
+        (1, 1),
+        "successful retry must repair counts after committed page"
+    );
+
+    // Once repaired, the pending flag is cleared so a subsequent no-op delta
+    // skips recount_mailboxes again.
+    inbox.total = 55;
+    inbox.unread = 44;
+    store.upsert_mailboxes(&[inbox]).unwrap();
+
+    let noop = sync_account(&lock, &cfg, "a", &store, &conn).await.unwrap();
+    assert_eq!(
+        (noop.emails_added, noop.emails_updated, noop.emails_removed),
+        (0, 0, 0)
+    );
+    let inbox = store.mailbox_by_role("a", "inbox").unwrap().unwrap();
+    assert_eq!(
+        (inbox.total, inbox.unread),
+        (55, 44),
+        "subsequent clean no-op delta must preserve sentinel counts after recount_pending clears"
+    );
+}
