@@ -33,9 +33,10 @@ use posto_core::store::{Address, Attachment, Classified, EmailBody, EmailSummary
 use crate::app::{AppState, tray_label};
 use crate::format;
 use crate::keymap;
+use crate::theme::mix_hsla;
 use crate::views::{
-    RADIUS_MD, READER_MAX_WIDTH, avatar_colors, categorical_color, mail_view, pill_colors, text,
-    tray_color,
+    RADIUS_MD, READER_MAX_WIDTH, avatar_colors, categorical_color, mail_view, soft_chip_colors,
+    text, tray_color,
 };
 
 gpui_kit::actions!(posto_reader, [ReaderPageDown, ReaderPageUp]);
@@ -754,11 +755,9 @@ impl ReaderView {
 
         v_flex()
             .flex_none()
-            .p(px(16.0))
+            .pt(px(16.0))
+            .pb(px(14.0))
             .px(px(20.0))
-            .bg(theme.secondary)
-            .border_b_1()
-            .border_color(theme.border)
             .child(
                 div()
                     .mb(px(12.0))
@@ -774,7 +773,7 @@ impl ReaderView {
                     .child(
                         div()
                             .flex_none()
-                            .size(px(40.0))
+                            .size(px(38.0))
                             .rounded_full()
                             .bg(avatar.bg)
                             .border_1()
@@ -824,28 +823,26 @@ impl ReaderView {
                                         .gap(px(4.0))
                                         .mt(px(6.0))
                                         .children(chips.into_iter().map(|chip| {
-                                            let pill = pill_colors(
+                                            let chip_colors = soft_chip_colors(
                                                 categorical_color(&chip, theme),
-                                                theme.secondary,
+                                                theme.background,
                                             );
 
                                             div()
                                                 .text_size(px(11.0))
                                                 .px(px(7.0))
                                                 .py(px(1.0))
-                                                .rounded(px(10.0))
-                                                .bg(pill.bg)
-                                                .border_1()
-                                                .border_color(pill.border)
-                                                .text_color(pill.fg)
+                                                .rounded(px(5.0))
+                                                .bg(chip_colors.bg)
+                                                .text_color(chip_colors.fg)
                                                 .child(text::text(chip))
                                         }))
                                         .when_some(
                                             badge,
                                             |this, (short_label, detail, tray_key)| {
-                                                let pill = pill_colors(
+                                                let chip_colors = soft_chip_colors(
                                                     tray_color(&tray_key, theme),
-                                                    theme.secondary,
+                                                    theme.background,
                                                 );
 
                                                 this.child(
@@ -856,11 +853,9 @@ impl ReaderView {
                                                         .font_medium()
                                                         .px(px(7.0))
                                                         .py(px(1.0))
-                                                        .rounded(px(10.0))
-                                                        .bg(pill.bg)
-                                                        .border_1()
-                                                        .border_color(pill.border)
-                                                        .text_color(pill.fg)
+                                                        .rounded(px(5.0))
+                                                        .bg(chip_colors.bg)
+                                                        .text_color(chip_colors.fg)
                                                         .tooltip(move |window, cx| {
                                                             Tooltip::new(detail.clone())
                                                                 .build(window, cx)
@@ -959,6 +954,7 @@ impl ReaderView {
 
     /// Renders the remote-content consent strip above the body.
     fn render_remote_bar(&self, domain: String, cx: &App) -> impl IntoElement {
+        let theme = cx.theme();
         let state_load = self.state.clone();
         let state_trust = self.state.clone();
         let trust_label = format!("Always from {domain}");
@@ -969,29 +965,38 @@ impl ReaderView {
             .flex_none()
             .items_center()
             .gap(px(8.0))
+            .mx(px(20.0))
+            .mb(px(10.0))
+            .px(px(10.0))
             .py(px(6.0))
-            .px(px(20.0))
-            .bg(cx.theme().secondary)
-            .border_b_1()
-            .border_color(cx.theme().border)
+            .rounded(px(RADIUS_MD))
+            .bg(mix_hsla(theme.foreground, 0.05, theme.background))
+            .child(
+                Icon::new(IconName::ShieldOff)
+                    .size(px(14.0))
+                    .text_color(theme.muted_foreground),
+            )
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(text::text("This message contains remote content.")),
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(text::text("Remote images blocked")),
             )
             .child(text::labelled(
                 Button::new("load-remote-content")
-                    .small()
-                    .label("Load Remote Content")
+                    .ghost()
+                    .xsmall()
+                    .label("Load once")
+                    .text_color(theme.primary)
                     .on_click(move |_, _, cx| {
                         state_load.update(cx, |s, cx| {
                             s.allow_remote = true;
                             cx.notify();
                         });
                     }),
-                "Load Remote Content",
+                "Load once",
             ))
             .when(!domain.is_empty(), |this| {
                 let domain_for_click = domain.clone();
@@ -999,8 +1004,10 @@ impl ReaderView {
 
                 this.child(text::labelled(
                     Button::new("trust-sender-domain")
-                        .small()
+                        .ghost()
+                        .xsmall()
                         .label(trust_label)
+                        .text_color(theme.primary)
                         .on_click(move |_, _, cx| {
                             state_trust.update(cx, |s, cx| s.trust_domain(&domain_for_click, cx));
                         }),
@@ -1417,12 +1424,10 @@ impl Render for ReaderView {
         let domain = email
             .from
             .first()
-            .map(|a| {
+            .and_then(|a| {
                 a.email
-                    .rsplit('@')
-                    .next()
-                    .unwrap_or_default()
-                    .to_lowercase()
+                    .rsplit_once('@')
+                    .map(|(_, d)| d.trim().to_lowercase())
             })
             .unwrap_or_default();
         let attachments = body
@@ -1443,6 +1448,11 @@ impl Render for ReaderView {
             .when(had_remote && !allow_remote && !reader_mode, |this| {
                 this.child(self.render_remote_bar(domain, cx))
             })
+            .child(div().flex_none().mx(px(20.0)).h(px(1.0)).bg(mix_hsla(
+                cx.theme().border,
+                0.55,
+                cx.theme().background,
+            )))
             .child(self.render_body(cx))
             .when(!attachments.is_empty(), |this| {
                 this.child(self.render_attachments(email.account_id, email.id, attachments, cx))

@@ -270,13 +270,15 @@ fn remote_bar_shows_only_when_remote_content_was_dropped(cx: &mut TestAppContext
         make_body(None, Some("<p>Local only</p>")),
     );
     settle_absence(cx, window);
-    assert!(!has_text(
-        cx,
-        window,
-        "This message contains remote content."
-    ));
+    assert!(!has_text(cx, window, "Remote images blocked"));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("remote-bar").is_none());
+    })
+    .unwrap();
 
-    // Body with a remote image shows the remote bar when allow_remote is false.
+    // Body with a remote image shows the remote bar when allow_remote is false,
+    // inset 20px on both left and right edges inside #reader, with trust-sender-domain.
     select_first_with_body(
         cx,
         window,
@@ -287,11 +289,46 @@ fn remote_bar_shows_only_when_remote_content_was_dropped(cx: &mut TestAppContext
             Some(r#"<p>Hi</p><img src="http://127.0.0.1:9/p.png">"#),
         ),
     );
-    assert!(has_text(
-        cx,
-        window,
-        "This message contains remote content."
-    ));
+    assert!(has_text(cx, window, "Remote images blocked"));
+    assert!(has_text(cx, window, "Load once"));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let reader_bounds = window.find("reader").bounds();
+        let bar_bounds = window.find("remote-bar").bounds();
+        let bar_w = bar_bounds.size.width.as_f32();
+        let bar_h = bar_bounds.size.height.as_f32();
+        assert!(
+            bar_w > 0.0 && bar_h > 0.0,
+            "remote-bar must have positive size: {bar_bounds:?}"
+        );
+        assert!(
+            bar_bounds.left() >= reader_bounds.left()
+                && bar_bounds.right() <= reader_bounds.right()
+                && bar_bounds.top() >= reader_bounds.top()
+                && bar_bounds.bottom() <= reader_bounds.bottom(),
+            "remote-bar {bar_bounds:?} must be contained within reader {reader_bounds:?}"
+        );
+        let left_inset = bar_bounds.origin.x.as_f32() - reader_bounds.origin.x.as_f32();
+        let right_inset = (reader_bounds.origin.x.as_f32() + reader_bounds.size.width.as_f32())
+            - (bar_bounds.origin.x.as_f32() + bar_bounds.size.width.as_f32());
+        assert!(
+            (left_inset - 20.0).abs() <= 2.0,
+            "remote-bar left inset expected 20.0px (±2.0px), got {left_inset:.2}px"
+        );
+        assert!(
+            (right_inset - 20.0).abs() <= 2.0,
+            "remote-bar right inset expected 20.0px (±2.0px), got {right_inset:.2}px"
+        );
+        assert!(
+            window.try_find("load-remote-content").is_some(),
+            "load-remote-content button must be mounted"
+        );
+        assert!(
+            window.try_find("trust-sender-domain").is_some(),
+            "trust-sender-domain button must be mounted when sender has a domain"
+        );
+    })
+    .unwrap();
 
     // In Reader Mode the remote bar is hidden.
     in_app(cx, &state, |s, cx| {
@@ -299,31 +336,83 @@ fn remote_bar_shows_only_when_remote_content_was_dropped(cx: &mut TestAppContext
         cx.notify();
     });
     settle_absence(cx, window);
-    assert!(!has_text(
-        cx,
-        window,
-        "This message contains remote content."
-    ));
+    assert!(!has_text(cx, window, "Remote images blocked"));
 
-    // Back out of Reader Mode: bar returns until Load Remote Content is clicked.
+    // Back out of Reader Mode: bar returns until Load once is clicked.
     in_app(cx, &state, |s, cx| {
         s.reader_mode = false;
         cx.notify();
     });
     cx.run_until_parked();
-    assert!(has_text(
-        cx,
-        window,
-        "This message contains remote content."
-    ));
+    assert!(has_text(cx, window, "Remote images blocked"));
 
-    click_button(cx, window, "Load Remote Content");
+    click_button(cx, window, "Load once");
     settle_absence(cx, window);
-    assert!(!has_text(
+    assert!(!has_text(cx, window, "Remote images blocked"));
+
+    // Sender with an empty domain shows #remote-bar and #load-remote-content,
+    // but omits #trust-sender-domain.
+    let store = cx.read(|cx| state.read(cx).backend.store.clone());
+    let inbox_id = cx.read(|cx| {
+        state
+            .read(cx)
+            .mailboxes
+            .iter()
+            .find(|m| m.role.as_deref() == Some("inbox"))
+            .map(|m| m.id.clone())
+            .unwrap()
+    });
+    store
+        .upsert_emails(&[EmailSummary {
+            account_id: "default".into(),
+            id: "no-domain-remote".into(),
+            thread_id: "t-no-domain".into(),
+            subject: "No domain sender".into(),
+            from: vec![Address {
+                name: Some("Local Daemon".into()),
+                email: String::new(),
+            }],
+            to: vec![Address {
+                name: None,
+                email: "me@example.com".into(),
+            }],
+            cc: Vec::new(),
+            received_at: "2026-12-09T12:00:00Z".into(),
+            preview: "No domain".into(),
+            size: 64,
+            has_attachment: false,
+            mailbox_ids: vec![inbox_id],
+            keywords: Vec::new(),
+        }])
+        .unwrap();
+    in_app(cx, &state, |s, cx| s.reload_list(cx).detach());
+    cx.run_until_parked();
+    select_first_with_body(
         cx,
         window,
-        "This message contains remote content."
-    ));
+        &state,
+        "default/no-domain-remote",
+        make_body(
+            None,
+            Some(r#"<p>Hi</p><img src="http://127.0.0.1:9/no-domain.png">"#),
+        ),
+    );
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("remote-bar").is_some(),
+            "remote-bar must still render when sender domain is empty"
+        );
+        assert!(
+            window.try_find("load-remote-content").is_some(),
+            "load-remote-content must still render when sender domain is empty"
+        );
+        assert!(
+            window.try_find("trust-sender-domain").is_none(),
+            "trust-sender-domain must be omitted when sender domain is empty"
+        );
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -339,11 +428,7 @@ fn a_replaced_body_recomputes_the_remote_bar(cx: &mut TestAppContext) {
 
     assert!(!cx.read(|cx| state.read(cx).allow_remote));
     settle_absence(cx, window);
-    assert!(!has_text(
-        cx,
-        window,
-        "This message contains remote content."
-    ));
+    assert!(!has_text(cx, window, "Remote images blocked"));
 
     // Replace the body under the same MsgRef with one containing a remote image.
     in_app(cx, &state, |s, cx| {
@@ -358,11 +443,7 @@ fn a_replaced_body_recomputes_the_remote_bar(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert!(!cx.read(|cx| state.read(cx).allow_remote));
-    assert!(has_text(
-        cx,
-        window,
-        "This message contains remote content."
-    ));
+    assert!(has_text(cx, window, "Remote images blocked"));
 
     // Replace back to a body without remote content.
     in_app(cx, &state, |s, cx| {
@@ -371,11 +452,7 @@ fn a_replaced_body_recomputes_the_remote_bar(cx: &mut TestAppContext) {
     });
     settle_absence(cx, window);
     assert!(!cx.read(|cx| state.read(cx).allow_remote));
-    assert!(!has_text(
-        cx,
-        window,
-        "This message contains remote content."
-    ));
+    assert!(!has_text(cx, window, "Remote images blocked"));
 }
 
 #[gpui_kit::test]
@@ -430,7 +507,7 @@ fn remote_images_load_only_after_consent(cx: &mut TestAppContext) {
         "remote image fetched before consent: {before:?}"
     );
 
-    click_button(cx, window, "Load Remote Content");
+    click_button(cx, window, "Load once");
 
     let deadline = Instant::now() + WAIT;
     let after = loop {

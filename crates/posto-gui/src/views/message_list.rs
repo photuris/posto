@@ -6,6 +6,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::{Arc, LazyLock};
 
 use chrono::NaiveDate;
 use gpui_kit::assets::IconName;
@@ -13,15 +14,15 @@ use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Selectable as _, Sizable as _, StyledExt as _, Theme as KitTheme,
+    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, Theme as KitTheme,
     VirtualListScrollHandle, h_flex, v_flex, v_virtual_list,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Pixels, Render, ScrollStrategy, SharedString, Size,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
-    px, size,
+    AnyElement, App, Context, ElementId, Entity, FontFeatures, Hsla, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement as _, Pixels, Render, Role, ScrollStrategy,
+    SharedString, Size, StatefulInteractiveElement as _, Styled as _, Subscription,
+    TestSupportExt as _, Window, div, px, size,
 };
 use posto_core::classify::Tray;
 use posto_core::shortcuts::Action;
@@ -33,9 +34,17 @@ use crate::selection::{Click, Selection};
 use crate::state::{Folder, row_key};
 use crate::theme::{ensure_contrast_on, mix_hsla};
 use crate::views::{
-    HEAD, RADIUS_MD, RADIUS_SM, SHEET_RADIUS, TRAY_GAP, avatar_colors, categorical_color,
-    pill_colors, sheet_border_color, sidebar, text, tray_color,
+    RADIUS_MD, RADIUS_SM, SHEET_RADIUS, TRAY_GAP, avatar_colors, categorical_color,
+    sheet_border_color, sidebar, soft_chip_colors, text, tray_color,
 };
+
+/// OpenType tabular-numerals font feature (`tnum = 1`) for aligned counts and timestamps.
+fn tabular_nums() -> FontFeatures {
+    static TNUM: LazyLock<Arc<Vec<(String, u32)>>> =
+        LazyLock::new(|| Arc::new(vec![("tnum".to_string(), 1)]));
+
+    FontFeatures(TNUM.clone())
+}
 
 /// Stepped-down subject ink for read rows, clamped to at least 4.5:1 WCAG AA
 /// contrast against the normal, hover, and active row surfaces.
@@ -51,6 +60,8 @@ pub(crate) fn read_subject_color(theme: &KitTheme) -> Hsla {
     )
 }
 
+/// Height of a chronological date section eyebrow in the virtualised list (px).
+const DATE_HEADER_HEIGHT: f32 = 28.0;
 /// Base height of a row with sender + subject only (px), excluding the vertical gutter.
 const ROW_BASE_HEIGHT: f32 = 60.0;
 /// Additional height allocated when a row has a non-empty preview (px).
@@ -109,27 +120,44 @@ struct PreparedRow {
     row_height: f32,
 }
 
+/// One virtualised item in [`MessageListView`]: either a chronological date
+/// section eyebrow or a precomputed email row.
+#[allow(clippy::large_enum_variant)]
+enum PreparedItem {
+    /// Chronological date section eyebrow (`TODAY`, `YESTERDAY`, `THIS WEEK`, `OLDER`).
+    DateHeader {
+        /// Stable element id key (`"Today"`, `"Yesterday"`, `"This week"`, `"Older"`).
+        key: SharedString,
+        /// Uppercase display label.
+        label: SharedString,
+        /// Number of contiguous rows in this bucket.
+        count: usize,
+    },
+    /// Email row entry.
+    Row(PreparedRow),
+}
+
 /// Virtualised message-list pane entity owned by [`crate::app::Shell`].
 pub struct MessageListView {
     /// Central application state.
     state: Entity<AppState>,
     /// Scroll handle shared by `v_virtual_list` and its vertical scrollbar.
     scroll_handle: VirtualListScrollHandle,
-    /// `(list_rev, local_date)` for which the cached rows and sizes were built.
+    /// `(list_rev, local_date)` for which the cached items and sizes were built.
     cache_key: Option<(u64, NaiveDate)>,
     /// Precomputed `(account_id, mailbox_id) -> name` lookup map.
     mailbox_names: HashMap<(String, String), String>,
-    /// Precomputed row data in list order.
-    rows: Vec<PreparedRow>,
+    /// Precomputed date headers and email rows in virtualised list order.
+    items: Vec<PreparedItem>,
     /// Authoritative per-item sizes passed to `v_virtual_list`.
     item_sizes: Rc<Vec<Size<Pixels>>>,
     /// Header title for the current folder or search.
     title: SharedString,
     /// Header count line for the current folder or search.
     counts: SharedString,
-    /// Empty-state message when `rows` is empty.
+    /// Empty-state message when `items` is empty.
     empty_label: &'static str,
-    /// Whether a trailing "Load more" item is appended after `rows`.
+    /// Whether a trailing "Load more" item is appended after `items`.
     has_more: bool,
     /// Test-only counter of row elements constructed by [`Self::build_row`].
     #[cfg(test)]
@@ -148,7 +176,7 @@ impl MessageListView {
             scroll_handle: VirtualListScrollHandle::new(),
             cache_key: None,
             mailbox_names: HashMap::new(),
-            rows: Vec::new(),
+            items: Vec::new(),
             item_sizes: Rc::new(Vec::new()),
             title: SharedString::from("Posto"),
             counts: SharedString::default(),
@@ -178,13 +206,28 @@ impl MessageListView {
         &self.scroll_handle
     }
 
-    /// Rebuilds the cached mailbox name map, header strings, prepared rows, and
+    /// Returns the index of the email row with `key` inside `self.items`,
+    /// accounting for any preceding [`PreparedItem::DateHeader`] entries.
+    fn item_index_for_key(&self, key: &str) -> Option<usize> {
+        self.items
+            .iter()
+            .position(|item| matches!(item, PreparedItem::Row(r) if r.key.as_ref() == key))
+    }
+
+    /// Returns the exact virtual item index for row `key` inside `self.items`.
+    #[cfg(test)]
+    pub fn prepared_item_index(&self, key: &str) -> Option<usize> {
+        self.item_index_for_key(key)
+    }
+
+    /// Rebuilds the cached mailbox name map, header strings, prepared items, and
     /// `item_sizes` from `AppState`.
     fn rebuild_cache(&mut self, list_rev: u64, today: NaiveDate, cx: &App) {
         let s = self.state.read(cx);
         let now = chrono::Utc::now();
         let current = &s.selected_mailbox;
         let searching = !s.search_query.trim().is_empty();
+        let account_scope = s.account_scope.as_deref();
 
         self.mailbox_names.clear();
         self.mailbox_names.reserve(s.mailboxes.len());
@@ -220,37 +263,78 @@ impl MessageListView {
             .accounts_enabled()
             .map(|a| (a.id.as_str(), a.display_name()))
             .collect();
-        // Rows of several accounts say which account they belong to.
+        // Rows spanning multiple accounts show quiet attribution only when unscoped.
         let tag_accounts = account_names.len() > 1
-            && (group.is_some() || searching || *current == Some(Folder::Triage));
+            && account_scope.is_none()
+            && (group.is_some()
+                || searching
+                || *current == Some(Folder::Triage)
+                || *current == Some(Folder::Unsure));
         // Sent and drafts are about who the mail went to.
         let folder_role = mailbox
             .and_then(|m| m.role.as_deref())
             .or(group.as_ref().and_then(|g| g.role.as_deref()));
         let show_recipient = matches!(folder_role, Some("sent" | "drafts"));
 
-        let (title, counts) = match (mailbox, searching) {
-            (_, true) => ("Search".to_string(), format!("{} results", s.emails.len())),
-            (None, _) => match current {
-                Some(Folder::Triage) => {
-                    ("Triage".to_string(), format!("{} to deal with", s.triage))
+        let (title, counts) = if searching {
+            let subtitle = match account_scope {
+                Some(acc_id) => {
+                    let acc_name = account_names.get(acc_id).copied().unwrap_or(acc_id);
+                    format!("{} results in {acc_name}", s.emails.len())
                 }
+                None => format!("{} results", s.emails.len()),
+            };
+            ("Search".to_string(), subtitle)
+        } else {
+            match current {
+                Some(Folder::Triage) => (
+                    "Triage".to_string(),
+                    format!("{} to deal with", s.triage_count_for_scope()),
+                ),
                 Some(Folder::Unsure) => (
                     "Unsure".to_string(),
-                    format!("{} messages to review", s.emails.len()),
+                    format!("{} messages to review", s.unsure_count_for_scope()),
                 ),
-                _ => match &group {
-                    Some(g) => (
-                        g.name.clone(),
-                        format!("{} messages, {} unread", g.total, g.unread),
+                Some(Folder::Merged { key }) => match &group {
+                    Some(g) => match account_scope {
+                        None => {
+                            let title = if key == "role:inbox" {
+                                "All Inboxes".to_string()
+                            } else {
+                                g.name.clone()
+                            };
+                            (title, format!("{} messages · {} unread", g.total, g.unread))
+                        }
+                        Some(acc_id) => {
+                            let (total, unread) = g
+                                .members
+                                .iter()
+                                .filter(|(acc, _)| acc == acc_id)
+                                .filter_map(|(acc, id)| {
+                                    s.mailboxes
+                                        .iter()
+                                        .find(|m| m.account_id == *acc && m.id == *id)
+                                })
+                                .fold((0i64, 0i64), |(tot, unr), m| {
+                                    (tot + m.total, unr + m.unread)
+                                });
+                            (
+                                g.name.clone(),
+                                format!("{total} messages · {unread} unread"),
+                            )
+                        }
+                    },
+                    None => ("Posto".to_string(), String::new()),
+                },
+                Some(Folder::Mailbox { .. }) => match mailbox {
+                    Some(m) => (
+                        m.name.clone(),
+                        format!("{} messages · {} unread", m.total, m.unread),
                     ),
                     None => ("Posto".to_string(), String::new()),
                 },
-            },
-            (Some(m), _) => (
-                m.name.clone(),
-                format!("{} messages, {} unread", m.total, m.unread),
-            ),
+                None => ("Posto".to_string(), String::new()),
+            }
         };
 
         self.title = SharedString::from(title);
@@ -268,10 +352,7 @@ impl MessageListView {
             .map(|((a, id), name)| ((a.as_str(), id.as_str()), name.as_str()))
             .collect();
 
-        let mut rows = Vec::with_capacity(s.emails.len());
-        let mut sizes = Vec::with_capacity(s.emails.len() + usize::from(self.has_more));
-
-        for e in &s.emails {
+        let prepare_row = |e: &posto_core::store::EmailSummary| -> PreparedRow {
             let key = row_key(e);
             let people = if show_recipient { &e.to } else { &e.from };
             let person = people.first();
@@ -324,7 +405,7 @@ impl MessageListView {
                         .filter(|n| {
                             !chips
                                 .iter()
-                                .any(|c| c.label.as_ref().eq_ignore_ascii_case(n))
+                                .any(|c| !c.is_account && c.label.as_ref().eq_ignore_ascii_case(n))
                                 && mailbox.is_none_or(|m| !m.name.eq_ignore_ascii_case(n))
                                 && group.as_ref().is_none_or(|g| {
                                     // Grouping trims and lower-cases names; so does this.
@@ -349,8 +430,7 @@ impl MessageListView {
             let date_text = SharedString::from(format::short_date(&e.received_at, now));
             let initials = SharedString::from(format::initials(name));
 
-            sizes.push(size(px(0.0), px(row_height)));
-            rows.push(PreparedRow {
+            PreparedRow {
                 key: SharedString::from(key),
                 group_name,
                 name: SharedString::from(name),
@@ -367,14 +447,66 @@ impl MessageListView {
                 tray_label: tray_label_opt,
                 unsure_chip,
                 row_height,
-            });
+            }
+        };
+
+        // Search is always newest-first even when `selected_mailbox == Some(Folder::Triage)`,
+        // so only non-search Triage (oldest-first) omits chronological date headers.
+        let show_date_headers = searching || *current != Some(Folder::Triage);
+        let extra_headers = if show_date_headers { 4 } else { 0 };
+        let mut items = Vec::with_capacity(s.emails.len() + extra_headers);
+        let mut sizes =
+            Vec::with_capacity(s.emails.len() + extra_headers + usize::from(self.has_more));
+
+        if show_date_headers {
+            let mut seen_buckets: HashMap<format::DateBucket, usize> = HashMap::new();
+            let mut idx = 0;
+
+            while idx < s.emails.len() {
+                let bucket = format::date_bucket(&s.emails[idx].received_at, now);
+                let start = idx;
+
+                while idx < s.emails.len()
+                    && format::date_bucket(&s.emails[idx].received_at, now) == bucket
+                {
+                    idx += 1;
+                }
+
+                let count = idx - start;
+                let occ = seen_buckets.entry(bucket).or_insert(0);
+                let header_key = if *occ == 0 {
+                    SharedString::from(bucket.label())
+                } else {
+                    SharedString::from(format!("{}-{}", bucket.label(), *occ))
+                };
+                *occ += 1;
+
+                sizes.push(size(px(0.0), px(DATE_HEADER_HEIGHT)));
+                items.push(PreparedItem::DateHeader {
+                    key: header_key,
+                    label: SharedString::from(bucket.label().to_uppercase()),
+                    count,
+                });
+
+                for e in &s.emails[start..idx] {
+                    let row = prepare_row(e);
+                    sizes.push(size(px(0.0), px(row.row_height)));
+                    items.push(PreparedItem::Row(row));
+                }
+            }
+        } else {
+            for e in &s.emails {
+                let row = prepare_row(e);
+                sizes.push(size(px(0.0), px(row.row_height)));
+                items.push(PreparedItem::Row(row));
+            }
         }
 
         if self.has_more {
             sizes.push(size(px(0.0), px(LOAD_MORE_HEIGHT)));
         }
 
-        self.rows = rows;
+        self.items = items;
         self.item_sizes = Rc::new(sizes);
         self.cache_key = Some((list_rev, today));
     }
@@ -384,16 +516,52 @@ impl MessageListView {
         let selection = self.state.read(cx).selection.clone();
 
         range
-            .filter_map(|ix| {
-                if let Some(row) = self.rows.get(ix) {
-                    Some(self.build_row(row, &selection, cx))
-                } else if self.has_more && ix == self.rows.len() {
-                    Some(self.build_load_more(cx))
-                } else {
-                    None
+            .filter_map(|ix| match self.items.get(ix) {
+                Some(PreparedItem::DateHeader { key, label, count }) => {
+                    Some(self.build_date_header(key, label, *count, cx))
                 }
+                Some(PreparedItem::Row(row)) => Some(self.build_row(row, &selection, cx)),
+                None if self.has_more && ix == self.items.len() => Some(self.build_load_more(cx)),
+                None => None,
             })
             .collect()
+    }
+
+    /// Builds one chronological date section eyebrow row (`TODAY`, `YESTERDAY`, …).
+    fn build_date_header(
+        &self,
+        key: &SharedString,
+        label: &SharedString,
+        count: usize,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = cx.theme();
+
+        h_flex()
+            .id((ElementId::from("date-header"), key.clone()))
+            .test_support()
+            .w_full()
+            .h(px(DATE_HEADER_HEIGHT))
+            .px(px(12.0))
+            .pt(px(6.0))
+            .items_center()
+            .justify_between()
+            .overflow_hidden()
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_semibold()
+                    .text_color(theme.muted_foreground)
+                    .child(text::text(label.clone())),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_features(tabular_nums())
+                    .text_color(theme.muted_foreground)
+                    .child(text::text(count.to_string())),
+            )
+            .into_any_element()
     }
 
     /// Builds one email row element inside its fixed-height gutter wrapper.
@@ -428,8 +596,11 @@ impl MessageListView {
             f64::from(theme.list_hover.a),
             theme.background,
         );
+        let unread_surface = mix_hsla(theme.primary, 0.04, theme.background);
         let row_surface = if is_active {
             active_surface
+        } else if row.is_unread {
+            unread_surface
         } else {
             theme.background
         };
@@ -443,7 +614,7 @@ impl MessageListView {
         } else {
             read_subject_color(theme)
         };
-        let divider_color = mix_hsla(theme.border, 0.5, theme.background);
+        let divider_color = mix_hsla(theme.border, 0.45, theme.background);
         let avatar = avatar_colors(row.avatar_seed.as_ref(), theme);
         let read_icon = if row.is_unread {
             IconName::MailOpen
@@ -468,20 +639,10 @@ impl MessageListView {
             .items_center()
             .line_height(px(18.0))
             .gap(px(6.0))
-            .when(row.is_unread, |this| {
-                this.child(
-                    div()
-                        .id((ElementId::from("row-unread"), key_shared.clone()))
-                        .aria_label("Unread")
-                        .tooltip(|window, cx| Tooltip::new("Unread").build(window, cx))
-                        .flex_none()
-                        .size(px(6.0))
-                        .rounded_full()
-                        .bg(theme.primary),
-                )
-            })
             .child(
                 div()
+                    .id((ElementId::from("row-sender"), key_shared.clone()))
+                    .test_support()
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
@@ -530,6 +691,7 @@ impl MessageListView {
                     .min_w(px(42.0))
                     .text_right()
                     .text_xs()
+                    .font_features(tabular_nums())
                     .text_color(theme.muted_foreground)
                     .group_hover(group_name.clone(), |style| style.invisible())
                     .child(text::text(row.date_text.clone())),
@@ -644,6 +806,9 @@ impl MessageListView {
             .id((ElementId::from("row"), key_shared.clone()))
             .test_support()
             .relative()
+            .flex_1()
+            .min_h_0()
+            .mb(px(1.0))
             .group(group_name)
             .w_full()
             .items_start()
@@ -655,7 +820,8 @@ impl MessageListView {
             .cursor_pointer()
             .when(is_active, |this| this.bg(theme.list_active))
             .when(!is_active, |this| {
-                this.hover(|style| style.bg(theme.list_hover))
+                this.when(row.is_unread, |t| t.bg(unread_surface))
+                    .hover(|style| style.bg(theme.list_hover))
             })
             .when(is_focused, |this| {
                 this.child(
@@ -700,19 +866,41 @@ impl MessageListView {
             })
             .child(
                 div()
+                    .relative()
                     .flex_none()
-                    .size(px(36.0))
-                    .rounded_full()
-                    .bg(avatar.bg)
-                    .border_1()
-                    .border_color(avatar.border)
-                    .text_color(avatar.fg)
-                    .text_xs()
-                    .font_semibold()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(text::text(row.initials.clone())),
+                    .size(px(32.0))
+                    .child(
+                        div()
+                            .size(px(32.0))
+                            .rounded_full()
+                            .bg(avatar.bg)
+                            .border_1()
+                            .border_color(avatar.border)
+                            .text_color(avatar.fg)
+                            .text_xs()
+                            .font_semibold()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(text::text(row.initials.clone())),
+                    )
+                    .when(row.is_unread, |this| {
+                        this.child(
+                            div()
+                                .id((ElementId::from("row-unread"), key_shared.clone()))
+                                .test_support()
+                                .aria_label("Unread")
+                                .tooltip(|window, cx| Tooltip::new("Unread").build(window, cx))
+                                .absolute()
+                                .top(px(-1.0))
+                                .left(px(-2.0))
+                                .size(px(8.0))
+                                .rounded_full()
+                                .bg(theme.primary)
+                                .border_2()
+                                .border_color(row_surface),
+                        )
+                    }),
             )
             .child(
                 v_flex()
@@ -747,41 +935,50 @@ impl MessageListView {
                                 .overflow_hidden()
                                 .h(px(20.0))
                                 .items_center()
-                                .gap(px(4.0))
+                                .gap(px(6.0))
                                 .mt(px(4.0))
                                 .children(row.chips.iter().map(|chip| {
                                     let accent = categorical_color(chip.color_seed.as_ref(), theme);
-                                    let pill = pill_colors(accent, row_surface);
 
-                                    h_flex()
-                                        .flex_none()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .whitespace_nowrap()
-                                        .text_size(px(11.0))
-                                        .px(px(6.0))
-                                        .rounded(px(10.0))
-                                        .bg(pill.bg)
-                                        .border_1()
-                                        .border_color(pill.border)
-                                        .text_color(pill.fg)
-                                        .when(chip.is_account, |el| {
-                                            el.child(
+                                    if chip.is_account {
+                                        h_flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .whitespace_nowrap()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.muted_foreground)
+                                            .child(
                                                 div()
                                                     .flex_none()
                                                     .size(px(5.0))
                                                     .rounded_full()
                                                     .bg(accent),
                                             )
-                                        })
-                                        .child(text::text(chip.label.clone()))
+                                            .child(text::text(chip.label.clone()))
+                                    } else {
+                                        let chip_colors = soft_chip_colors(accent, row_surface);
+
+                                        h_flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .whitespace_nowrap()
+                                            .text_size(px(11.0))
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(5.0))
+                                            .bg(chip_colors.bg)
+                                            .text_color(chip_colors.fg)
+                                            .child(text::text(chip.label.clone()))
+                                    }
                                 }))
                                 .when_some(row.tray_label.clone(), |this, tray_name| {
                                     let accent = row.tray_key.as_deref().map_or_else(
                                         || theme.muted_foreground,
                                         |k| tray_color(k, theme),
                                     );
-                                    let pill = pill_colors(accent, row_surface);
+                                    let chip_colors = soft_chip_colors(accent, row_surface);
 
                                     this.child(
                                         div()
@@ -794,17 +991,16 @@ impl MessageListView {
                                             .whitespace_nowrap()
                                             .text_size(px(11.0))
                                             .px(px(6.0))
-                                            .rounded(px(10.0))
-                                            .bg(pill.bg)
-                                            .border_1()
-                                            .border_color(pill.border)
-                                            .text_color(pill.fg)
+                                            .py(px(1.0))
+                                            .rounded(px(5.0))
+                                            .bg(chip_colors.bg)
+                                            .text_color(chip_colors.fg)
                                             .child(text::text(tray_name)),
                                     )
                                 })
                                 .when(row.unsure_chip, |this| {
-                                    let pill =
-                                        pill_colors(tray_color("unsure", theme), row_surface);
+                                    let chip_colors =
+                                        soft_chip_colors(tray_color("unsure", theme), row_surface);
 
                                     this.child(
                                         div()
@@ -819,11 +1015,10 @@ impl MessageListView {
                                             .text_size(px(11.0))
                                             .font_medium()
                                             .px(px(6.0))
-                                            .rounded(px(10.0))
-                                            .bg(pill.bg)
-                                            .border_1()
-                                            .border_color(pill.border)
-                                            .text_color(pill.fg)
+                                            .py(px(1.0))
+                                            .rounded(px(5.0))
+                                            .bg(chip_colors.bg)
+                                            .text_color(chip_colors.fg)
                                             .child(text::text("Unsure")),
                                     )
                                 }),
@@ -831,14 +1026,21 @@ impl MessageListView {
                     }),
             );
 
-        div()
+        v_flex()
             .w_full()
             .h(px(row.row_height))
-            .pb(px(ROW_GUTTER))
-            .border_b_1()
-            .border_color(divider_color)
             .overflow_hidden()
             .child(row_el)
+            .child(
+                div()
+                    .id((ElementId::from("row-divider"), key_shared.clone()))
+                    .test_support()
+                    .flex_none()
+                    .ml(px(54.0))
+                    .mr(px(10.0))
+                    .h(px(1.0))
+                    .bg(divider_color),
+            )
             .into_any_element()
     }
 
@@ -877,7 +1079,7 @@ impl Render for MessageListView {
             picked,
             sidebar_open,
             enabled_account_count,
-            unread_only,
+            list_filter,
             is_triage_empty,
             empty_hints,
         ) = {
@@ -897,7 +1099,7 @@ impl Render for MessageListView {
                 s.selection.len(),
                 s.sidebar_open,
                 s.backend.cfg.accounts_enabled().count(),
-                s.list_filter == ListFilter::Unread,
+                s.list_filter,
                 is_triage,
                 hints,
             )
@@ -913,21 +1115,25 @@ impl Render for MessageListView {
         let scroll_request = self.state.update(cx, |s, _| s.scroll_request.take());
 
         if let Some(target_key) = scroll_request
-            && let Some(ix) = self.rows.iter().position(|r| r.key.as_ref() == target_key)
+            && let Some(ix) = self.item_index_for_key(&target_key)
         {
             self.scroll_handle
                 .scroll_to_item(ix, ScrollStrategy::Nearest);
         }
 
+        let theme = cx.theme();
+        let soft_divider = mix_hsla(theme.border, 0.55, theme.background);
+        let track_bg = mix_hsla(theme.foreground, 0.05, theme.background);
+        let active_border = sheet_border_color(theme);
+
         let head = h_flex()
             .flex_none()
-            .h(px(HEAD))
+            .pt(px(10.0))
+            .pb(px(8.0))
             .pr(px(12.0))
             .pl(px(if show_local_toggle { 8.0 } else { 12.0 }))
             .gap(px(10.0))
             .items_center()
-            .border_b_1()
-            .border_color(cx.theme().border)
             .when(show_local_toggle, |this| {
                 this.child(sidebar::sidebar_open_button(self.state.clone()))
             })
@@ -935,42 +1141,103 @@ impl Render for MessageListView {
                 v_flex()
                     .min_w_0()
                     .flex_1()
-                    .child(div().font_semibold().child(text::text(self.title.clone())))
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_semibold()
+                            .text_color(theme.foreground)
+                            .child(text::text(self.title.clone())),
+                    )
                     .child(
                         h_flex()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
+                            .text_size(px(12.0))
+                            .font_features(tabular_nums())
+                            .text_color(theme.muted_foreground)
                             .child(text::text(self.counts.clone()))
                             .when(picked > 1, |this| {
                                 this.child(
                                     div()
                                         .font_semibold()
-                                        .text_color(cx.theme().primary)
+                                        .text_color(theme.primary)
                                         .child(text::text(format!(" · {picked} selected"))),
                                 )
                             }),
                     ),
-            )
-            .child(text::labelled(
-                Button::new("filter-unread")
-                    .ghost()
-                    .xsmall()
-                    .selected(unread_only)
-                    .label("Unread")
-                    .tooltip("Show unread messages only")
-                    .when(unread_only, |btn| {
-                        btn.text_color(cx.theme().primary).font_semibold()
-                    })
-                    .on_click({
-                        let state = self.state.clone();
-                        move |_, _, cx| {
-                            state.update(cx, |s, cx| s.toggle_unread_only(cx));
-                        }
-                    }),
-                "Unread",
-            ));
+            );
 
-        let body = if self.rows.is_empty() {
+        let filter_segment = |id: &'static str, label: &'static str, target: ListFilter| {
+            let is_active = list_filter == target;
+            let state = self.state.clone();
+            let active_bg = theme.background;
+            let fg = theme.foreground;
+            let muted_fg = theme.muted_foreground;
+            let transparent = theme.transparent;
+
+            h_flex()
+                .id(id)
+                .test_support()
+                .role(Role::Tab)
+                .aria_label(label)
+                .aria_selected(is_active)
+                .flex_1()
+                .min_w_0()
+                .h(px(24.0))
+                .px(px(6.0))
+                .items_center()
+                .justify_center()
+                .rounded(px(RADIUS_SM))
+                .text_xs()
+                .cursor_pointer()
+                .when(is_active, |seg| {
+                    seg.bg(active_bg)
+                        .border_1()
+                        .border_color(active_border)
+                        .font_semibold()
+                        .text_color(fg)
+                })
+                .when(!is_active, |seg| {
+                    seg.bg(transparent)
+                        .border_1()
+                        .border_color(transparent)
+                        .text_color(muted_fg)
+                        .hover(move |s| s.text_color(fg))
+                })
+                .on_click(move |_, _, cx| {
+                    state.update(cx, |s, cx| s.set_list_filter(target, cx));
+                })
+                .child(text::text(label))
+        };
+
+        let filter_bar = div()
+            .flex_none()
+            .px(px(10.0))
+            .pb(px(8.0))
+            .border_b_1()
+            .border_color(soft_divider)
+            .child(
+                h_flex()
+                    .id("filter-bar")
+                    .test_support()
+                    .w_full()
+                    .bg(track_bg)
+                    .rounded(px(RADIUS_MD))
+                    .p(px(2.0))
+                    .gap(px(2.0))
+                    .child(filter_segment("filter-all", "All", ListFilter::All))
+                    .child(filter_segment(
+                        "filter-unread",
+                        "Unread",
+                        ListFilter::Unread,
+                    ))
+                    .child(filter_segment(
+                        "filter-flagged",
+                        "Flagged",
+                        ListFilter::Flagged,
+                    )),
+            );
+
+        let body = if self.items.is_empty() {
             let theme = cx.theme();
             let (empty_icon, icon_color) = if is_triage_empty {
                 (IconName::CircleCheck, theme.success)
@@ -1059,6 +1326,7 @@ impl Render for MessageListView {
                     .border_color(sheet_border_color(cx.theme()))
                     .text_color(cx.theme().foreground)
                     .child(head)
+                    .child(filter_bar)
                     .child(
                         div()
                             .relative()

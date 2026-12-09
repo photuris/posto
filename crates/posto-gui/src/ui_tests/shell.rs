@@ -848,10 +848,10 @@ fn unread_filter_past_first_page_focused_search_and_sync_indicator(cx: &mut Test
 
     let (window, state) = setup(ui, cx);
 
-    let click_filter_unread = |cx: &mut TestAppContext| {
+    let click_filter = |cx: &mut TestAppContext, id: &'static str| {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            let center = window.find("filter-unread").bounds().center();
+            let center = window.find(id).bounds().center();
             window.pointer_down(center, MouseButton::Left, cx);
             window.pointer_up(center, MouseButton::Left, cx);
             window.render_frame(cx);
@@ -887,10 +887,10 @@ fn unread_filter_past_first_page_focused_search_and_sync_indicator(cx: &mut Test
         !before.contains(&"in-unread".to_string()),
         "unfiltered Inbox first page must omit older unread email"
     );
-    click_filter_unread(cx);
+    click_filter(cx, "filter-unread");
     assert_eq!(cx.read(|cx| state.read(cx).list_filter), ListFilter::Unread);
     assert_eq!(listed_ids(cx), vec!["in-unread".to_string()]);
-    click_filter_unread(cx);
+    click_filter(cx, "filter-all");
     assert_eq!(cx.read(|cx| state.read(cx).list_filter), ListFilter::All);
     assert_eq!(listed_ids(cx).len(), PAGE as usize);
 
@@ -906,9 +906,9 @@ fn unread_filter_past_first_page_focused_search_and_sync_indicator(cx: &mut Test
         !before.contains(&"sr-unread".to_string()),
         "unfiltered Search first page must omit older unread email"
     );
-    click_filter_unread(cx);
+    click_filter(cx, "filter-unread");
     assert_eq!(listed_ids(cx), vec!["sr-unread".to_string()]);
-    click_filter_unread(cx);
+    click_filter(cx, "filter-all");
     assert_eq!(listed_ids(cx).len(), PAGE as usize);
 
     // 2-account Unsure (newest-first)
@@ -923,9 +923,9 @@ fn unread_filter_past_first_page_focused_search_and_sync_indicator(cx: &mut Test
         !before.contains(&"un-unread".to_string()),
         "unfiltered 2-account Unsure first page must omit older unread email"
     );
-    click_filter_unread(cx);
+    click_filter(cx, "filter-unread");
     assert_eq!(listed_ids(cx), vec!["un-unread".to_string()]);
-    click_filter_unread(cx);
+    click_filter(cx, "filter-all");
     assert_eq!(listed_ids(cx).len(), PAGE as usize);
 
     // Triage (oldest-first!)
@@ -939,7 +939,7 @@ fn unread_filter_past_first_page_focused_search_and_sync_indicator(cx: &mut Test
         !before.contains(&"tr-unread".to_string()),
         "unfiltered Triage first page (oldest-first) must omit newer unread email"
     );
-    click_filter_unread(cx);
+    click_filter(cx, "filter-unread");
     assert_eq!(listed_ids(cx), vec!["tr-unread".to_string()]);
 
     // Switching folder via select_mailbox resets list_filter back to All.
@@ -3098,4 +3098,889 @@ fn account_scope_strip_and_sidebar_disclosure_chevron(cx: &mut TestAppContext) {
     })
     .unwrap();
     assert!(cx.read(|cx| state2.read(cx).expanded.contains("role:inbox")));
+}
+
+#[gpui_kit::test]
+fn segmented_filter_bar_date_headers_and_aligned_unread_rows(cx: &mut TestAppContext) {
+    use chrono::{Duration as ChronoDuration, Local, TimeZone as _};
+
+    let today_date = Local::now().date_naive();
+    let local_ts = |days_ago: i64, hour: u32, minute: u32, sec: u32| {
+        let d = today_date - ChronoDuration::days(days_ago);
+        let naive = d.and_hms_opt(hour, minute, sec).unwrap();
+        Local
+            .from_local_datetime(&naive)
+            .earliest()
+            .unwrap()
+            .to_rfc3339()
+    };
+
+    let make_email = |account: &str,
+                      id: &str,
+                      received_at: String,
+                      sender: &str,
+                      subject: &str,
+                      mb: &str,
+                      kw: &[&str]| EmailSummary {
+        account_id: account.into(),
+        id: id.into(),
+        thread_id: format!("t-{id}"),
+        subject: subject.into(),
+        from: vec![Address {
+            name: Some(sender.into()),
+            email: format!("{}@example.com", id),
+        }],
+        to: vec![Address {
+            name: None,
+            email: "me@example.com".into(),
+        }],
+        cc: Vec::new(),
+        received_at,
+        preview: format!("Preview for {id}"),
+        size: 128,
+        has_attachment: false,
+        mailbox_ids: vec![mb.into()],
+        keywords: kw.iter().map(|s| (*s).to_string()).collect(),
+    };
+
+    // ── Part 1: Single-account filter matrix, date headers, alignment, Triage vs Search,
+    //            edge cases (0 rows, 1 row), overflowing scroll, and has_more pagination ──
+    let mut cfg = Config::default();
+    cfg.sync.refresh_minutes = 0;
+
+    let mut ui = backend_with(cfg);
+    ui.ui_test = true;
+    ui.store
+        .upsert_mailboxes(&[
+            Mailbox {
+                account_id: "default".into(),
+                id: "mb-inbox".into(),
+                name: "Inbox".into(),
+                role: Some("inbox".into()),
+                parent_id: None,
+                sort_order: 0,
+                total: 5,
+                unread: 2,
+            },
+            Mailbox {
+                account_id: "default".into(),
+                id: "mb-empty".into(),
+                name: "Archive".into(),
+                role: Some("archive".into()),
+                parent_id: None,
+                sort_order: 1,
+                total: 0,
+                unread: 0,
+            },
+            Mailbox {
+                account_id: "default".into(),
+                id: "mb-one".into(),
+                name: "Single".into(),
+                role: None,
+                parent_id: None,
+                sort_order: 2,
+                total: 1,
+                unread: 0,
+            },
+            Mailbox {
+                account_id: "default".into(),
+                id: "mb-overflow".into(),
+                name: "Overflow".into(),
+                role: None,
+                parent_id: None,
+                sort_order: 3,
+                total: i64::from(PAGE + 5),
+                unread: 0,
+            },
+        ])
+        .unwrap();
+
+    let mut emails = vec![
+        // 5-row non-overlapping Inbox fixture across all 4 date buckets:
+        make_email(
+            "default",
+            "m-today-uf",
+            local_ts(0, 12, 20, 0),
+            "Alice Alpha",
+            "MatchToken today unread flagged",
+            "mb-inbox",
+            &["$flagged"],
+        ),
+        make_email(
+            "default",
+            "m-today-u",
+            local_ts(0, 12, 10, 0),
+            "Bob Beta",
+            "Today unread only",
+            "mb-inbox",
+            &[],
+        ),
+        make_email(
+            "default",
+            "m-yest-r",
+            local_ts(1, 12, 0, 0),
+            "Carol Gamma",
+            "Yesterday read only",
+            "mb-inbox",
+            &["$seen"],
+        ),
+        make_email(
+            "default",
+            "m-week-r",
+            local_ts(3, 12, 0, 0),
+            "Dave Delta",
+            "This week read only",
+            "mb-inbox",
+            &["$seen"],
+        ),
+        make_email(
+            "default",
+            "m-old-f",
+            local_ts(14, 12, 0, 0),
+            "Eve Epsilon",
+            "MatchToken older read flagged",
+            "mb-inbox",
+            &["$seen", "$flagged"],
+        ),
+        // 1-row folder fixture:
+        make_email(
+            "default",
+            "m-single-1",
+            local_ts(1, 11, 0, 0),
+            "Solo Sender",
+            "Only message",
+            "mb-one",
+            &["$seen"],
+        ),
+    ];
+
+    // Overflowing folder spanning all 4 buckets with PAGE + 5 (205) messages so
+    // scroll_to_row must offset past all 4 date headers and Load more sits at items.len().
+    for i in 0..8u32 {
+        emails.push(make_email(
+            "default",
+            &format!("ov-today-{i:02}"),
+            local_ts(0, 11, 50 - i, 0),
+            "Today Sender",
+            &format!("Overflow today {i}"),
+            "mb-overflow",
+            &["$seen"],
+        ));
+    }
+    for i in 0..8u32 {
+        emails.push(make_email(
+            "default",
+            &format!("ov-yest-{i:02}"),
+            local_ts(1, 11, 50 - i, 0),
+            "Yesterday Sender",
+            &format!("Overflow yesterday {i}"),
+            "mb-overflow",
+            &["$seen"],
+        ));
+    }
+    for i in 0..8u32 {
+        emails.push(make_email(
+            "default",
+            &format!("ov-week-{i:02}"),
+            local_ts(3, 11, 50 - i, 0),
+            "Week Sender",
+            &format!("Overflow week {i}"),
+            "mb-overflow",
+            &["$seen"],
+        ));
+    }
+    for i in 0..(PAGE + 5 - 24) {
+        let days = 10 + i64::from(i / 60);
+        let minute = 59 - (i % 60);
+        emails.push(make_email(
+            "default",
+            &format!("ov-old-{i:03}"),
+            local_ts(days, 10, minute, 0),
+            "Older Sender",
+            &format!("Overflow older {i}"),
+            "mb-overflow",
+            &["$seen"],
+        ));
+    }
+
+    ui.store.upsert_emails(&emails).unwrap();
+
+    let (window, state) = setup(ui, cx);
+    let message_list = cx
+        .update_window(window, |_, window, cx| {
+            Root::read(window, cx)
+                .view()
+                .clone()
+                .downcast::<Shell>()
+                .expect("window root view is Shell")
+                .read(cx)
+                .message_list()
+        })
+        .unwrap();
+
+    let date_header_id = |bucket: &str| {
+        (
+            ElementId::from("date-header"),
+            SharedString::from(bucket.to_string()),
+        )
+    };
+    let is_date_header_el = |el: &gpui_kit::test::ElementSnapshot| {
+        matches!(
+            el.path().last(),
+            Some(ElementId::NamedChild(parent, _)) if **parent == ElementId::from("date-header")
+        )
+    };
+    let click_seg = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    };
+    let listed_ids = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            state
+                .read(cx)
+                .emails
+                .iter()
+                .map(|e| e.id.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+
+    // 1a. Painted date headers + exact counts + prepared_item_index for m-old-f (8 = 4 headers + 4 rows).
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("filter-bar").is_some());
+        assert_eq!(window.find("filter-all").selected(), Some(true));
+        assert_eq!(window.find("filter-unread").selected(), Some(false));
+        assert_eq!(window.find("filter-flagged").selected(), Some(false));
+    })
+    .unwrap();
+
+    for (bucket, expected_upper, expected_count) in [
+        ("Today", "TODAY", "2"),
+        ("Yesterday", "YESTERDAY", "1"),
+        ("This week", "THIS WEEK", "1"),
+        ("Older", "OLDER", "1"),
+    ] {
+        let hdr_id = date_header_id(bucket);
+        let texts = texts_in(cx, window, hdr_id);
+        assert!(
+            texts.iter().any(|t| t == expected_upper),
+            "date header {bucket:?} missing uppercase eyebrow {expected_upper:?}: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == expected_count),
+            "date header {bucket:?} missing section count {expected_count:?}: {texts:?}"
+        );
+    }
+    assert_eq!(
+        cx.read(|cx| message_list.read(cx).prepared_item_index("default/m-old-f")),
+        Some(8),
+        "m-old-f must sit at virtual index 8 (4 date headers + 4 preceding rows)"
+    );
+
+    // 1b. Razor-aligned rows: #row-unread left of #row-sender, unread & read sender X equal within 1px,
+    //     and #row-divider X equals #row-sender X within 1px.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let unread_key = SharedString::from("default/m-today-u");
+        let read_key = SharedString::from("default/m-yest-r");
+
+        let dot_bounds = window
+            .find((ElementId::from("row-unread"), unread_key.clone()))
+            .bounds();
+        let unread_sender_bounds = window
+            .find((ElementId::from("row-sender"), unread_key))
+            .bounds();
+        let read_sender_bounds = window
+            .find((ElementId::from("row-sender"), read_key.clone()))
+            .bounds();
+        let divider_bounds = window
+            .find((ElementId::from("row-divider"), read_key))
+            .bounds();
+
+        assert!(
+            dot_bounds.right() <= unread_sender_bounds.left(),
+            "unread dot {dot_bounds:?} must sit left of sender text {unread_sender_bounds:?}"
+        );
+        assert!(
+            (unread_sender_bounds.origin.x.as_f32() - read_sender_bounds.origin.x.as_f32()).abs()
+                <= 1.0,
+            "unread sender x ({}) must align with read sender x ({})",
+            unread_sender_bounds.origin.x.as_f32(),
+            read_sender_bounds.origin.x.as_f32()
+        );
+        assert!(
+            (divider_bounds.origin.x.as_f32() - read_sender_bounds.origin.x.as_f32()).abs() <= 1.0,
+            "inset row divider x ({}) must align with sender x ({})",
+            divider_bounds.origin.x.as_f32(),
+            read_sender_bounds.origin.x.as_f32()
+        );
+    })
+    .unwrap();
+
+    // 1c. Segmented filter bar clicks & selection states across Flagged / Unread / All.
+    click_seg(cx, "filter-flagged");
+    assert_eq!(
+        listed_ids(cx),
+        vec!["m-today-uf".to_string(), "m-old-f".to_string()],
+        "Flagged filter must return exact ordered [m-today-uf, m-old-f]"
+    );
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("filter-all").selected(), Some(false));
+        assert_eq!(window.find("filter-unread").selected(), Some(false));
+        assert_eq!(window.find("filter-flagged").selected(), Some(true));
+    })
+    .unwrap();
+
+    click_seg(cx, "filter-unread");
+    assert_eq!(
+        listed_ids(cx),
+        vec!["m-today-uf".to_string(), "m-today-u".to_string()],
+        "Unread filter must return exact ordered [m-today-uf, m-today-u]"
+    );
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("filter-all").selected(), Some(false));
+        assert_eq!(window.find("filter-unread").selected(), Some(true));
+        assert_eq!(window.find("filter-flagged").selected(), Some(false));
+    })
+    .unwrap();
+
+    click_seg(cx, "filter-all");
+    assert_eq!(
+        listed_ids(cx),
+        vec![
+            "m-today-uf".to_string(),
+            "m-today-u".to_string(),
+            "m-yest-r".to_string(),
+            "m-week-r".to_string(),
+            "m-old-f".to_string(),
+        ],
+        "All filter must restore all 5 rows"
+    );
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("filter-all").selected(), Some(true));
+        assert_eq!(window.find("filter-unread").selected(), Some(false));
+        assert_eq!(window.find("filter-flagged").selected(), Some(false));
+    })
+    .unwrap();
+
+    // 1d. Triage omits date headers, while Search on top of Triage DOES show date headers.
+    in_app(cx, &state, |s, cx| s.select_mailbox(Folder::Triage, cx));
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let headers: Vec<_> = window
+            .elements()
+            .into_iter()
+            .filter(is_date_header_el)
+            .collect();
+        assert!(
+            headers.is_empty(),
+            "non-search Triage must omit chronological date headers, found {}",
+            headers.len()
+        );
+    })
+    .unwrap();
+    assert_eq!(
+        cx.read(|cx| message_list.read(cx).prepared_item_index("default/m-old-f")),
+        Some(0),
+        "Triage lists oldest-first with no leading date headers"
+    );
+
+    in_app(cx, &state, |s, cx| {
+        s.search_query = "MatchToken".into();
+        s.reload_list(cx).detach();
+    });
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(date_header_id("Today")).is_some(),
+            "Search while selected_mailbox == Triage must show Today date header"
+        );
+        assert!(
+            window.try_find(date_header_id("Older")).is_some(),
+            "Search while selected_mailbox == Triage must show Older date header"
+        );
+    })
+    .unwrap();
+
+    in_app(cx, &state, |s, cx| s.clear_search(cx));
+    cx.run_until_parked();
+
+    // 1e. Edge cases: 0-row empty list and 1-row list.
+    in_app(cx, &state, |s, cx| {
+        s.select_mailbox(
+            Folder::Mailbox {
+                account_id: "default".into(),
+                id: "mb-empty".into(),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let headers: Vec<_> = window
+            .elements()
+            .into_iter()
+            .filter(is_date_header_el)
+            .collect();
+        assert!(headers.is_empty(), "empty list must render no date headers");
+    })
+    .unwrap();
+    assert!(
+        texts_in(cx, window, "message-list")
+            .iter()
+            .any(|t| t == "No messages")
+    );
+
+    in_app(cx, &state, |s, cx| {
+        s.select_mailbox(
+            Folder::Mailbox {
+                account_id: "default".into(),
+                id: "mb-one".into(),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(date_header_id("Yesterday")).is_some());
+    })
+    .unwrap();
+    assert_eq!(
+        cx.read(|cx| message_list
+            .read(cx)
+            .prepared_item_index("default/m-single-1")),
+        Some(1),
+        "1-row list must place its row at index 1 after its date header"
+    );
+
+    // 1f. Real overflowing scroll check across 4 date headers + has_more pagination check.
+    in_app(cx, &state, |s, cx| {
+        s.select_mailbox(
+            Folder::Mailbox {
+                account_id: "default".into(),
+                id: "mb-overflow".into(),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    let scroll_target_key = "default/ov-old-005";
+    let scroll_target_id = (
+        ElementId::from("row"),
+        SharedString::from(scroll_target_key),
+    );
+    // 8 Today + 8 Yesterday + 8 This week + 5 Older preceding rows = bare row index 29,
+    // plus 4 DateHeaders = virtual item index 33.
+    assert_eq!(
+        cx.read(|cx| message_list.read(cx).prepared_item_index(scroll_target_key)),
+        Some(33),
+        "ov-old-005 must sit at virtual index 33 (29 preceding rows + 4 date headers)"
+    );
+
+    // Verify target row is NOT visible inside #message-list before scrolling.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let list_bounds = window.find("message-list").bounds();
+        let visible_before = window.try_find(scroll_target_id.clone()).is_some_and(|el| {
+            let b = el.bounds();
+            b.top() >= list_bounds.top() && b.bottom() <= list_bounds.bottom()
+        });
+        assert!(
+            !visible_before,
+            "ov-old-005 must start outside/unmounted in #message-list before scroll_to_row"
+        );
+    })
+    .unwrap();
+
+    // Trigger scroll_to_row and assert target row is mounted AND fully inside #message-list bounds.
+    in_app(cx, &state, |s, cx| s.scroll_to_row(scroll_target_key, cx));
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let list_bounds = window.find("message-list").bounds();
+        let row_bounds = window
+            .try_find(scroll_target_id.clone())
+            .expect("ov-old-005 must be mounted after scroll_to_row")
+            .bounds();
+        assert!(
+            row_bounds.top() >= list_bounds.top() && row_bounds.bottom() <= list_bounds.bottom(),
+            "ov-old-005 bounds {row_bounds:?} must sit inside #message-list bounds {list_bounds:?}"
+        );
+    })
+    .unwrap();
+
+    // Verify has_more pagination: Load more sits at items.len() and is reachable at bottom.
+    assert!(cx.read(|cx| state.read(cx).has_more));
+    assert_eq!(
+        cx.read(|cx| message_list
+            .read(cx)
+            .prepared_item_index("default/ov-old-175")),
+        Some(PAGE as usize + 4 - 1),
+        "last loaded row must sit at items.len() - 1 before trailing Load more"
+    );
+    cx.update(|cx| message_list.read(cx).scroll_handle().scroll_to_bottom());
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("load-more").is_some(),
+            "Load more button must render cleanly at items.len()"
+        );
+    })
+    .unwrap();
+
+    // ── Part 2: Scope-aware list header titles & subtitles (2 accounts: Alpha & Beta) ──
+    let mut cfg2 = Config::default();
+    cfg2.sync.refresh_minutes = 0;
+    cfg2.accounts[0].id = "a".into();
+    cfg2.accounts[0].name = "Alpha".into();
+    cfg2.accounts[0].email = "a@example.com".into();
+    cfg2.add_account(Account::new("b", "b@example.com"))
+        .unwrap();
+    cfg2.accounts[1].name = "Beta".into();
+
+    let mut ui2 = backend_with(cfg2);
+    ui2.ui_test = true;
+    ui2.store
+        .upsert_mailboxes(&[
+            Mailbox {
+                account_id: "a".into(),
+                id: "in-a".into(),
+                name: "Inbox".into(),
+                role: Some("inbox".into()),
+                parent_id: None,
+                sort_order: 0,
+                total: 10,
+                unread: 4,
+            },
+            Mailbox {
+                account_id: "b".into(),
+                id: "in-b".into(),
+                name: "Inbox".into(),
+                role: Some("inbox".into()),
+                parent_id: None,
+                sort_order: 0,
+                total: 6,
+                unread: 2,
+            },
+            Mailbox {
+                account_id: "a".into(),
+                id: "ao-a".into(),
+                name: "AlphaOnly".into(),
+                role: None,
+                parent_id: None,
+                sort_order: 10,
+                total: 3,
+                unread: 1,
+            },
+            // Two overlapping "Receipts" mailboxes in account "a" to test multi-member summing.
+            Mailbox {
+                account_id: "a".into(),
+                id: "rcpt-a1".into(),
+                name: "Receipts".into(),
+                role: None,
+                parent_id: None,
+                sort_order: 11,
+                total: 7,
+                unread: 2,
+            },
+            Mailbox {
+                account_id: "a".into(),
+                id: "rcpt-a2".into(),
+                name: "Receipts".into(),
+                role: None,
+                parent_id: Some("ao-a".into()),
+                sort_order: 12,
+                total: 5,
+                unread: 3,
+            },
+            Mailbox {
+                account_id: "b".into(),
+                id: "rcpt-b1".into(),
+                name: "Receipts".into(),
+                role: None,
+                parent_id: None,
+                sort_order: 11,
+                total: 4,
+                unread: 1,
+            },
+            Mailbox {
+                account_id: "a".into(),
+                id: "unsure-a".into(),
+                name: "Unsure".into(),
+                role: None,
+                parent_id: None,
+                sort_order: 20,
+                total: 3,
+                unread: 0,
+            },
+            Mailbox {
+                account_id: "b".into(),
+                id: "unsure-b".into(),
+                name: "Unsure".into(),
+                role: None,
+                parent_id: None,
+                sort_order: 20,
+                total: 2,
+                unread: 0,
+            },
+        ])
+        .unwrap();
+
+    let mut emails2 = Vec::new();
+    let mut unsure2 = Vec::new();
+
+    // 3 flagged inbox emails in "a", 2 flagged inbox emails in "b" -> Triage totals: 5 (All), 2 (Beta).
+    // Also mark 3 in "a" and 2 in "b" as unsure -> Unsure totals: 5 (All), 2 (Beta).
+    for i in 0..3u32 {
+        let id = format!("a-tr-{i}");
+        emails2.push(make_email(
+            "a",
+            &id,
+            local_ts(0, 12, 10 - i, 0),
+            "Alpha Sender",
+            &format!("needle alpha {i}"),
+            "in-a",
+            &["$flagged"],
+        ));
+        unsure2.push(Classified {
+            account_id: "a".into(),
+            email_id: id,
+            tray: "receipts".into(),
+            probs: BTreeMap::from([("receipts".into(), 0.51), ("promotional".into(), 0.49)]),
+            urgency: 2,
+            personal: 0.1,
+            action: 0.0,
+            unsure: true,
+            model: "jev-latest".into(),
+            input_tokens: 50,
+            classified_at: local_ts(0, 12, 10 - i, 0),
+            corrected_tray: None,
+            applied: false,
+            apply_error: None,
+        });
+    }
+    for i in 0..2u32 {
+        let id = format!("b-tr-{i}");
+        emails2.push(make_email(
+            "b",
+            &id,
+            local_ts(0, 11, 10 - i, 0),
+            "Beta Sender",
+            &format!("needle beta {i}"),
+            "in-b",
+            &["$flagged"],
+        ));
+        unsure2.push(Classified {
+            account_id: "b".into(),
+            email_id: id,
+            tray: "receipts".into(),
+            probs: BTreeMap::from([("receipts".into(), 0.51), ("promotional".into(), 0.49)]),
+            urgency: 2,
+            personal: 0.1,
+            action: 0.0,
+            unsure: true,
+            model: "jev-latest".into(),
+            input_tokens: 50,
+            classified_at: local_ts(0, 11, 10 - i, 0),
+            corrected_tray: None,
+            applied: false,
+            apply_error: None,
+        });
+    }
+
+    ui2.store.upsert_emails(&emails2).unwrap();
+    for row in &unsure2 {
+        ui2.store.put_classification(row).unwrap();
+    }
+
+    let (window2, state2) = setup(ui2, cx);
+
+    let list_texts = |cx: &mut TestAppContext| {
+        cx.update_window(window2, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        texts_in(cx, window2, "message-list-sheet")
+    };
+
+    // 2a. All Accounts on merged Inbox -> "All Inboxes" and "16 messages · 6 unread".
+    let t = list_texts(cx);
+    assert!(
+        t.iter().any(|s| s == "All Inboxes"),
+        "expected 'All Inboxes' title under All Accounts: {t:?}"
+    );
+    assert!(
+        t.iter().any(|s| s == "16 messages · 6 unread"),
+        "expected combined merged Inbox counts '16 messages · 6 unread': {t:?}"
+    );
+
+    // 2b. Scoped to "b" on merged Inbox -> title "Inbox" (NOT "All Inboxes", NOT "Beta") and "6 messages · 2 unread".
+    in_app(cx, &state2, |s, cx| {
+        s.set_account_scope(Some("b".into()), cx)
+    });
+    cx.run_until_parked();
+    let t = list_texts(cx);
+    assert!(
+        t.iter().any(|s| s == "Inbox"),
+        "scoped merged Inbox title must be 'Inbox': {t:?}"
+    );
+    assert!(
+        !t.iter().any(|s| s == "All Inboxes"),
+        "scoped merged Inbox must not show 'All Inboxes': {t:?}"
+    );
+    assert!(
+        !t.iter().any(|s| s == "Beta"),
+        "scoped merged Inbox must not show account display name as title or row caption: {t:?}"
+    );
+    assert!(
+        t.iter().any(|s| s == "6 messages · 2 unread"),
+        "scoped merged Inbox counts must be '6 messages · 2 unread': {t:?}"
+    );
+
+    // 2c. Scoped to "b" on Search ("needle") -> title "Search", subtitle "2 results in Beta".
+    in_app(cx, &state2, |s, cx| {
+        s.search_query = "needle".into();
+        s.reload_list(cx).detach();
+    });
+    cx.run_until_parked();
+    let t = list_texts(cx);
+    assert!(
+        t.iter().any(|s| s == "Search"),
+        "scoped search title must be 'Search': {t:?}"
+    );
+    assert!(
+        t.iter().any(|s| s == "2 results in Beta"),
+        "scoped search subtitle must be '2 results in Beta': {t:?}"
+    );
+
+    in_app(cx, &state2, |s, cx| s.clear_search(cx));
+    cx.run_until_parked();
+
+    // 2d. Scoped to "b" on a label group with no member in "b" -> "0 messages · 0 unread".
+    in_app(cx, &state2, |s, cx| {
+        s.select_mailbox(
+            Folder::Merged {
+                key: "name:alphaonly".into(),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let t = list_texts(cx);
+    assert!(
+        t.iter().any(|s| s == "AlphaOnly"),
+        "group title must be 'AlphaOnly': {t:?}"
+    );
+    assert!(
+        t.iter().any(|s| s == "0 messages · 0 unread"),
+        "group with no member in scoped account must report '0 messages · 0 unread': {t:?}"
+    );
+
+    // 2e. Scoped to "a" on merged label group with 2 overlapping mailboxes in "a" -> "12 messages · 5 unread".
+    in_app(cx, &state2, |s, cx| {
+        s.set_account_scope(Some("a".into()), cx);
+        s.select_mailbox(
+            Folder::Merged {
+                key: "name:receipts".into(),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let t = list_texts(cx);
+    assert!(
+        t.iter().any(|s| s == "Receipts"),
+        "group title must be 'Receipts': {t:?}"
+    );
+    assert!(
+        t.iter().any(|s| s == "12 messages · 5 unread"),
+        "scoped merged group with 2 overlapping mailboxes must sum them to '12 messages · 5 unread': {t:?}"
+    );
+
+    // 2f. Triage and Unsure headers show scope totals (NOT loaded page length) under All Accounts and Some("b").
+    in_app(cx, &state2, |s, cx| {
+        s.set_account_scope(None, cx);
+        s.select_mailbox(Folder::Triage, cx);
+    });
+    cx.run_until_parked();
+    // Shorten list_limit to 1 so loaded page (1) < total owed (5).
+    in_app(cx, &state2, |s, cx| {
+        s.list_limit = 1;
+        s.reload_list(cx).detach();
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.read(|cx| state2.read(cx).emails.len()), 1);
+    assert_eq!(cx.read(|cx| state2.read(cx).triage_count_for_scope()), 5);
+    let t = list_texts(cx);
+    assert!(
+        t.iter().any(|s| s == "5 to deal with"),
+        "All Accounts Triage subtitle must show total 5, not loaded 1: {t:?}"
+    );
+
+    in_app(cx, &state2, |s, cx| {
+        s.set_account_scope(Some("b".into()), cx);
+    });
+    cx.run_until_parked();
+    in_app(cx, &state2, |s, cx| {
+        s.list_limit = 1;
+        s.reload_list(cx).detach();
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.read(|cx| state2.read(cx).emails.len()), 1);
+    assert_eq!(cx.read(|cx| state2.read(cx).triage_count_for_scope()), 2);
+    let t = list_texts(cx);
+    assert!(
+        t.iter().any(|s| s == "2 to deal with"),
+        "Scoped Beta Triage subtitle must show total 2, not loaded 1: {t:?}"
+    );
+
+    in_app(cx, &state2, |s, cx| {
+        s.set_account_scope(None, cx);
+        s.select_mailbox(Folder::Unsure, cx);
+    });
+    cx.run_until_parked();
+    in_app(cx, &state2, |s, cx| {
+        s.list_limit = 1;
+        s.reload_list(cx).detach();
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.read(|cx| state2.read(cx).emails.len()), 1);
+    assert_eq!(cx.read(|cx| state2.read(cx).unsure_count_for_scope()), 5);
+    let t = list_texts(cx);
+    assert!(
+        t.iter().any(|s| s == "5 messages to review"),
+        "All Accounts Unsure subtitle must show total 5, not loaded 1: {t:?}"
+    );
+
+    in_app(cx, &state2, |s, cx| {
+        s.set_account_scope(Some("b".into()), cx);
+    });
+    cx.run_until_parked();
+    in_app(cx, &state2, |s, cx| {
+        s.list_limit = 1;
+        s.reload_list(cx).detach();
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.read(|cx| state2.read(cx).emails.len()), 1);
+    assert_eq!(cx.read(|cx| state2.read(cx).unsure_count_for_scope()), 2);
+    let t = list_texts(cx);
+    assert!(
+        t.iter().any(|s| s == "2 messages to review"),
+        "Scoped Beta Unsure subtitle must show total 2, not loaded 1: {t:?}"
+    );
 }
