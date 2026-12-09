@@ -18,8 +18,8 @@ use posto_core::store::{Address, Classified, EmailBody, EmailSummary, Mailbox, M
 use posto_core::{Error, actions, compose, unsubscribe};
 
 use crate::app::{
-    Accept, AppState, Job, LabelState, MenuKind, PAGE, empty_prompt, label_state, selected_emails,
-    tray_label,
+    Accept, AppState, Job, LabelState, ListFilter, MenuKind, PAGE, empty_prompt, label_state,
+    selected_emails, tray_label,
 };
 use crate::selection::{Click, Selection};
 use crate::state::{Backend, Folder};
@@ -4462,5 +4462,871 @@ fn sync_pass_parallel_reconcile_and_sidebar_cache_invalidation(cx: &mut TestAppC
         ab_mb_gets.load(Ordering::SeqCst),
         0,
         "reconcile aborted on conn_rev change must not fetch Mailbox/get"
+    );
+}
+
+#[gpui_kit::test]
+fn list_filter_and_account_scope_transitions_and_stale_reload_race(cx: &mut TestAppContext) {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex as StdMutex;
+
+    use crate::app::{ListLoadGateAction, ListQueryIdentity};
+
+    cx.executor().allow_parking();
+
+    let mut cfg = Config::default();
+    cfg.sync.refresh_minutes = 0;
+    cfg.accounts[0].id = "a".into();
+    cfg.accounts[0].name = "Alpha".into();
+    cfg.accounts[0].email = "a@example.com".into();
+    let mut b_acc = Account::new("b", "b@example.com");
+    b_acc.name = "Beta".into();
+    cfg.add_account(b_acc).unwrap();
+    let mut off_acc = Account::new("off", "off@example.com");
+    off_acc.name = "Disabled".into();
+    off_acc.enabled = false;
+    cfg.add_account(off_acc).unwrap();
+
+    let mut ui = backend_with(cfg);
+    ui.ui_test = true;
+    let (_window, state) = setup(ui, cx);
+    let store = cx.read(|cx| state.read(cx).backend.store.clone());
+
+    store
+        .upsert_mailboxes(&[
+            named_box("a", "in-a", "Inbox", Some("inbox"), None),
+            named_box("a", "arch-a", "Archive", Some("archive"), None),
+            named_box("a", "onlya-a", "OnlyA", None, None),
+            named_box("a", "work-a1", "  Work  ", Some("folder"), None),
+            named_box("a", "work-a2", "Work", Some("folder"), None),
+            named_box("b", "in-b", "Inbox", Some("inbox"), None),
+            named_box("b", "arch-b", "Archive", Some("archive"), None),
+            named_box("b", "work-b", "  Work  ", Some("folder"), None),
+            named_box("off", "in-off", "Inbox", Some("inbox"), None),
+        ])
+        .unwrap();
+
+    let make_email = |account: &str,
+                      id: &str,
+                      received_at: &str,
+                      subject: &str,
+                      mailboxes: &[&str],
+                      keywords: &[&str]| EmailSummary {
+        account_id: account.into(),
+        id: id.into(),
+        thread_id: format!("t-{account}-{id}"),
+        received_at: received_at.into(),
+        from: vec![Address {
+            name: Some(format!("Sender {id}")),
+            email: format!("{id}@sender.example"),
+        }],
+        to: vec![],
+        cc: vec![],
+        subject: subject.into(),
+        preview: String::new(),
+        size: 0,
+        has_attachment: false,
+        mailbox_ids: mailboxes.iter().map(|m| (*m).to_string()).collect(),
+        keywords: keywords.iter().map(|k| (*k).to_string()).collect(),
+    };
+
+    store
+        .upsert_emails(&[
+            // Account "a" Inbox: unread-only, flagged-only, unread+flagged, plain (all match "needle")
+            make_email(
+                "a",
+                "a-u",
+                "2026-12-09T10:08:00Z",
+                "needle a unread",
+                &["in-a"],
+                &[],
+            ),
+            make_email(
+                "a",
+                "a-f",
+                "2026-12-09T10:06:00Z",
+                "needle a flagged",
+                &["in-a"],
+                &["$seen", "$flagged"],
+            ),
+            make_email(
+                "a",
+                "a-uf",
+                "2026-12-09T10:04:00Z",
+                "needle a unread flagged",
+                &["in-a"],
+                &["$flagged"],
+            ),
+            make_email(
+                "a",
+                "a-p",
+                "2026-12-09T10:02:00Z",
+                "needle a plain",
+                &["in-a"],
+                &["$seen"],
+            ),
+            // Account "a" OnlyA & two Proton-style Work folders
+            make_email(
+                "a",
+                "a-only",
+                "2026-12-09T09:50:00Z",
+                "only in a",
+                &["onlya-a"],
+                &["$seen"],
+            ),
+            make_email(
+                "a",
+                "a-w1",
+                "2026-12-09T09:40:00Z",
+                "work a1",
+                &["work-a1"],
+                &["$seen"],
+            ),
+            make_email(
+                "a",
+                "a-w2",
+                "2026-12-09T09:30:00Z",
+                "work a2",
+                &["work-a2"],
+                &[],
+            ),
+            // Account "b" Inbox: unread-only, flagged-only, unread+flagged, plain (all match "needle")
+            make_email(
+                "b",
+                "b-u",
+                "2026-12-09T10:07:00Z",
+                "needle b unread",
+                &["in-b"],
+                &[],
+            ),
+            make_email(
+                "b",
+                "b-f",
+                "2026-12-09T10:05:00Z",
+                "needle b flagged",
+                &["in-b"],
+                &["$seen", "$flagged"],
+            ),
+            make_email(
+                "b",
+                "b-uf",
+                "2026-12-09T10:03:00Z",
+                "needle b unread flagged",
+                &["in-b"],
+                &["$flagged"],
+            ),
+            make_email(
+                "b",
+                "b-p",
+                "2026-12-09T10:01:00Z",
+                "needle b plain",
+                &["in-b"],
+                &["$seen"],
+            ),
+            // Account "b" Proton-style Work folder
+            make_email(
+                "b",
+                "b-w1",
+                "2026-12-09T09:35:00Z",
+                "work b1",
+                &["work-b"],
+                &["$seen"],
+            ),
+            // Account "off" disabled
+            make_email(
+                "off",
+                "off-1",
+                "2026-12-09T10:09:00Z",
+                "needle off",
+                &["in-off"],
+                &["$flagged"],
+            ),
+        ])
+        .unwrap();
+
+    // Unsure classifications: 2 on "a" (a-u unread, a-f flagged+read), 1 on "b" (b-uf unread+flagged).
+    // Plus a-p gets needs_reply so triage counts differ across accounts: a=3 (a-f, a-uf, a-p), b=2 (b-f, b-uf).
+    let put_cls = |account: &str, email_id: &str, tray: &str, unsure: bool| {
+        store
+            .put_classification(&Classified {
+                account_id: account.into(),
+                email_id: email_id.into(),
+                tray: tray.into(),
+                probs: BTreeMap::from([(tray.into(), 0.55)]),
+                urgency: 2,
+                personal: 0.5,
+                action: 0.0,
+                unsure,
+                model: "jev-latest".into(),
+                input_tokens: 10,
+                classified_at: "2026-12-09T10:10:00Z".into(),
+                corrected_tray: None,
+                applied: false,
+                apply_error: None,
+            })
+            .unwrap();
+    };
+    put_cls("a", "a-u", "receipts", true);
+    put_cls("a", "a-f", "receipts", true);
+    put_cls("a", "a-p", "needs_reply", false);
+    put_cls("b", "b-uf", "receipts", true);
+
+    let refs = |cx: &mut TestAppContext| -> Vec<MsgRef> {
+        cx.read(|cx| {
+            state
+                .read(cx)
+                .emails
+                .iter()
+                .map(EmailSummary::msg_ref)
+                .collect()
+        })
+    };
+    let mref = |acc: &str, id: &str| MsgRef::new(acc, id);
+
+    in_app(cx, &state, |s, cx| {
+        s.reload_mailboxes(cx);
+        s.reload_list(cx).detach();
+    });
+    cx.run_until_parked();
+
+    // Verify initial unified inbox & per-account triage/unsure counts.
+    cx.read(|cx| {
+        let s = state.read(cx);
+        assert_eq!(
+            s.selected_mailbox,
+            Some(Folder::Merged {
+                key: "role:inbox".into()
+            })
+        );
+        assert_eq!(s.account_scope, None);
+        assert_eq!(s.list_filter, ListFilter::All);
+        assert_eq!(s.triage, 5);
+        assert_eq!(s.triage_by_account.get("a"), Some(&3));
+        assert_eq!(s.triage_by_account.get("b"), Some(&2));
+        assert_eq!(s.triage_count_for_scope(), 5);
+        assert_eq!(s.unsure_count_for_scope(), 3);
+    });
+    assert_eq!(
+        refs(cx),
+        vec![
+            mref("a", "a-u"),
+            mref("b", "b-u"),
+            mref("a", "a-f"),
+            mref("b", "b-f"),
+            mref("a", "a-uf"),
+            mref("b", "b-uf"),
+            mref("a", "a-p"),
+            mref("b", "b-p"),
+        ]
+    );
+
+    // 1. set_list_filter transitions + no-op on same filter + toggle_unread_only / toggle_flagged_only.
+    let rev_before_noop = cx.read(|cx| state.read(cx).list_rev);
+    let gen_before_noop = cx.read(|cx| state.read(cx).list_gen);
+    in_app(cx, &state, |s, cx| s.set_list_filter(ListFilter::All, cx));
+    cx.read(|cx| {
+        let s = state.read(cx);
+        assert_eq!(
+            s.list_rev, rev_before_noop,
+            "same filter must not bump list_rev"
+        );
+        assert_eq!(s.list_gen, gen_before_noop, "same filter must not reload");
+        assert_eq!(s.emails.len(), 8, "same filter must not clear rows");
+    });
+
+    in_app(cx, &state, |s, cx| {
+        s.set_list_filter(ListFilter::Unread, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.read(|cx| state.read(cx).list_filter), ListFilter::Unread);
+    assert_eq!(
+        refs(cx),
+        vec![
+            mref("a", "a-u"),
+            mref("b", "b-u"),
+            mref("a", "a-uf"),
+            mref("b", "b-uf"),
+        ]
+    );
+
+    in_app(cx, &state, |s, cx| {
+        s.set_list_filter(ListFilter::Flagged, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| state.read(cx).list_filter),
+        ListFilter::Flagged
+    );
+    assert_eq!(
+        refs(cx),
+        vec![
+            mref("a", "a-f"),
+            mref("b", "b-f"),
+            mref("a", "a-uf"),
+            mref("b", "b-uf"),
+        ]
+    );
+
+    // toggle_unread_only from Flagged -> Unread, then Unread -> All.
+    in_app(cx, &state, |s, cx| s.toggle_unread_only(cx));
+    cx.run_until_parked();
+    assert_eq!(cx.read(|cx| state.read(cx).list_filter), ListFilter::Unread);
+    in_app(cx, &state, |s, cx| s.toggle_unread_only(cx));
+    cx.run_until_parked();
+    assert_eq!(cx.read(|cx| state.read(cx).list_filter), ListFilter::All);
+
+    // toggle_flagged_only from All -> Flagged, then from Unread -> Flagged, then Flagged -> All.
+    in_app(cx, &state, |s, cx| s.toggle_flagged_only(cx));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| state.read(cx).list_filter),
+        ListFilter::Flagged
+    );
+    in_app(cx, &state, |s, cx| s.toggle_flagged_only(cx));
+    cx.run_until_parked();
+    assert_eq!(cx.read(|cx| state.read(cx).list_filter), ListFilter::All);
+    in_app(cx, &state, |s, cx| {
+        s.set_list_filter(ListFilter::Unread, cx)
+    });
+    cx.run_until_parked();
+    in_app(cx, &state, |s, cx| s.toggle_flagged_only(cx));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| state.read(cx).list_filter),
+        ListFilter::Flagged
+    );
+
+    // Switching to a different folder resets list_filter to All.
+    let inbox_a = Folder::Mailbox {
+        account_id: "a".into(),
+        id: "in-a".into(),
+    };
+    in_app(cx, &state, |s, cx| s.select_mailbox(inbox_a.clone(), cx));
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let s = state.read(cx);
+        assert_eq!(s.list_filter, ListFilter::All);
+        assert_eq!(s.account_scope.as_deref(), Some("a"));
+        assert_eq!(s.triage_count_for_scope(), 3);
+        assert_eq!(s.unsure_count_for_scope(), 2);
+    });
+    assert_eq!(
+        refs(cx),
+        vec![
+            mref("a", "a-u"),
+            mref("a", "a-f"),
+            mref("a", "a-uf"),
+            mref("a", "a-p"),
+        ]
+    );
+
+    // Reselecting the SAME "a" Folder::Mailbox preserves account_scope == Some("a") and exact messages.
+    in_app(cx, &state, |s, cx| s.select_mailbox(inbox_a.clone(), cx));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| state.read(cx).account_scope.clone()),
+        Some("a".to_string())
+    );
+    assert_eq!(
+        refs(cx),
+        vec![
+            mref("a", "a-u"),
+            mref("a", "a-f"),
+            mref("a", "a-uf"),
+            mref("a", "a-p"),
+        ]
+    );
+
+    // 2. set_account_scope(None) promotes "a"'s Folder::Mailbox to Folder::Merged and lists BOTH accounts!
+    // Also verify set_account_scope resets list_limit = PAGE, clears selection, bumps list_rev + sidebar_rev, cancels prefetch.
+    in_app(cx, &state, |s, cx| {
+        s.list_limit = PAGE * 2;
+        s.click_email("a/a-u", Click::Plain, cx);
+    });
+    cx.run_until_parked();
+    let (lr_before, sr_before, pf_before) = cx.read(|cx| {
+        let s = state.read(cx);
+        assert!(!s.selection.is_empty());
+        assert_eq!(s.list_limit, PAGE * 2);
+        (s.list_rev, s.sidebar_rev, s.prefetch_gen)
+    });
+    in_app(cx, &state, |s, cx| s.set_account_scope(None, cx));
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let s = state.read(cx);
+        assert_eq!(s.account_scope, None);
+        assert_eq!(
+            s.selected_mailbox,
+            Some(Folder::Merged {
+                key: "role:inbox".into()
+            })
+        );
+        assert_eq!(s.list_limit, PAGE);
+        assert!(s.selection.is_empty());
+        assert!(s.list_rev > lr_before);
+        assert!(s.sidebar_rev > sr_before);
+        assert!(s.prefetch_gen > pf_before);
+    });
+    assert_eq!(
+        refs(cx),
+        vec![
+            mref("a", "a-u"),
+            mref("b", "b-u"),
+            mref("a", "a-f"),
+            mref("b", "b-f"),
+            mref("a", "a-uf"),
+            mref("b", "b-uf"),
+            mref("a", "a-p"),
+            mref("b", "b-p"),
+        ]
+    );
+
+    // 3. Proton custom folder (role = Some("folder"), name = "  Work  ") promotes to name:work (NOT role:folder!).
+    in_app(cx, &state, |s, cx| {
+        s.select_mailbox(
+            Folder::Mailbox {
+                account_id: "a".into(),
+                id: "work-a1".into(),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert_eq!(refs(cx), vec![mref("a", "a-w1")]);
+
+    in_app(cx, &state, |s, cx| {
+        s.set_account_scope(Some("b".into()), cx);
+    });
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let s = state.read(cx);
+        assert_eq!(s.account_scope.as_deref(), Some("b"));
+        assert_eq!(
+            s.selected_mailbox,
+            Some(Folder::Merged {
+                key: "name:work".into()
+            }),
+            "Proton custom folder must promote via mailbox_groups() to name:work, never role:folder"
+        );
+        assert_eq!(s.triage_count_for_scope(), 2);
+        assert_eq!(s.unsure_count_for_scope(), 1);
+    });
+    assert_eq!(refs(cx), vec![mref("b", "b-w1")]);
+
+    // Switching scope to "a" while on Merged(name:work) lists BOTH of "a"'s Work mailboxes!
+    in_app(cx, &state, |s, cx| {
+        s.set_account_scope(Some("a".into()), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(refs(cx), vec![mref("a", "a-w1"), mref("a", "a-w2")]);
+
+    // Scoping to "b" on a group that only exists in "a" (name:onlya) returns empty vec![], never falls back to "a".
+    in_app(cx, &state, |s, cx| {
+        s.select_mailbox(
+            Folder::Merged {
+                key: "name:onlya".into(),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert_eq!(refs(cx), vec![mref("a", "a-only")]);
+    in_app(cx, &state, |s, cx| {
+        s.set_account_scope(Some("b".into()), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        refs(cx),
+        Vec::<MsgRef>::new(),
+        "merged group without a member in scoped account must return empty, never fall back"
+    );
+
+    // 4. Missing-original-mailbox fallback: nonexistent mailbox -> role:inbox (when present).
+    for target in [None, Some("b".to_string())] {
+        in_app(cx, &state, |s, cx| {
+            s.selected_mailbox = Some(Folder::Mailbox {
+                account_id: "a".into(),
+                id: "nonexistent-mb".into(),
+            });
+            s.account_scope = Some("a".into());
+            s.set_account_scope(target.clone(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read(|cx| state.read(cx).selected_mailbox.clone()),
+            Some(Folder::Merged {
+                key: "role:inbox".into()
+            })
+        );
+        assert_eq!(cx.read(|cx| state.read(cx).account_scope.clone()), target);
+    }
+
+    // 5. Folder::Triage, Folder::Unsure, Search, and selected_mailbox == None all respect account_scope.
+    in_app(cx, &state, |s, cx| {
+        s.set_account_scope(Some("b".into()), cx);
+        s.select_mailbox(Folder::Triage, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        refs(cx),
+        vec![mref("b", "b-uf"), mref("b", "b-f")],
+        "Triage scoped to b must return only b's triage rows oldest-first"
+    );
+    in_app(cx, &state, |s, cx| s.set_account_scope(None, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        refs(cx),
+        vec![
+            mref("a", "a-p"),
+            mref("b", "b-uf"),
+            mref("a", "a-uf"),
+            mref("b", "b-f"),
+            mref("a", "a-f"),
+        ]
+    );
+
+    in_app(cx, &state, |s, cx| {
+        s.select_mailbox(Folder::Unsure, cx);
+        s.set_account_scope(Some("a".into()), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(refs(cx), vec![mref("a", "a-u"), mref("a", "a-f")]);
+    in_app(cx, &state, |s, cx| {
+        s.set_list_filter(ListFilter::Flagged, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(refs(cx), vec![mref("a", "a-f")]);
+    in_app(cx, &state, |s, cx| {
+        s.set_list_filter(ListFilter::All, cx);
+        s.set_account_scope(Some("b".into()), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(refs(cx), vec![mref("b", "b-uf")]);
+
+    // Search respects account_scope + list_filter.
+    in_app(cx, &state, |s, cx| {
+        s.search_query = "needle".into();
+        s.set_account_scope(Some("a".into()), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        refs(cx),
+        vec![
+            mref("a", "a-u"),
+            mref("a", "a-f"),
+            mref("a", "a-uf"),
+            mref("a", "a-p"),
+        ]
+    );
+    in_app(cx, &state, |s, cx| {
+        s.set_list_filter(ListFilter::Flagged, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(refs(cx), vec![mref("a", "a-f"), mref("a", "a-uf")]);
+
+    // selected_mailbox == None respects account_scope + list_filter.
+    in_app(cx, &state, |s, cx| {
+        s.search_query.clear();
+        s.selected_mailbox = None;
+        s.set_list_filter(ListFilter::All, cx);
+        s.set_account_scope(Some("b".into()), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        refs(cx),
+        vec![
+            mref("b", "b-u"),
+            mref("b", "b-f"),
+            mref("b", "b-uf"),
+            mref("b", "b-p"),
+            mref("b", "b-w1"),
+        ]
+    );
+
+    // 6. Invalid / disabled scope normalization to None.
+    for bad in ["", "   ", "missing", "off"] {
+        in_app(cx, &state, |s, cx| {
+            s.select_mailbox(
+                Folder::Merged {
+                    key: "role:inbox".into(),
+                },
+                cx,
+            );
+            s.set_account_scope(Some("a".into()), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read(|cx| state.read(cx).account_scope.as_deref().map(String::from)),
+            Some("a".to_string())
+        );
+
+        in_app(cx, &state, |s, cx| {
+            s.set_account_scope(Some(bad.into()), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read(|cx| state.read(cx).account_scope.clone()),
+            None,
+            "bad scope {bad:?} must normalize to None"
+        );
+    }
+
+    // 7. Synchronous optimistic reload (`reload_list_sync`) preserves scope ("b") and filter (Flagged)
+    //    AND updates triage_by_account via reload_sidebar_counts.
+    in_app(cx, &state, |s, cx| {
+        s.select_mailbox(
+            Folder::Merged {
+                key: "role:inbox".into(),
+            },
+            cx,
+        );
+        s.set_account_scope(Some("b".into()), cx);
+        s.set_list_filter(ListFilter::Flagged, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(refs(cx), vec![mref("b", "b-f"), mref("b", "b-uf")]);
+
+    // Optimistically archive b/b-f -> reload_list_sync keeps scope="b" & filter=Flagged, leaving only b/b-uf!
+    in_app(cx, &state, |s, cx| {
+        s.click_email("b/b-f", Click::Plain, cx);
+        s.dispatch(Action::Archive, false, cx);
+    });
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let s = state.read(cx);
+        assert_eq!(s.account_scope.as_deref(), Some("b"));
+        assert_eq!(s.list_filter, ListFilter::Flagged);
+        assert_eq!(s.triage_by_account.get("b"), Some(&1));
+        assert_eq!(s.triage_count_for_scope(), 1);
+    });
+    assert_eq!(refs(cx), vec![mref("b", "b-uf")]);
+
+    // 8. Gated filter/scope async races via list_load_gate.
+    let install_gate =
+        |cx: &mut TestAppContext,
+         matcher: Box<dyn Fn(&ListQueryIdentity) -> bool + Send + Sync>| {
+            let (enter_tx, enter_rx) = tokio::sync::oneshot::channel::<()>();
+            let (rel_tx, rel_rx) = tokio::sync::oneshot::channel::<Option<String>>();
+            let slot = Arc::new(StdMutex::new(Some((enter_tx, rel_rx))));
+            let slot_hook = slot.clone();
+            in_app(cx, &state, |s, _| {
+                s.list_load_gate = Some(Arc::new(move |_gen, id: &ListQueryIdentity| {
+                    if matcher(id) {
+                        slot_hook.lock().unwrap().take().map(|(entered, release)| {
+                            ListLoadGateAction {
+                                entered: Some(entered),
+                                release,
+                            }
+                        })
+                    } else {
+                        None
+                    }
+                }));
+            });
+            (enter_rx, rel_tx)
+        };
+
+    // (a) Stale success after filter switch is discarded.
+    let (mut unread_enter, unread_rel) = install_gate(
+        cx,
+        Box::new(|id| {
+            id.list_filter == ListFilter::Unread && id.account_scope.as_deref() == Some("b")
+        }),
+    );
+    in_app(cx, &state, |s, cx| {
+        s.set_list_filter(ListFilter::Unread, cx)
+    });
+    cx.run_until_parked();
+    assert!(unread_enter.try_recv().is_ok());
+
+    in_app(cx, &state, |s, cx| {
+        s.list_load_gate = None;
+        s.set_list_filter(ListFilter::Flagged, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(refs(cx), vec![mref("b", "b-uf")]);
+
+    let _ = unread_rel.send(None);
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let s = state.read(cx);
+        assert_eq!(s.list_filter, ListFilter::Flagged);
+        assert_eq!(
+            s.emails
+                .iter()
+                .map(EmailSummary::msg_ref)
+                .collect::<Vec<_>>(),
+            vec![mref("b", "b-uf")]
+        );
+        assert!(!s.list_loading);
+    });
+
+    // (b) Stale error after scope switch is discarded without clobbering rows or setting list error.
+    in_app(cx, &state, |s, _| s.status.clear());
+    let (mut scope_err_enter, scope_err_rel) =
+        install_gate(cx, Box::new(|id| id.account_scope.as_deref() == Some("a")));
+    in_app(cx, &state, |s, cx| {
+        s.set_account_scope(Some("a".into()), cx)
+    });
+    cx.run_until_parked();
+    assert!(scope_err_enter.try_recv().is_ok());
+
+    in_app(cx, &state, |s, cx| {
+        s.list_load_gate = None;
+        s.set_account_scope(Some("b".into()), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(refs(cx), vec![mref("b", "b-uf")]);
+    assert!(cx.read(|cx| state.read(cx).status.is_empty()));
+
+    let _ = scope_err_rel.send(Some("stale scope boom".into()));
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let s = state.read(cx);
+        assert_eq!(s.account_scope.as_deref(), Some("b"));
+        assert_eq!(
+            s.emails
+                .iter()
+                .map(EmailSummary::msg_ref)
+                .collect::<Vec<_>>(),
+            vec![mref("b", "b-uf")]
+        );
+        assert!(s.status.is_empty(), "stale error must not set list error");
+        assert!(!s.list_loading);
+    });
+
+    // (c) Error -> second error -> successful recovery clears list error and list_loading == false.
+    for err_msg in ["first list err", "second list err"] {
+        let (mut e_enter, e_rel) = install_gate(cx, Box::new(|_| true));
+        in_app(cx, &state, |s, cx| s.reload_list(cx).detach());
+        cx.run_until_parked();
+        assert!(e_enter.try_recv().is_ok());
+
+        let _ = e_rel.send(Some(err_msg.into()));
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let s = state.read(cx);
+            assert_eq!(s.status, format!("Could not load messages: {err_msg}"));
+            assert!(!s.list_loading);
+        });
+    }
+    in_app(cx, &state, |s, cx| {
+        s.list_load_gate = None;
+        s.reload_list(cx).detach();
+    });
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let s = state.read(cx);
+        assert!(s.status.is_empty(), "recovery must clear list error");
+        assert!(!s.list_loading);
+    });
+
+    // 9. Settings-style config-disable race via list_load_gate (both stale Ok and stale Err).
+    for stale_payload in [None, Some("stale disabled-b boom".to_string())] {
+        // Ensure both accounts are enabled and scoped to "b" with ListFilter::All.
+        in_app(cx, &state, |s, cx| {
+            s.backend
+                .cfg
+                .accounts
+                .iter_mut()
+                .find(|a| a.id == "b")
+                .unwrap()
+                .enabled = true;
+            s.list_load_gate = None;
+            s.reload_mailboxes(cx);
+            s.set_list_filter(ListFilter::All, cx);
+            s.set_account_scope(None, cx);
+            s.select_mailbox(
+                Folder::Merged {
+                    key: "role:inbox".into(),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let (mut b_enter, b_rel) =
+            install_gate(cx, Box::new(|id| id.account_scope.as_deref() == Some("b")));
+        in_app(cx, &state, |s, cx| {
+            s.set_account_scope(Some("b".into()), cx);
+        });
+        cx.run_until_parked();
+        assert!(b_enter.try_recv().is_ok());
+
+        // Exact Settings sequence: disable "b" -> reload_mailboxes -> reload_list.
+        in_app(cx, &state, |s, cx| {
+            s.list_load_gate = None;
+            s.backend
+                .cfg
+                .accounts
+                .iter_mut()
+                .find(|a| a.id == "b")
+                .unwrap()
+                .enabled = false;
+            s.reload_mailboxes(cx);
+            assert_eq!(
+                s.account_scope, None,
+                "reload_mailboxes must normalize account_scope to None when scoped account is disabled"
+            );
+            s.reload_list(cx).detach();
+        });
+        cx.run_until_parked();
+
+        let expected_a = vec![
+            mref("a", "a-u"),
+            mref("a", "a-f"),
+            mref("a", "a-uf"),
+            mref("a", "a-p"),
+        ];
+        assert_eq!(refs(cx), expected_a);
+
+        // Release held stale "b" load (Ok or Err): must be discarded completely!
+        let displayed_before = cx.read(|cx| state.read(cx).displayed_query.clone());
+        let _ = b_rel.send(stale_payload);
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let s = state.read(cx);
+            assert_eq!(s.account_scope, None);
+            assert_eq!(
+                s.emails
+                    .iter()
+                    .map(EmailSummary::msg_ref)
+                    .collect::<Vec<_>>(),
+                expected_a
+            );
+            assert_eq!(s.displayed_query, displayed_before);
+            assert!(!s.list_loading);
+            assert!(s.status.is_empty(), "stale release must not set list error");
+        });
+    }
+
+    // 10. Single-account (1 enabled) and 0-enabled-account configs normalize set_account_scope to None.
+    // Right now only "a" is enabled.
+    in_app(cx, &state, |s, cx| {
+        s.set_account_scope(Some("a".into()), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| state.read(cx).account_scope.clone()),
+        None,
+        "1-enabled-account config must normalize scope to None"
+    );
+
+    in_app(cx, &state, |s, cx| {
+        s.backend
+            .cfg
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == "a")
+            .unwrap()
+            .enabled = false;
+        s.reload_mailboxes(cx);
+        s.set_account_scope(Some("a".into()), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| state.read(cx).account_scope.clone()),
+        None,
+        "0-enabled-account config must normalize scope to None"
     );
 }

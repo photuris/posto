@@ -14,7 +14,15 @@ pub mod sidebar;
 pub mod text;
 pub mod toolbar;
 
-use gpui_kit::{Hsla, KeyBinding, component::Theme as KitTheme, hsla};
+use std::rc::Rc;
+
+use gpui_kit::base::{ResizeHandleContext, ResizeHandleRenderer, ResizeHandleState};
+use gpui_kit::component::{ActiveTheme as _, Theme as KitTheme};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    App, ElementId, Hsla, InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _,
+    Styled as _, TestSupportExt as _, Window, div, hsla, px,
+};
 
 /// Returns the fixed key bindings owned by modal overlays, popup menus, and
 /// reader body scrolling.
@@ -45,6 +53,10 @@ pub const RADIUS_SM: f32 = 6.0;
 pub const RADIUS_MD: f32 = 8.0;
 /// Large corner radius for modal surfaces (composer, pickers, dialogs).
 pub const RADIUS_LG: f32 = 12.0;
+/// Corner radius for inset rounded paper sheets over recessed chrome.
+pub const SHEET_RADIUS: f32 = 10.0;
+/// Gap in pixels between inset sheets and the outer chrome tray edges.
+pub const TRAY_GAP: f32 = 6.0;
 
 /// Minimum sidebar width in pixels.
 pub const SIDEBAR_MIN_WIDTH: f32 = 180.0;
@@ -174,6 +186,12 @@ pub struct PillColors {
     pub fg: Hsla,
 }
 
+/// Computes the calm hairline border color for inset rounded sheets over the
+/// recessed chrome surface.
+pub fn sheet_border_color(theme: &KitTheme) -> Hsla {
+    crate::theme::mix_hsla(theme.border, 0.72, theme.sidebar)
+}
+
 /// Computes softly tinted pill colors from `accent` over `surface` with a
 /// foreground guaranteed to reach at least 4.5:1 WCAG AA contrast against `bg`.
 pub fn pill_colors(accent: Hsla, surface: Hsla) -> PillColors {
@@ -182,6 +200,68 @@ pub fn pill_colors(accent: Hsla, surface: Hsla) -> PillColors {
     let fg = crate::theme::ensure_contrast(accent, bg, 4.5);
 
     PillColors { bg, border, fg }
+}
+
+/// Computes borderless soft chip colors from `accent` over `surface` with a
+/// transparent border and a foreground guaranteed to reach at least 4.5:1 WCAG
+/// AA contrast against `bg`.
+pub fn soft_chip_colors(accent: Hsla, surface: Hsla) -> PillColors {
+    let bg = crate::theme::mix_hsla(accent, 0.14, surface);
+    let border = Hsla::transparent_black();
+    let fg = crate::theme::ensure_contrast(accent, bg, 4.5);
+
+    PillColors { bg, border, fg }
+}
+
+/// Returns `(length_px, opacity)` for the primary gutter resize pill across
+/// [`ResizeHandleState`] states, or `None` when the handle is at rest.
+pub fn gutter_resize_pill(state: ResizeHandleState) -> Option<(f32, f32)> {
+    match state {
+        ResizeHandleState::Idle => None,
+        ResizeHandleState::Hovered => Some((20.0, 0.45)),
+        ResizeHandleState::Pressed => Some((28.0, 0.70)),
+        ResizeHandleState::Dragging => Some((44.0, 0.95)),
+    }
+}
+
+/// Builds a [`ResizeHandleRenderer`] for chrome gutters between inset sheets.
+///
+/// Always returns `Some(...)` (returning `None` in GPUI Base restores the
+/// default resting hairline). At rest (`Idle`), renders a transparent 1px line
+/// with no pill child; on `Hovered`, `Pressed`, and `Dragging`, mounts a
+/// centered primary-tinted pill sized and faded by [`gutter_resize_pill`].
+pub fn gutter_resize_handle_appearance(tag: &'static str) -> ResizeHandleRenderer {
+    Rc::new(
+        move |handle: &ResizeHandleContext, _window: &mut Window, cx: &mut App| {
+            let pill = gutter_resize_pill(handle.state());
+            let primary = cx.theme().primary;
+
+            Some(
+                div()
+                    .id((ElementId::from("gutter-resize-line"), tag))
+                    .test_support()
+                    .flex_none()
+                    .w(px(1.0))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .when_some(pill, move |this, (len, alpha)| {
+                        this.child(
+                            div()
+                                .id((ElementId::from("gutter-resize-pill"), tag))
+                                .test_support()
+                                .flex_none()
+                                .w(px(3.0))
+                                .h(px(len))
+                                .ml(px(-1.0))
+                                .rounded_full()
+                                .bg(primary.opacity(alpha)),
+                        )
+                    })
+                    .into_any_element(),
+            )
+        },
+    )
 }
 
 /// Computes theme-harmonized avatar colors for `seed` over the active canvas
@@ -194,7 +274,6 @@ pub fn avatar_colors(seed: &str, theme: &KitTheme) -> PillColors {
 mod tests {
     use std::collections::BTreeMap;
 
-    use gpui_kit::component::ActiveTheme as _;
     use gpui_kit::{TestAppContext, WindowAppearance};
     use posto_core::config::ClassifyConfig;
     use posto_core::theme::Theme;
@@ -369,5 +448,178 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[gpui_kit::test]
+    fn soft_chip_colors_has_transparent_border_and_wcag_aa_contrast(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+
+        let omarchy_dark = Theme {
+            mode: "dark".to_string(),
+            colors: BTreeMap::from([
+                ("dark_background".to_string(), "#141311".to_string()),
+                ("background".to_string(), "#1b1a18".to_string()),
+                ("lighter_background".to_string(), "#262421".to_string()),
+                ("foreground".to_string(), "#e6e1d6".to_string()),
+                ("muted".to_string(), "#9b9486".to_string()),
+                ("accent".to_string(), "#CC785C".to_string()),
+                ("red".to_string(), "#e06c75".to_string()),
+                ("green".to_string(), "#98c379".to_string()),
+                ("blue".to_string(), "#61afef".to_string()),
+                ("yellow".to_string(), "#e5c07b".to_string()),
+                ("magenta".to_string(), "#c678dd".to_string()),
+                ("cyan".to_string(), "#56b6c2".to_string()),
+            ]),
+        };
+
+        for (label, theme_opt, appearance) in [
+            ("kit light", None, WindowAppearance::Light),
+            ("kit dark", None, WindowAppearance::Dark),
+            ("omarchy dark", Some(&omarchy_dark), WindowAppearance::Dark),
+        ] {
+            cx.update(|cx| {
+                apply(theme_opt, appearance, cx);
+                let theme = cx.theme();
+
+                for accent in [
+                    theme.blue,
+                    theme.cyan,
+                    theme.green,
+                    theme.magenta,
+                    theme.yellow,
+                    theme.primary,
+                    theme.danger,
+                    theme.warning,
+                    theme.muted_foreground,
+                ] {
+                    for surface in [theme.background, theme.secondary, theme.sidebar] {
+                        let chip = soft_chip_colors(accent, surface);
+                        assert_eq!(
+                            chip.border.a, 0.0,
+                            "{label}: soft_chip_colors border must be transparent"
+                        );
+                        let ratio = contrast_ratio(chip.fg, chip.bg);
+                        assert!(
+                            ratio >= 4.5,
+                            "{label}: soft_chip_colors contrast {ratio:.2} is below 4.5"
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn gutter_resize_pill_covers_all_four_states(cx: &mut TestAppContext) {
+        use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{Context, Modifiers, MouseButton, Render, point};
+
+        assert_eq!(gutter_resize_pill(ResizeHandleState::Idle), None);
+        assert_eq!(
+            gutter_resize_pill(ResizeHandleState::Hovered),
+            Some((20.0, 0.45))
+        );
+        assert_eq!(
+            gutter_resize_pill(ResizeHandleState::Pressed),
+            Some((28.0, 0.70))
+        );
+        assert_eq!(
+            gutter_resize_pill(ResizeHandleState::Dragging),
+            Some((44.0, 0.95))
+        );
+
+        cx.update(gpui_kit::init);
+
+        struct GutterHarness;
+
+        impl Render for GutterHarness {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().relative().w(px(400.0)).h(px(100.0)).child(
+                    h_resizable("test-gutter")
+                        .with_handle_appearance(gutter_resize_handle_appearance("test"))
+                        .child(
+                            resizable_panel()
+                                .size(px(150.0))
+                                .child(div().id("left-pane").test_support().size_full()),
+                        )
+                        .child(
+                            resizable_panel()
+                                .size(px(250.0))
+                                .child(div().id("right-pane").test_support().size_full()),
+                        ),
+                )
+            }
+        }
+
+        let (_view, visual_cx) = cx.add_window_view(|_, _| GutterHarness);
+
+        // Render two frames so GPUI Base finishes initial panel layout.
+        visual_cx.update(|window, cx| window.render_frame(cx));
+        visual_cx.update(|window, cx| window.render_frame(cx));
+
+        let line_id = (ElementId::from("gutter-resize-line"), "test");
+        let pill_id = (ElementId::from("gutter-resize-pill"), "test");
+
+        // 1. Idle: line MUST be mounted (returns Some at Idle), pill MUST NOT be mounted.
+        let handle_point = visual_cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find(line_id.clone()).is_some(),
+                "gutter-resize-line must be mounted at Idle so GPUI Base does not draw its default hairline"
+            );
+            assert!(
+                window.try_find(pill_id.clone()).is_none(),
+                "gutter-resize-pill must not be mounted at Idle"
+            );
+            let right_bounds = window.find("right-pane").bounds();
+            point(right_bounds.left() - px(1.0), right_bounds.center().y)
+        });
+
+        // 2. Hovered: move pointer onto handle -> pill mounts with height 20px (±0.5px).
+        visual_cx.simulate_mouse_move(handle_point, None, Modifiers::default());
+        visual_cx.update(|window, cx| {
+            window.render_frame(cx);
+            let pill = window
+                .try_find(pill_id.clone())
+                .expect("gutter-resize-pill must be mounted on Hovered");
+            let h = pill.bounds().size.height.as_f32();
+            assert!(
+                (h - 20.0).abs() <= 0.5,
+                "Hovered pill height expected 20.0px (±0.5px), got {h}px"
+            );
+        });
+
+        // 3. Pressed: mouse down on handle -> pill height 28px (±0.5px).
+        visual_cx.simulate_mouse_down(handle_point, MouseButton::Left, Modifiers::default());
+        visual_cx.update(|window, cx| {
+            window.render_frame(cx);
+            let pill = window
+                .try_find(pill_id.clone())
+                .expect("gutter-resize-pill must be mounted on Pressed");
+            let h = pill.bounds().size.height.as_f32();
+            assert!(
+                (h - 28.0).abs() <= 0.5,
+                "Pressed pill height expected 28.0px (±0.5px), got {h}px"
+            );
+        });
+
+        // 4. Dragging: move pointer while holding left button -> pill height 44px (±0.5px).
+        let drag_point = point(handle_point.x + px(40.0), handle_point.y);
+        visual_cx.simulate_mouse_move(drag_point, Some(MouseButton::Left), Modifiers::default());
+        visual_cx.update(|window, cx| {
+            window.render_frame(cx);
+            let pill = window
+                .try_find(pill_id.clone())
+                .expect("gutter-resize-pill must be mounted on Dragging");
+            let h = pill.bounds().size.height.as_f32();
+            assert!(
+                (h - 44.0).abs() <= 0.5,
+                "Dragging pill height expected 44.0px (±0.5px), got {h}px"
+            );
+        });
+
+        // Release pointer after checking all four states.
+        visual_cx.simulate_mouse_up(drag_point, MouseButton::Left, Modifiers::default());
     }
 }

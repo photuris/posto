@@ -21,7 +21,7 @@ use posto_core::shortcuts::Action;
 use posto_core::store::{Address, Classified, EmailSummary, Mailbox};
 use posto_core::theme::Theme;
 
-use crate::app::{Accept, AppState, Confirm, PAGE, Shell};
+use crate::app::{Accept, AppState, Confirm, ListFilter, PAGE, Shell};
 use crate::selection::Click;
 use crate::state::Folder;
 use crate::ui_tests::{
@@ -888,10 +888,10 @@ fn unread_filter_past_first_page_focused_search_and_sync_indicator(cx: &mut Test
         "unfiltered Inbox first page must omit older unread email"
     );
     click_filter_unread(cx);
-    assert!(cx.read(|cx| state.read(cx).unread_only));
+    assert_eq!(cx.read(|cx| state.read(cx).list_filter), ListFilter::Unread);
     assert_eq!(listed_ids(cx), vec!["in-unread".to_string()]);
     click_filter_unread(cx);
-    assert!(!cx.read(|cx| state.read(cx).unread_only));
+    assert_eq!(cx.read(|cx| state.read(cx).list_filter), ListFilter::All);
     assert_eq!(listed_ids(cx).len(), PAGE as usize);
 
     // Search ("needle", newest-first)
@@ -913,6 +913,7 @@ fn unread_filter_past_first_page_focused_search_and_sync_indicator(cx: &mut Test
 
     // 2-account Unsure (newest-first)
     in_app(cx, &state, |s, cx| {
+        s.set_account_scope(None, cx);
         s.select_mailbox(Folder::Unsure, cx);
     });
     cx.run_until_parked();
@@ -941,7 +942,7 @@ fn unread_filter_past_first_page_focused_search_and_sync_indicator(cx: &mut Test
     click_filter_unread(cx);
     assert_eq!(listed_ids(cx), vec!["tr-unread".to_string()]);
 
-    // Switching folder via select_mailbox resets unread_only back to false.
+    // Switching folder via select_mailbox resets list_filter back to All.
     in_app(cx, &state, |s, cx| {
         s.select_mailbox(
             Folder::Mailbox {
@@ -952,7 +953,7 @@ fn unread_filter_past_first_page_focused_search_and_sync_indicator(cx: &mut Test
         );
     });
     cx.run_until_parked();
-    assert!(!cx.read(|cx| state.read(cx).unread_only));
+    assert_eq!(cx.read(|cx| state.read(cx).list_filter), ListFilter::All);
 
     // ── Part B: Focused search refresh + IME + single-update queued-input clear race ──
     let sidebar = cx

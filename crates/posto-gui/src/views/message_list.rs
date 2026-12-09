@@ -26,7 +26,7 @@ use gpui_kit::{
 use posto_core::classify::Tray;
 use posto_core::shortcuts::Action;
 
-use crate::app::{AppState, tray_label};
+use crate::app::{AppState, ListFilter, tray_label};
 use crate::format;
 use crate::keymap;
 use crate::selection::{Click, Selection};
@@ -888,7 +888,7 @@ impl Render for MessageListView {
                 s.list_rev,
                 s.selection.len(),
                 s.sidebar_open,
-                s.unread_only,
+                s.list_filter == ListFilter::Unread,
                 is_triage,
                 hints,
             )

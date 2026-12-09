@@ -35,6 +35,57 @@ pub fn avatar_hue(seed: &str) -> u16 {
     (hash % 360) as u16
 }
 
+/// Chronological section bucket for grouping messages in newest-first lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DateBucket {
+    /// Same calendar day as `now` (or future clock skew).
+    Today,
+    /// One calendar day before `now`.
+    Yesterday,
+    /// Two to six calendar days before `now`.
+    ThisWeek,
+    /// Seven or more calendar days before `now`, or an unparseable timestamp.
+    Older,
+}
+
+impl DateBucket {
+    /// Human-readable section heading for this bucket.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Today => "Today",
+            Self::Yesterday => "Yesterday",
+            Self::ThisWeek => "This week",
+            Self::Older => "Older",
+        }
+    }
+}
+
+/// Classifies an RFC 3339 timestamp into a [`DateBucket`] relative to `now`
+/// in the local time zone.
+pub fn date_bucket(rfc3339: &str, now: DateTime<Utc>) -> DateBucket {
+    date_bucket_in(rfc3339, now, &Local)
+}
+
+/// Classifies an RFC 3339 timestamp into a [`DateBucket`] relative to `now`
+/// in time zone `tz`.
+pub fn date_bucket_in<Tz: TimeZone>(rfc3339: &str, now: DateTime<Utc>, tz: &Tz) -> DateBucket {
+    let Ok(parsed) = DateTime::parse_from_rfc3339(rfc3339) else {
+        return DateBucket::Older;
+    };
+    let days = now
+        .with_timezone(tz)
+        .date_naive()
+        .signed_duration_since(parsed.with_timezone(tz).date_naive())
+        .num_days();
+
+    match days {
+        ..=0 => DateBucket::Today,
+        1 => DateBucket::Yesterday,
+        2..=6 => DateBucket::ThisWeek,
+        _ => DateBucket::Older,
+    }
+}
+
 /// List-row date: `HH:MM` today, a weekday name within six days, else `D/M/YYYY`.
 /// Unparsable input is returned as is.
 pub fn short_date(rfc3339: &str, now: DateTime<Utc>) -> String {
@@ -241,6 +292,103 @@ mod tests {
 
         for seed in ["", "a", "Birgitte Holm", "ho@x.io", "ÆØÅ"] {
             assert!(avatar_hue(seed) < 360);
+        }
+    }
+
+    #[test]
+    fn date_bucket_covers_boundaries_and_invalid_inputs() {
+        assert_eq!(DateBucket::Today.label(), "Today");
+        assert_eq!(DateBucket::Yesterday.label(), "Yesterday");
+        assert_eq!(DateBucket::ThisWeek.label(), "This week");
+        assert_eq!(DateBucket::Older.label(), "Older");
+
+        let utc_minus_6 = FixedOffset::west_opt(6 * 3600).unwrap();
+
+        // Timezone sensitivity: 2026-12-09T00:30:00Z is Dec 8 18:30 in UTC-06,
+        // and 2026-12-08T23:30:00Z is Dec 8 17:30 in UTC-06 -> Today in UTC-06,
+        // Yesterday in UTC.
+        let tz_now = DateTime::parse_from_rfc3339("2026-12-09T00:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let tz_msg = "2026-12-08T23:30:00Z";
+        assert_eq!(
+            date_bucket_in(tz_msg, tz_now, &utc_minus_6),
+            DateBucket::Today
+        );
+        assert_eq!(date_bucket_in(tz_msg, tz_now, &Utc), DateBucket::Yesterday);
+
+        // Same-zone midnight crossing < 24h apart must be Yesterday (calendar day, not 24h elapsed).
+        let midnight_now = DateTime::parse_from_rfc3339("2026-12-09T01:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            date_bucket_in("2026-12-08T23:00:00Z", midnight_now, &Utc),
+            DateBucket::Yesterday
+        );
+
+        // Exact day boundaries in UTC (and local wrapper sanity check).
+        let base_now = DateTime::parse_from_rfc3339("2026-12-09T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            date_bucket(&base_now.to_rfc3339(), base_now),
+            DateBucket::Today
+        );
+        assert_eq!(
+            date_bucket_in("2026-12-09T08:00:00Z", base_now, &Utc),
+            DateBucket::Today
+        );
+        assert_eq!(
+            date_bucket_in("2026-12-10T12:00:00Z", base_now, &Utc),
+            DateBucket::Today,
+            "future clock skew (-1d) must bucket as Today"
+        );
+        assert_eq!(
+            date_bucket_in("2026-12-08T12:00:00Z", base_now, &Utc),
+            DateBucket::Yesterday
+        );
+        assert_eq!(
+            date_bucket_in("2026-12-07T12:00:00Z", base_now, &Utc),
+            DateBucket::ThisWeek
+        );
+        assert_eq!(
+            date_bucket_in("2026-12-03T12:00:00Z", base_now, &Utc),
+            DateBucket::ThisWeek
+        );
+        assert_eq!(
+            date_bucket_in("2026-12-02T12:00:00Z", base_now, &Utc),
+            DateBucket::Older
+        );
+
+        // SummerTime DST boundary:
+        // In SummerTime (UTC+1 from April through October, else UTC):
+        // - 2026-04-01T23:30:00Z is 2026-04-02 00:30+01
+        // - 2026-04-01T22:30:00Z is 2026-04-01 23:30+01 -> Yesterday in SummerTime, Today in UTC.
+        // - 2026-03-31T23:30:00Z is 2026-03-31 23:30+00 -> ThisWeek (2d) relative to Apr 2 in SummerTime.
+        let dst_now = DateTime::parse_from_rfc3339("2026-04-01T23:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            date_bucket_in("2026-04-01T22:30:00Z", dst_now, &SummerTime),
+            DateBucket::Yesterday
+        );
+        assert_eq!(
+            date_bucket_in("2026-04-01T22:30:00Z", dst_now, &Utc),
+            DateBucket::Today
+        );
+        assert_eq!(
+            date_bucket_in("2026-03-31T23:30:00Z", dst_now, &SummerTime),
+            DateBucket::ThisWeek
+        );
+
+        // Unparseable inputs map to Older.
+        for bad in ["", "   ", "bad"] {
+            assert_eq!(
+                date_bucket_in(bad, base_now, &Utc),
+                DateBucket::Older,
+                "invalid input {bad:?} must map to Older"
+            );
+            assert_eq!(date_bucket(bad, base_now), DateBucket::Older);
         }
     }
 }

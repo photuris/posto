@@ -29,6 +29,8 @@ pub enum PaletteAction {
     Core(Action),
     /// Toggles the unread-only message list filter.
     ToggleUnread,
+    /// Toggles the flagged-only message list filter.
+    ToggleFlagged,
     /// Toggles serif reader mode.
     ToggleReaderMode,
     /// Opens Settings in the main pane.
@@ -148,6 +150,13 @@ fn palette_items_with_groups(
             Action::ToggleFlag,
         ));
     }
+
+    items.push(PaletteItem {
+        key: "act:toggle-flagged".into(),
+        label: "Toggle flagged filter".into(),
+        chord: None,
+        action: PaletteAction::ToggleFlagged,
+    });
 
     // Folder destinations, matching SidebarView cardinality rules.
     items.push(PaletteItem {
@@ -282,6 +291,7 @@ fn palette_icon(item: &PaletteItem, mailboxes: &[Mailbox], cx: &App) -> (IconNam
             _ => (IconName::Command, theme.muted_foreground),
         },
         PaletteAction::ToggleUnread => (IconName::Mail, theme.primary),
+        PaletteAction::ToggleFlagged => (IconName::Flag, theme.warning),
         PaletteAction::ToggleReaderMode => (IconName::BookOpen, theme.muted_foreground),
         PaletteAction::OpenSettings => (IconName::Settings, theme.muted_foreground),
         PaletteAction::GoTo(folder) => match folder {
@@ -567,6 +577,7 @@ impl CommandPalette {
             match action {
                 PaletteAction::Core(core_action) => s.dispatch(core_action, false, cx),
                 PaletteAction::ToggleUnread => s.toggle_unread_only(cx),
+                PaletteAction::ToggleFlagged => s.toggle_flagged_only(cx),
                 PaletteAction::ToggleReaderMode => {
                     s.reader_mode = !s.reader_mode;
                     cx.notify();
@@ -985,6 +996,23 @@ mod tests {
 
         // Non-matching query returns empty vec.
         assert!(palette_items("zzzz", &keymap, &cfg2, &boxes, true, true).is_empty());
+
+        // ToggleFlagged is always present and searchable via "flag".
+        assert!(
+            no_sel.iter().any(|i| {
+                i.key == "act:toggle-flagged"
+                    && i.label == "Toggle flagged filter"
+                    && i.action == PaletteAction::ToggleFlagged
+            }),
+            "ToggleFlagged must be present in palette_items even without selection"
+        );
+        let flag_matches = palette_items("flag", &keymap, &cfg1, &boxes, false, false);
+        assert!(
+            flag_matches
+                .iter()
+                .any(|i| i.action == PaletteAction::ToggleFlagged),
+            "ToggleFlagged must be searchable via 'flag'"
+        );
     }
 
     #[test]

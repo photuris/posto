@@ -26,8 +26,8 @@ use posto_core::config::{Account, Config, Secrets};
 use posto_core::provider::{Connection, Identity, MaskedEmail};
 use posto_core::shortcuts::{Action, Keymap};
 use posto_core::store::{
-    Attachment, Classified, EmailBody, EmailSummary, ListQuery, Mailbox, MailboxGroup, MsgRef,
-    Store, mailbox_groups, mailbox_path,
+    Attachment, Classified, EmailBody, EmailFilter, EmailSummary, ListQuery, Mailbox, MailboxGroup,
+    MsgRef, Store, mailbox_groups, mailbox_path,
 };
 use posto_core::theme::{self, Theme};
 use posto_core::unsubscribe::{self, Method};
@@ -349,6 +349,35 @@ type Target = (String, String, Vec<String>);
 #[cfg(test)]
 pub(crate) type ConfigWriter = std::rc::Rc<dyn Fn(&Config) -> Result<()>>;
 
+/// Message list keyword filter mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ListFilter {
+    /// Show all messages in the current folder or search.
+    #[default]
+    All,
+    /// Show only unread messages (`$seen` absent).
+    Unread,
+    /// Show only flagged messages (`$flagged` present).
+    Flagged,
+}
+
+impl ListFilter {
+    /// Converts this GUI filter mode into the core SQL [`EmailFilter`].
+    pub fn to_email_filter(self) -> EmailFilter {
+        match self {
+            Self::All => EmailFilter::default(),
+            Self::Unread => EmailFilter {
+                unread_only: true,
+                flagged_only: false,
+            },
+            Self::Flagged => EmailFilter {
+                unread_only: false,
+                flagged_only: true,
+            },
+        }
+    }
+}
+
 /// Identity of the currently displayed or requested message list query.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ListQueryIdentity {
@@ -356,8 +385,10 @@ pub(crate) struct ListQueryIdentity {
     pub(crate) folder: Option<Folder>,
     /// Trimmed search query text (empty when viewing a folder).
     pub(crate) query: String,
-    /// Whether the unread-only filter is active.
-    pub(crate) unread_only: bool,
+    /// Active keyword filter (`All`, `Unread`, or `Flagged`).
+    pub(crate) list_filter: ListFilter,
+    /// Active account scope (`None` for All Accounts).
+    pub(crate) account_scope: Option<String>,
 }
 
 /// Deterministic hold/release action for test-gated async list loads.
@@ -856,37 +887,71 @@ fn query_list(
     members: &[(String, String)],
     accounts: &[String],
     unsure_mailbox: &str,
-    unread_only: bool,
+    filter: EmailFilter,
+    account_scope: Option<&str>,
     limit: u32,
 ) -> Result<Vec<EmailSummary>> {
     if !query.is_empty() {
-        return store.search_with(None, query, unread_only, limit);
+        return store.search_filtered(account_scope, query, filter, limit);
     }
 
     match folder {
-        Some(Folder::Merged { .. }) => store.list_emails_in(
-            members,
-            &ListQuery {
-                limit,
-                unread_only,
-                ..Default::default()
-            },
-        ),
+        Some(Folder::Merged { .. }) => {
+            let scoped_members: Vec<(String, String)>;
+            let active_members = match account_scope {
+                Some(scope_id) => {
+                    scoped_members = members
+                        .iter()
+                        .filter(|(a, _)| a == scope_id)
+                        .cloned()
+                        .collect();
+
+                    if scoped_members.is_empty() {
+                        return Ok(Vec::new());
+                    }
+
+                    &scoped_members
+                }
+                None => members,
+            };
+
+            store.list_emails_in(
+                active_members,
+                &ListQuery {
+                    limit,
+                    unread_only: filter.unread_only,
+                    flagged_only: filter.flagged_only,
+                    ..Default::default()
+                },
+            )
+        }
         Some(Folder::Mailbox { account_id, id }) => store.list_emails(
             Some(account_id),
             &ListQuery {
                 mailbox_id: Some(id.clone()),
                 limit,
-                unread_only,
+                unread_only: filter.unread_only,
+                flagged_only: filter.flagged_only,
                 ..Default::default()
             },
         ),
-        Some(Folder::Triage) => store.list_triage_with(accounts, unread_only, limit, 0),
+        Some(Folder::Triage) => match account_scope {
+            Some(scope_id) => store.list_triage_filtered(&[scope_id.to_string()], filter, limit, 0),
+            None => store.list_triage_filtered(accounts, filter, limit, 0),
+        },
         Some(Folder::Unsure) => {
             let mut all = Vec::new();
+            let scoped_accounts: Vec<String>;
+            let active_accounts = match account_scope {
+                Some(scope_id) => {
+                    scoped_accounts = vec![scope_id.to_string()];
+                    &scoped_accounts
+                }
+                None => accounts,
+            };
 
-            for account in accounts {
-                let ids = store.unsure_email_ids_with(account, unsure_mailbox, unread_only)?;
+            for account in active_accounts {
+                let ids = store.unsure_email_ids_filtered(account, unsure_mailbox, filter)?;
 
                 all.extend(
                     store.list_emails_by_ids(account, &ids[..ids.len().min(limit as usize)])?,
@@ -904,10 +969,11 @@ fn query_list(
             Ok(all)
         }
         None => store.list_emails(
-            None,
+            account_scope,
             &ListQuery {
                 limit,
-                unread_only,
+                unread_only: filter.unread_only,
+                flagged_only: filter.flagged_only,
                 ..Default::default()
             },
         ),
@@ -1020,8 +1086,10 @@ pub struct AppState {
     /// Monotonic counter incremented only on explicit programmatic search replacements
     /// (`clear_search` and `select_mailbox`), separating them from external refreshes.
     pub search_replace_rev: u64,
-    /// When true, the message list filters to unread messages before `LIMIT`.
-    pub unread_only: bool,
+    /// Active keyword filter applied to the message list before `LIMIT`.
+    pub list_filter: ListFilter,
+    /// Optional enabled account slug scoping multi-account list/search views (`None` = All Accounts).
+    pub account_scope: Option<String>,
     /// Maximum number of rows loaded for the current list or search.
     pub list_limit: u32,
     /// True when the last query filled its page, so older mail may remain.
@@ -1060,6 +1128,8 @@ pub struct AppState {
     pub classified: HashMap<String, (String, bool)>,
     /// Unsure, uncorrected messages per account.
     pub unsure: BTreeMap<String, usize>,
+    /// Owed emails per enabled account (`Store::sidebar_snapshot`).
+    pub triage_by_account: BTreeMap<String, usize>,
     /// Owed emails over the enabled accounts (`Store::triage_email_ids`).
     pub triage: usize,
     /// Active confirmation dialog, if any.
@@ -1196,7 +1266,8 @@ impl AppState {
             reader_mode: false,
             search_query: String::new(),
             search_replace_rev: 0,
-            unread_only: false,
+            list_filter: ListFilter::All,
+            account_scope: None,
             list_limit: PAGE,
             has_more: false,
             composer: None,
@@ -1214,6 +1285,7 @@ impl AppState {
             palette_openings: 0,
             classified: HashMap::new(),
             unsure: BTreeMap::new(),
+            triage_by_account: BTreeMap::new(),
             triage: 0,
             confirm: None,
             menu: None,
@@ -1986,11 +2058,84 @@ impl AppState {
         }
     }
 
-    /// Selects a folder, leaving search and resetting the unread filter when
-    /// switching to a different folder.
+    /// Total triage count for the active [`Self::account_scope`] (or across all
+    /// enabled accounts when `account_scope` is `None`).
+    pub fn triage_count_for_scope(&self) -> usize {
+        match self.account_scope.as_deref() {
+            Some(id) => self.triage_by_account.get(id).copied().unwrap_or(0),
+            None => self.triage,
+        }
+    }
+
+    /// Total unsure count for the active [`Self::account_scope`] (or across all
+    /// enabled accounts when `account_scope` is `None`).
+    pub fn unsure_count_for_scope(&self) -> usize {
+        match self.account_scope.as_deref() {
+            Some(id) => self.unsure.get(id).copied().unwrap_or(0),
+            None => self.unsure.values().sum(),
+        }
+    }
+
+    /// Resolves the logical [`Folder::Merged`] group owning `(account_id, mailbox_id)`
+    /// by membership in [`Self::mailbox_groups`], falling back to `role:inbox` if
+    /// present, else [`default_folder`].
+    fn promoted_group_for_mailbox(&self, account_id: &str, mailbox_id: &str) -> Option<Folder> {
+        if let Some(group) = self.mailbox_groups().iter().find(|g| {
+            g.members
+                .iter()
+                .any(|(acc, id)| acc == account_id && id == mailbox_id)
+        }) {
+            return Some(Folder::Merged {
+                key: group.key.clone(),
+            });
+        }
+
+        if self.mailbox_groups().iter().any(|g| g.key == "role:inbox") {
+            return Some(Folder::Merged {
+                key: "role:inbox".into(),
+            });
+        }
+
+        default_folder(&self.mailboxes, &enabled_ids(&self.backend.cfg))
+    }
+
+    /// Normalizes [`Self::account_scope`] against the enabled accounts in
+    /// `self.backend.cfg`. Resets `account_scope` to `None` when at most one
+    /// account is enabled or the scoped account is no longer enabled.
+    pub fn normalize_account_scope(&mut self) -> bool {
+        let Some(id) = self.account_scope.as_deref() else {
+            return false;
+        };
+        let enabled = enabled_ids(&self.backend.cfg);
+
+        if enabled.len() <= 1 || !enabled.iter().any(|a| a == id) {
+            self.account_scope = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Selects a folder, leaving search, resetting [`Self::list_filter`] when
+    /// switching to a different folder, and syncing [`Self::account_scope`].
     pub fn select_mailbox(&mut self, folder: Folder, cx: &mut Context<Self>) {
         if self.selected_mailbox.as_ref() != Some(&folder) {
-            self.unread_only = false;
+            self.list_filter = ListFilter::All;
+        }
+
+        match &folder {
+            Folder::Mailbox { account_id, .. } => {
+                let enabled = enabled_ids(&self.backend.cfg);
+
+                if enabled.len() > 1 && enabled.iter().any(|a| a == account_id) {
+                    self.account_scope = Some(account_id.clone());
+                } else {
+                    self.account_scope = None;
+                }
+            }
+            Folder::Merged { .. } | Folder::Triage | Folder::Unsure => {
+                self.normalize_account_scope();
+            }
         }
 
         self.selected_mailbox = Some(folder);
@@ -2004,12 +2149,77 @@ impl AppState {
         self.reload_list(cx).detach();
     }
 
-    /// Toggles the unread-only message list filter and reloads from the first page.
-    pub fn toggle_unread_only(&mut self, cx: &mut Context<Self>) {
-        self.unread_only = !self.unread_only;
+    /// Switches [`Self::list_filter`] to `filter`, resetting to the first page
+    /// and reloading asynchronously when changed. No-op when unchanged.
+    pub fn set_list_filter(&mut self, filter: ListFilter, cx: &mut Context<Self>) {
+        if self.list_filter == filter {
+            return;
+        }
+
+        self.list_filter = filter;
         self.list_limit = PAGE;
         self.bump_list_rev();
         cx.notify();
+        self.reload_list(cx).detach();
+    }
+
+    /// Toggles the unread-only message list filter (`Unread <-> All`).
+    pub fn toggle_unread_only(&mut self, cx: &mut Context<Self>) {
+        let next = if self.list_filter == ListFilter::Unread {
+            ListFilter::All
+        } else {
+            ListFilter::Unread
+        };
+
+        self.set_list_filter(next, cx);
+    }
+
+    /// Toggles the flagged-only message list filter (`Flagged <-> All`).
+    pub fn toggle_flagged_only(&mut self, cx: &mut Context<Self>) {
+        let next = if self.list_filter == ListFilter::Flagged {
+            ListFilter::All
+        } else {
+            ListFilter::Flagged
+        };
+
+        self.set_list_filter(next, cx);
+    }
+
+    /// Sets [`Self::account_scope`] (`None` for All Accounts or `Some(id)` for
+    /// one enabled account in multi-account mode), promoting any single-account
+    /// [`Folder::Mailbox`] that no longer matches the new scope to its logical
+    /// [`Folder::Merged`] group.
+    pub fn set_account_scope(&mut self, scope: Option<String>, cx: &mut Context<Self>) {
+        let enabled = enabled_ids(&self.backend.cfg);
+        let target = if enabled.len() > 1 {
+            scope.filter(|id| !id.trim().is_empty() && enabled.iter().any(|a| a == id))
+        } else {
+            None
+        };
+        let next_mailbox = if enabled.len() > 1 {
+            match &self.selected_mailbox {
+                Some(Folder::Mailbox { account_id, id })
+                    if target.as_deref() != Some(account_id.as_str()) =>
+                {
+                    self.promoted_group_for_mailbox(account_id, id)
+                }
+                other => other.clone(),
+            }
+        } else {
+            self.selected_mailbox.clone()
+        };
+
+        if self.account_scope == target && self.selected_mailbox == next_mailbox {
+            return;
+        }
+
+        self.account_scope = target;
+        self.selected_mailbox = next_mailbox;
+        self.list_limit = PAGE;
+        self.bump_list_rev();
+        self.bump_sidebar_rev();
+        self.cancel_prefetch();
+        self.change_selection(|s| *s = Selection::default(), true, cx);
         self.reload_list(cx).detach();
     }
 
@@ -3271,13 +3481,16 @@ impl AppState {
         }
 
         let unsure: BTreeMap<String, usize> = snap.unsure.into_iter().collect();
-        let triage: usize = snap.triage.values().sum();
+        let triage_by_account: BTreeMap<String, usize> = snap.triage.into_iter().collect();
+        let triage: usize = triage_by_account.values().sum();
 
         self.mailboxes = all;
         self.mailbox_groups_cache = groups;
         self.inbox_unread_cache = inbox_unread_count(&self.mailboxes, &accounts);
         self.unsure = unsure;
+        self.triage_by_account = triage_by_account;
         self.triage = triage;
+        self.normalize_account_scope();
         self.bump_list_rev();
         self.bump_sidebar_rev();
         cx.notify();
@@ -3296,7 +3509,8 @@ impl AppState {
             Err(e) => return self.set_error(format!("Could not read counts: {e}"), cx),
         };
         let unsure: BTreeMap<String, usize> = snap.unsure.into_iter().collect();
-        let triage: usize = snap.triage.values().sum();
+        let triage_by_account: BTreeMap<String, usize> = snap.triage.into_iter().collect();
+        let triage: usize = triage_by_account.values().sum();
         let mut changed = false;
 
         if self.unsure != unsure {
@@ -3304,8 +3518,9 @@ impl AppState {
             changed = true;
         }
 
-        if self.triage != triage {
+        if self.triage != triage || self.triage_by_account != triage_by_account {
             self.triage = triage;
+            self.triage_by_account = triage_by_account;
             self.bump_list_rev();
             changed = true;
         }
@@ -3341,12 +3556,13 @@ impl AppState {
     }
 
     /// Captures the active query identity from `selected_mailbox`, `search_query`,
-    /// and `unread_only`.
+    /// `list_filter`, and `account_scope`.
     fn current_list_query(&self) -> ListQueryIdentity {
         ListQueryIdentity {
             folder: self.selected_mailbox.clone(),
             query: self.search_query.trim().to_string(),
-            unread_only: self.unread_only,
+            list_filter: self.list_filter,
+            account_scope: self.account_scope.clone(),
         }
     }
 
@@ -3413,7 +3629,8 @@ impl AppState {
                 &members,
                 &accounts,
                 &unsure_mailbox,
-                bg_identity.unread_only,
+                bg_identity.list_filter.to_email_filter(),
+                bg_identity.account_scope.as_deref(),
                 limit,
             )
             .map(|list| {
@@ -3467,7 +3684,8 @@ impl AppState {
                 if s.list_gen != generation
                     || s.search_query.trim() != identity.query
                     || s.selected_mailbox != identity.folder
-                    || s.unread_only != identity.unread_only
+                    || s.list_filter != identity.list_filter
+                    || s.account_scope != identity.account_scope
                 {
                     return None;
                 }
@@ -3532,14 +3750,16 @@ impl AppState {
             &members,
             &accounts,
             &unsure_mailbox,
-            identity.unread_only,
+            identity.list_filter.to_email_filter(),
+            identity.account_scope.as_deref(),
             limit,
         );
 
         if self.list_gen != generation
             || self.search_query.trim() != identity.query
             || self.selected_mailbox != identity.folder
-            || self.unread_only != identity.unread_only
+            || self.list_filter != identity.list_filter
+            || self.account_scope != identity.account_scope
         {
             return;
         }
