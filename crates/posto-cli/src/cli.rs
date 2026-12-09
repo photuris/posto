@@ -227,8 +227,11 @@ pub enum EmailCmd {
         /// Only unread emails.
         #[arg(long)]
         unread: bool,
+        /// Only flagged emails.
+        #[arg(long)]
+        flagged: bool,
         /// Only emails still owed a reply or action (the GUI's Triage), oldest first.
-        #[arg(long, conflicts_with_all = ["mailbox", "unread"])]
+        #[arg(long, conflicts_with_all = ["mailbox", "unread", "flagged"])]
         triage: bool,
     },
     /// Show one email with its body (fetched and cached if needed); an id found in several accounts needs `--account`.

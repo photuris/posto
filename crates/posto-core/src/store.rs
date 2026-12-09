@@ -87,6 +87,10 @@ macro_rules! unread_sql {
 
 const UNREAD_SQL: &str = unread_sql!();
 
+/// SQL predicate: true when the email `e` has the `$flagged` keyword.
+const FLAGGED_SQL: &str =
+    "EXISTS (SELECT 1 FROM json_each(e.keywords_json) WHERE value = '$flagged')";
+
 /// Rowid-keyed delete from `emails_fts`.
 const FTS_DELETE_SQL: &str = "DELETE FROM emails_fts WHERE rowid = ?1";
 
@@ -343,6 +347,15 @@ pub struct SidebarSnapshot {
     pub triage: HashMap<String, usize>,
 }
 
+/// Keyword filters applied in SQL before ordering and paging.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct EmailFilter {
+    /// Only emails without `$seen`.
+    pub unread_only: bool,
+    /// Only emails with `$flagged`.
+    pub flagged_only: bool,
+}
+
 /// Parameters of [`Store::list_emails`].
 #[derive(Clone, Debug, Default)]
 pub struct ListQuery {
@@ -357,6 +370,8 @@ pub struct ListQuery {
     pub offset: u32,
     /// Only emails without `$seen`.
     pub unread_only: bool,
+    /// Only emails with `$flagged`.
+    pub flagged_only: bool,
 }
 
 /// One async lock per `(account, email)` being changed.
@@ -600,18 +615,31 @@ fn find_top_level_mailbox<'a>(mailboxes: &'a [Mailbox], wanted_lower: &str) -> O
         .min_by(|a, b| (a.sort_order, &a.id).cmp(&(b.sort_order, &b.id)))
 }
 
+/// Conjunctive SQL `AND` clauses for `filter`.
+fn filter_clauses(filter: EmailFilter) -> String {
+    let mut out = String::new();
+
+    if filter.unread_only {
+        out.push_str(" AND ");
+        out.push_str(UNREAD_SQL);
+    }
+
+    if filter.flagged_only {
+        out.push_str(" AND ");
+        out.push_str(FLAGGED_SQL);
+    }
+
+    out
+}
+
 /// Shared `FROM ... WHERE ...` clause for unsure email queries and counts.
-fn unsure_where_sql(unread_only: bool) -> String {
-    let unread = if unread_only {
-        format!(" AND {UNREAD_SQL}")
-    } else {
-        String::new()
-    };
+fn unsure_where_sql(filter: EmailFilter) -> String {
+    let filters = filter_clauses(filter);
 
     format!(
         "FROM emails e \
          JOIN classified c ON c.account_id = e.account_id AND c.email_id = e.id \
-         WHERE e.account_id = ?1 AND c.unsure = 1 AND c.corrected_tray IS NULL{unread} \
+         WHERE e.account_id = ?1 AND c.unsure = 1 AND c.corrected_tray IS NULL{filters} \
          AND (c.applied = 0 OR EXISTS (SELECT 1 FROM email_mailboxes em \
              WHERE em.account_id = e.account_id AND em.email_id = e.id \
              AND em.mailbox_id = ?2))"
@@ -824,7 +852,7 @@ fn enqueue(conn: &Connection, account: &str, ids: &[String]) -> rusqlite::Result
 }
 
 /// Shared `FROM ... WHERE ...` clause for triage email queries and counts.
-fn triage_where_sql(unread_only: bool) -> String {
+fn triage_where_sql(filter: EmailFilter) -> String {
     // `alias` is in a mailbox of its own account with one of `roles`.
     let in_role = |alias: &str, roles: &str| {
         format!(
@@ -843,15 +871,11 @@ fn triage_where_sql(unread_only: bool) -> String {
         in_role("r", "'sent'"),
     );
     let (draft, flagged, answered) = (has("$draft"), has("$flagged"), has("$answered"));
-    let unread = if unread_only {
-        format!(" AND {UNREAD_SQL}")
-    } else {
-        String::new()
-    };
+    let filters = filter_clauses(filter);
 
     format!(
         "FROM emails e WHERE e.account_id = ?1 \
-         AND {inbox} AND NOT {junked} AND NOT {draft}{unread} \
+         AND {inbox} AND NOT {junked} AND NOT {draft}{filters} \
          AND ({flagged} OR (NOT {answered} \
            AND NOT (e.thread_id <> '' AND EXISTS (SELECT 1 FROM emails r \
              WHERE r.account_id = e.account_id AND r.thread_id = e.thread_id \
@@ -863,11 +887,11 @@ fn triage_where_sql(unread_only: bool) -> String {
     )
 }
 
-/// Builds the SQL query for [`Store::triage_email_ids_with`].
-fn triage_email_ids_sql(unread_only: bool) -> String {
+/// Builds the SQL query for [`Store::triage_email_ids_filtered`].
+fn triage_email_ids_sql(filter: EmailFilter) -> String {
     format!(
         "SELECT e.id {} ORDER BY e.received_at, e.id",
-        triage_where_sql(unread_only)
+        triage_where_sql(filter)
     )
 }
 
@@ -876,13 +900,9 @@ fn list_emails_sql(
     account_scoped: bool,
     mailbox_filter: Option<bool>,
     role_filter: bool,
-    unread_only: bool,
+    filter: EmailFilter,
 ) -> String {
-    let unread = if unread_only {
-        format!(" AND {UNREAD_SQL}")
-    } else {
-        String::new()
-    };
+    let filters = filter_clauses(filter);
     let trash_exclusion = " AND NOT EXISTS (SELECT 1 FROM email_mailboxes em2 \
          JOIN mailboxes m2 ON m2.account_id = em2.account_id AND m2.id = em2.mailbox_id \
          WHERE em2.account_id = e.account_id AND em2.email_id = e.id \
@@ -904,7 +924,7 @@ fn list_emails_sql(
             format!(
                 "SELECT {EMAIL_COLS} FROM email_mailboxes em \
                  JOIN emails e ON e.account_id = em.account_id AND e.id = em.email_id \
-                 WHERE em.account_id = ?1 AND em.mailbox_id = ?2{hide}{role}{unread} \
+                 WHERE em.account_id = ?1 AND em.mailbox_id = ?2{hide}{role}{filters} \
                  ORDER BY e.received_at DESC, e.account_id, e.id LIMIT ?4 OFFSET ?5"
             )
         }
@@ -914,7 +934,7 @@ fn list_emails_sql(
             format!(
                 "SELECT {EMAIL_COLS} FROM email_mailboxes em \
                  JOIN emails e ON e.account_id = em.account_id AND e.id = em.email_id \
-                 WHERE em.account_id = ?1 AND em.mailbox_id = ?2{hide}{unread} \
+                 WHERE em.account_id = ?1 AND em.mailbox_id = ?2{hide}{filters} \
                  ORDER BY e.received_at DESC, e.account_id, e.id LIMIT ?3 OFFSET ?4"
             )
         }
@@ -931,7 +951,7 @@ fn list_emails_sql(
                      OR NOT EXISTS (SELECT 1 FROM email_mailboxes em2 \
                          JOIN mailboxes m2 ON m2.account_id = em2.account_id AND m2.id = em2.mailbox_id \
                          WHERE em2.account_id = e.account_id AND em2.email_id = e.id \
-                         AND m2.role IN ('trash', 'junk'))){role}{unread} \
+                         AND m2.role IN ('trash', 'junk'))){role}{filters} \
                  ORDER BY e.received_at DESC, e.account_id, e.id LIMIT ?3 OFFSET ?4"
             )
         }
@@ -946,7 +966,7 @@ fn list_emails_sql(
                      OR NOT EXISTS (SELECT 1 FROM email_mailboxes em2 \
                          JOIN mailboxes m2 ON m2.account_id = em2.account_id AND m2.id = em2.mailbox_id \
                          WHERE em2.account_id = e.account_id AND em2.email_id = e.id \
-                         AND m2.role IN ('trash', 'junk'))){unread} \
+                         AND m2.role IN ('trash', 'junk'))){filters} \
                  ORDER BY e.received_at DESC, e.account_id, e.id LIMIT ?2 OFFSET ?3"
             )
         }
@@ -955,7 +975,7 @@ fn list_emails_sql(
 
             format!(
                 "SELECT {EMAIL_COLS} FROM emails e \
-                 WHERE e.account_id = ?1{role}{unread} \
+                 WHERE e.account_id = ?1{role}{filters} \
                  ORDER BY e.received_at DESC, e.account_id, e.id LIMIT ?3 OFFSET ?4"
             )
         }
@@ -965,21 +985,21 @@ fn list_emails_sql(
                  WHERE EXISTS (SELECT 1 FROM email_mailboxes em \
                      JOIN mailboxes m ON m.account_id = em.account_id AND m.id = em.mailbox_id \
                      WHERE em.account_id = e.account_id AND em.email_id = e.id \
-                     AND m.role = ?1){unread} \
+                     AND m.role = ?1){filters} \
                  ORDER BY e.received_at DESC, e.account_id, e.id LIMIT ?2 OFFSET ?3"
             )
         }
         (true, None, false) => {
             format!(
                 "SELECT {EMAIL_COLS} FROM emails e \
-                 WHERE e.account_id = ?1{unread} \
+                 WHERE e.account_id = ?1{filters} \
                  ORDER BY e.received_at DESC, e.account_id, e.id LIMIT ?2 OFFSET ?3"
             )
         }
         (false, None, false) => {
             format!(
                 "SELECT {EMAIL_COLS} FROM emails e \
-                 WHERE 1=1{unread} \
+                 WHERE 1=1{filters} \
                  ORDER BY e.received_at DESC, e.account_id, e.id LIMIT ?1 OFFSET ?2"
             )
         }
@@ -1404,8 +1424,14 @@ impl Store {
         }
 
         let wanted_unsure = unsure_mailbox.to_lowercase();
-        let unsure_sql = format!("SELECT COUNT(*) {}", unsure_where_sql(false));
-        let triage_sql = format!("SELECT COUNT(*) {}", triage_where_sql(false));
+        let unsure_sql = format!(
+            "SELECT COUNT(*) {}",
+            unsure_where_sql(EmailFilter::default())
+        );
+        let triage_sql = format!(
+            "SELECT COUNT(*) {}",
+            triage_where_sql(EmailFilter::default())
+        );
         let mut conn = self.read_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let mut snapshot = SidebarSnapshot {
@@ -2011,24 +2037,24 @@ impl Store {
     /// and uncorrected, newest first. Once applied, the message must also
     /// still be in the top-level mailbox `unsure_mailbox` (found as
     /// [`Store::top_level_mailbox_by_name`] does): taking the label off, here
-    /// or in another client, settles it. When `unread_only` is true, only
-    /// unread emails are returned.
+    /// or in another client, settles it. `filter` restricts the result to
+    /// unread and/or flagged emails in SQL.
     ///
     /// # Errors
     ///
     /// Returns an error on database failure.
-    pub fn unsure_email_ids_with(
+    pub fn unsure_email_ids_filtered(
         &self,
         account: &str,
         unsure_mailbox: &str,
-        unread_only: bool,
+        filter: EmailFilter,
     ) -> Result<Vec<String>> {
         let label = self
             .top_level_mailbox_by_name(account, unsure_mailbox)?
             .map(|m| m.id);
         let sql = format!(
             "SELECT e.id {} ORDER BY e.received_at DESC, e.id",
-            unsure_where_sql(unread_only)
+            unsure_where_sql(filter)
         );
         let conn = self.read_conn();
         let mut stmt = conn.prepare_cached(&sql)?;
@@ -2041,13 +2067,39 @@ impl Store {
     /// and uncorrected, newest first. Once applied, the message must also
     /// still be in the top-level mailbox `unsure_mailbox` (found as
     /// [`Store::top_level_mailbox_by_name`] does): taking the label off, here
+    /// or in another client, settles it. When `unread_only` is true, only
+    /// unread emails are returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub fn unsure_email_ids_with(
+        &self,
+        account: &str,
+        unsure_mailbox: &str,
+        unread_only: bool,
+    ) -> Result<Vec<String>> {
+        self.unsure_email_ids_filtered(
+            account,
+            unsure_mailbox,
+            EmailFilter {
+                unread_only,
+                flagged_only: false,
+            },
+        )
+    }
+
+    /// Ids of the cached emails of `account` whose classification is unsure
+    /// and uncorrected, newest first. Once applied, the message must also
+    /// still be in the top-level mailbox `unsure_mailbox` (found as
+    /// [`Store::top_level_mailbox_by_name`] does): taking the label off, here
     /// or in another client, settles it.
     ///
     /// # Errors
     ///
     /// Returns an error on database failure.
     pub fn unsure_email_ids(&self, account: &str, unsure_mailbox: &str) -> Result<Vec<String>> {
-        self.unsure_email_ids_with(account, unsure_mailbox, false)
+        self.unsure_email_ids_filtered(account, unsure_mailbox, EmailFilter::default())
     }
 
     /// The ids of `account`'s emails the user still owes something, oldest
@@ -2056,13 +2108,17 @@ impl Store {
     /// (effective tray `needs_reply`, or uncorrected, not spam and `action` at
     /// least [`crate::classify::ACTION_AT`]). Answered: `$answered`, or a later
     /// email of the same (non-empty) thread in a sent mailbox of the account.
-    /// When `unread_only` is true, only unread emails are included.
+    /// `filter` restricts the result to unread and/or flagged emails in SQL.
     ///
     /// # Errors
     ///
     /// Returns an error on database failure.
-    pub fn triage_email_ids_with(&self, account: &str, unread_only: bool) -> Result<Vec<String>> {
-        let sql = triage_email_ids_sql(unread_only);
+    pub fn triage_email_ids_filtered(
+        &self,
+        account: &str,
+        filter: EmailFilter,
+    ) -> Result<Vec<String>> {
+        let sql = triage_email_ids_sql(filter);
         let conn = self.read_conn();
         let mut stmt = conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(params![account, crate::classify::ACTION_AT], |r| r.get(0))?;
@@ -2071,13 +2127,67 @@ impl Store {
     }
 
     /// The ids of `account`'s emails the user still owes something, oldest
-    /// first (`received_at`, then id); see [`Store::triage_email_ids_with`].
+    /// first (`received_at`, then id); see [`Store::triage_email_ids_filtered`].
+    /// When `unread_only` is true, only unread emails are included.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub fn triage_email_ids_with(&self, account: &str, unread_only: bool) -> Result<Vec<String>> {
+        self.triage_email_ids_filtered(
+            account,
+            EmailFilter {
+                unread_only,
+                flagged_only: false,
+            },
+        )
+    }
+
+    /// The ids of `account`'s emails the user still owes something, oldest
+    /// first (`received_at`, then id); see [`Store::triage_email_ids_filtered`].
     ///
     /// # Errors
     ///
     /// Returns an error on database failure.
     pub fn triage_email_ids(&self, account: &str) -> Result<Vec<String>> {
-        self.triage_email_ids_with(account, false)
+        self.triage_email_ids_filtered(account, EmailFilter::default())
+    }
+
+    /// The owed emails (see [`Store::triage_email_ids_filtered`]) of `accounts`,
+    /// merged oldest first: `received_at` ascending, then account id, then
+    /// email id; `offset` rows skipped, at most `limit` (0 means 200). `filter`
+    /// is applied in SQL before sorting and paging. Accounts outside the slice
+    /// are never listed; the slice order does not matter.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub fn list_triage_filtered(
+        &self,
+        accounts: &[String],
+        filter: EmailFilter,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<EmailSummary>> {
+        let limit = if limit == 0 { DEFAULT_LIMIT } else { limit };
+        let mut rows: Vec<EmailSummary> = Vec::new();
+        let mut seen = HashSet::new();
+
+        for account in accounts.iter().filter(|a| seen.insert(*a)) {
+            let ids = self.triage_email_ids_filtered(account, filter)?;
+
+            rows.extend(self.list_emails_by_ids(account, &ids)?);
+        }
+
+        rows.sort_by(|a, b| {
+            (&a.received_at, &a.account_id, &a.id).cmp(&(&b.received_at, &b.account_id, &b.id))
+        });
+
+        Ok(rows
+            .into_iter()
+            .skip(offset as usize)
+            .take(limit as usize)
+            .collect())
     }
 
     /// The owed emails (see [`Store::triage_email_ids_with`]) of `accounts`,
@@ -2097,25 +2207,15 @@ impl Store {
         limit: u32,
         offset: u32,
     ) -> Result<Vec<EmailSummary>> {
-        let limit = if limit == 0 { DEFAULT_LIMIT } else { limit };
-        let mut rows: Vec<EmailSummary> = Vec::new();
-        let mut seen = HashSet::new();
-
-        for account in accounts.iter().filter(|a| seen.insert(*a)) {
-            let ids = self.triage_email_ids_with(account, unread_only)?;
-
-            rows.extend(self.list_emails_by_ids(account, &ids)?);
-        }
-
-        rows.sort_by(|a, b| {
-            (&a.received_at, &a.account_id, &a.id).cmp(&(&b.received_at, &b.account_id, &b.id))
-        });
-
-        Ok(rows
-            .into_iter()
-            .skip(offset as usize)
-            .take(limit as usize)
-            .collect())
+        self.list_triage_filtered(
+            accounts,
+            EmailFilter {
+                unread_only,
+                flagged_only: false,
+            },
+            limit,
+            offset,
+        )
     }
 
     /// The owed emails (see [`Store::triage_email_ids`]) of `accounts`, merged
@@ -2132,7 +2232,7 @@ impl Store {
         limit: u32,
         offset: u32,
     ) -> Result<Vec<EmailSummary>> {
-        self.list_triage_with(accounts, false, limit, offset)
+        self.list_triage_filtered(accounts, EmailFilter::default(), limit, offset)
     }
 
     /// Ids of every email of `account` in `mailbox_id`, newest first.
@@ -2573,12 +2673,11 @@ impl Store {
             (None, Some(_)) => Some(false),
             (_, None) => None,
         };
-        let sql = list_emails_sql(
-            account.is_some(),
-            mailbox_filter,
-            q.role.is_some(),
-            q.unread_only,
-        );
+        let filter = EmailFilter {
+            unread_only: q.unread_only,
+            flagged_only: q.flagged_only,
+        };
+        let sql = list_emails_sql(account.is_some(), mailbox_filter, q.role.is_some(), filter);
         let mut stmt = conn.prepare_cached(&sql)?;
         let rows = match (account, q.mailbox_id.as_deref(), q.role.as_deref()) {
             (Some(acc), Some(mb), Some(role)) => {
@@ -2636,8 +2735,12 @@ impl Store {
             .map(|(a, m)| (a.as_str(), m.as_str()))
             .filter(|pair| seen_members.insert(*pair))
             .collect();
-        let role_sql = list_emails_sql(true, Some(true), false, q.unread_only);
-        let label_sql = list_emails_sql(true, Some(false), false, q.unread_only);
+        let filter = EmailFilter {
+            unread_only: q.unread_only,
+            flagged_only: q.flagged_only,
+        };
+        let role_sql = list_emails_sql(true, Some(true), false, filter);
+        let label_sql = list_emails_sql(true, Some(false), false, filter);
         let mut rows: Vec<EmailSummary> = Vec::new();
 
         {
@@ -2864,17 +2967,17 @@ impl Store {
     }
 
     /// Full-text search, newest first; `account` `None` searches every
-    /// account. When `unread_only` is true, unread filtering is applied in SQL
-    /// before `limit`. Unparseable queries match nothing.
+    /// account. `filter` is applied in SQL before `limit`. Unparseable queries
+    /// match nothing.
     ///
     /// # Errors
     ///
     /// Returns an error on database failure other than a bad query.
-    pub fn search_with(
+    pub fn search_filtered(
         &self,
         account: Option<&str>,
         query: &str,
-        unread_only: bool,
+        filter: EmailFilter,
         limit: u32,
     ) -> Result<Vec<EmailSummary>> {
         let fts = fts_query(query);
@@ -2884,16 +2987,12 @@ impl Store {
         }
 
         let limit = if limit == 0 { DEFAULT_LIMIT } else { limit };
-        let unread = if unread_only {
-            format!(" AND {UNREAD_SQL}")
-        } else {
-            String::new()
-        };
+        let filters = filter_clauses(filter);
         let conn = self.read_conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT {EMAIL_COLS} FROM emails_fts \
              JOIN emails e ON e.rowid = emails_fts.rowid \
-             WHERE emails_fts MATCH ?1 AND (?3 IS NULL OR e.account_id = ?3){unread} \
+             WHERE emails_fts MATCH ?1 AND (?3 IS NULL OR e.account_id = ?3){filters} \
              ORDER BY e.received_at DESC, e.account_id, e.id LIMIT ?2"
         ))?;
         let rows = stmt
@@ -2908,6 +3007,31 @@ impl Store {
     }
 
     /// Full-text search, newest first; `account` `None` searches every
+    /// account. When `unread_only` is true, unread filtering is applied in SQL
+    /// before `limit`. Unparseable queries match nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure other than a bad query.
+    pub fn search_with(
+        &self,
+        account: Option<&str>,
+        query: &str,
+        unread_only: bool,
+        limit: u32,
+    ) -> Result<Vec<EmailSummary>> {
+        self.search_filtered(
+            account,
+            query,
+            EmailFilter {
+                unread_only,
+                flagged_only: false,
+            },
+            limit,
+        )
+    }
+
+    /// Full-text search, newest first; `account` `None` searches every
     /// account. Unparseable queries match nothing.
     ///
     /// # Errors
@@ -2919,7 +3043,7 @@ impl Store {
         query: &str,
         limit: u32,
     ) -> Result<Vec<EmailSummary>> {
-        self.search_with(account, query, false, limit)
+        self.search_filtered(account, query, EmailFilter::default(), limit)
     }
 
     /// Per-mailbox `(id, total, unread)` of `account`, computed from the emails table.
@@ -4758,7 +4882,7 @@ mod tests {
 
         let conn = store.read_conn();
 
-        let triage_plan = explain_plan(&conn, &triage_email_ids_sql(false));
+        let triage_plan = explain_plan(&conn, &triage_email_ids_sql(EmailFilter::default()));
 
         assert!(
             triage_plan.contains("emails_account_thread"),
@@ -4776,7 +4900,10 @@ mod tests {
             "unexpected full SCAN on classified:\n{class_plan}"
         );
 
-        let list_plan = explain_plan(&conn, &list_emails_sql(true, None, false, false));
+        let list_plan = explain_plan(
+            &conn,
+            &list_emails_sql(true, None, false, EmailFilter::default()),
+        );
 
         assert!(
             list_plan.contains("emails_account_received"),
@@ -5727,6 +5854,7 @@ mod tests {
                     limit: 0,
                     offset: 0,
                     unread_only: false,
+                    flagged_only: false,
                 },
             )
             .unwrap();
@@ -5807,6 +5935,777 @@ mod tests {
         assert!(
             mmap_of(&ro_store.conn()) >= 67_108_864,
             "read-only store connection must enable mmap_size >= 64 MiB"
+        );
+    }
+
+    #[test]
+    fn flagged_filter_core_queries_handle_conjunction_paging_isolation_and_edges() {
+        let store = Store::open_memory().unwrap();
+
+        store
+            .upsert_mailboxes(&[
+                mailbox_of("a", "a-in", "Inbox", Some("inbox")),
+                mailbox_of("a", "a-tr", "Trash", Some("trash")),
+                mailbox_of("a", "lbl1", "Label One", None),
+                mailbox_of("a", "lbl2", "Label Two", None),
+                mailbox_of("a", "a-u", "Unsure", None),
+                mailbox_of("b", "b-in", "Inbox", Some("inbox")),
+                mailbox_of("b", "b-tr", "Trash", Some("trash")),
+                mailbox_of("b", "b-lbl", "Label One", None),
+                mailbox_of("b", "b-u", "Unsure", None),
+            ])
+            .unwrap();
+
+        let make_email = |account: &str,
+                          id: &str,
+                          at: &str,
+                          subject: &str,
+                          mbs: &[&str],
+                          kws: &[&str],
+                          size: i64,
+                          has_attachment: bool,
+                          thread_id: &str| {
+            let mut e = email_in(account, id, at, subject, mbs);
+            e.keywords = kws.iter().map(|s| s.to_string()).collect();
+            e.size = size;
+            e.has_attachment = has_attachment;
+            e.thread_id = thread_id.into();
+            e
+        };
+
+        store
+            .upsert_emails(&[
+                // Newer plain read fillers in account "a".
+                make_email(
+                    "a",
+                    "a_plain1",
+                    "2026-10-10T10:00:00Z",
+                    "beacon newest filler 1",
+                    &["a-in"],
+                    &["$seen"],
+                    410,
+                    true,
+                    "th-a-plain1",
+                ),
+                make_email(
+                    "a",
+                    "a_plain2",
+                    "2026-10-09T10:00:00Z",
+                    "beacon newest filler 2",
+                    &["a-in", "lbl1"],
+                    &["$seen"],
+                    520,
+                    false,
+                    "th-a-plain2",
+                ),
+                // Unread-only in "a" (also classifier-owed + unsure).
+                make_email(
+                    "a",
+                    "a_unread",
+                    "2026-10-08T10:00:00Z",
+                    "beacon unread only",
+                    &["a-in", "lbl1", "a-u"],
+                    &[],
+                    630,
+                    true,
+                    "th-a-unread",
+                ),
+                // Flagged + unread in "a", shared between lbl1 and lbl2.
+                make_email(
+                    "a",
+                    "a_both",
+                    "2026-10-07T10:00:00Z",
+                    "beacon unread flagged shared",
+                    &["a-in", "lbl1", "lbl2", "a-u"],
+                    &["$flagged"],
+                    740,
+                    true,
+                    "th-a-both",
+                ),
+                // Competing flagged + unread in account "b".
+                make_email(
+                    "b",
+                    "b_both",
+                    "2026-10-06T10:00:00Z",
+                    "beacon b unread flagged",
+                    &["b-in", "b-lbl", "b-u"],
+                    &["$flagged"],
+                    850,
+                    false,
+                    "th-b-both",
+                ),
+                // Older flagged-only read email past limit = 2 in "a".
+                make_email(
+                    "a",
+                    "a_flag_read",
+                    "2026-10-05T10:00:00Z",
+                    "beacon older flagged read",
+                    &["a-in", "lbl2", "a-u"],
+                    &["$seen", "$flagged"],
+                    960,
+                    true,
+                    "th-a-flag-read",
+                ),
+                // Trashed flagged unread in lbl1 + a-tr (hidden in label view, visible in Trash).
+                make_email(
+                    "a",
+                    "a_tr_flag",
+                    "2026-10-04T10:00:00Z",
+                    "other trashed flagged",
+                    &["lbl1", "a-tr"],
+                    &["$flagged"],
+                    1070,
+                    false,
+                    "th-a-tr-flag",
+                ),
+                // Same-timestamp competing triage rows: (a, z) must sort before (b, a).
+                make_email(
+                    "a",
+                    "z",
+                    "2026-10-01T10:00:00Z",
+                    "tie row a",
+                    &["a-in"],
+                    &["$seen", "$flagged"],
+                    1180,
+                    true,
+                    "th-tie-a",
+                ),
+                make_email(
+                    "b",
+                    "a",
+                    "2026-10-01T10:00:00Z",
+                    "tie row b",
+                    &["b-in"],
+                    &["$seen", "$flagged"],
+                    1290,
+                    false,
+                    "th-tie-b",
+                ),
+            ])
+            .unwrap();
+
+        let cls = |account: &str, id: &str, tray: &str, unsure: bool| Classified {
+            account_id: account.into(),
+            email_id: id.into(),
+            tray: tray.into(),
+            probs: BTreeMap::new(),
+            urgency: 3,
+            personal: 0.7,
+            action: 0.0,
+            unsure,
+            model: "jev-test".into(),
+            input_tokens: 42,
+            classified_at: "2026-10-10T11:00:00Z".into(),
+            corrected_tray: None,
+            applied: true,
+            apply_error: None,
+        };
+
+        for row in [
+            cls("a", "a_plain2", "needs_reply", false),
+            cls("a", "a_unread", "needs_reply", true),
+            cls("a", "a_both", "receipts", true),
+            cls("a", "a_flag_read", "receipts", true),
+            cls("b", "b_both", "receipts", true),
+        ] {
+            store.put_classification(&row).unwrap();
+        }
+
+        let r = |acc: &str, id: &str| MsgRef::new(acc, id);
+        let refs = |rows: Vec<EmailSummary>| -> Vec<MsgRef> {
+            rows.into_iter().map(|e| e.msg_ref()).collect()
+        };
+
+        let f_none = EmailFilter::default();
+        let f_unread = EmailFilter {
+            unread_only: true,
+            flagged_only: false,
+        };
+        let f_flagged = EmailFilter {
+            unread_only: false,
+            flagged_only: true,
+        };
+        let f_both = EmailFilter {
+            unread_only: true,
+            flagged_only: true,
+        };
+
+        // ── 1. list_emails ─────────────────────────────────────────────────
+        let list_refs = |acc: Option<&str>, q: ListQuery| refs(store.list_emails(acc, &q).unwrap());
+
+        // Account-scoped ("a"), all four filter states have distinct expected sequences.
+        assert_eq!(
+            list_refs(Some("a"), ListQuery::default()),
+            vec![
+                r("a", "a_plain1"),
+                r("a", "a_plain2"),
+                r("a", "a_unread"),
+                r("a", "a_both"),
+                r("a", "a_flag_read"),
+                r("a", "a_tr_flag"),
+                r("a", "z"),
+            ]
+        );
+        assert_eq!(
+            list_refs(
+                Some("a"),
+                ListQuery {
+                    unread_only: true,
+                    ..Default::default()
+                }
+            ),
+            vec![r("a", "a_unread"), r("a", "a_both"), r("a", "a_tr_flag")]
+        );
+        assert_eq!(
+            list_refs(
+                Some("a"),
+                ListQuery {
+                    flagged_only: true,
+                    ..Default::default()
+                }
+            ),
+            vec![
+                r("a", "a_both"),
+                r("a", "a_flag_read"),
+                r("a", "a_tr_flag"),
+                r("a", "z"),
+            ]
+        );
+        assert_eq!(
+            list_refs(
+                Some("a"),
+                ListQuery {
+                    unread_only: true,
+                    flagged_only: true,
+                    ..Default::default()
+                }
+            ),
+            vec![r("a", "a_both"), r("a", "a_tr_flag")]
+        );
+
+        // SQL filtering happens before LIMIT/OFFSET: limit = 2 finds a_flag_read past page 1.
+        assert_eq!(
+            list_refs(
+                Some("a"),
+                ListQuery {
+                    flagged_only: true,
+                    limit: 2,
+                    offset: 0,
+                    ..Default::default()
+                }
+            ),
+            vec![r("a", "a_both"), r("a", "a_flag_read")]
+        );
+        assert_eq!(
+            list_refs(
+                Some("a"),
+                ListQuery {
+                    flagged_only: true,
+                    limit: 2,
+                    offset: 1,
+                    ..Default::default()
+                }
+            ),
+            vec![r("a", "a_flag_read"), r("a", "a_tr_flag")]
+        );
+
+        // Unified (None) covers both accounts with (received_at DESC, account_id ASC, id ASC).
+        assert_eq!(
+            list_refs(
+                None,
+                ListQuery {
+                    flagged_only: true,
+                    ..Default::default()
+                }
+            ),
+            vec![
+                r("a", "a_both"),
+                r("b", "b_both"),
+                r("a", "a_flag_read"),
+                r("a", "a_tr_flag"),
+                r("a", "z"),
+                r("b", "a"),
+            ]
+        );
+        assert_eq!(
+            list_refs(
+                None,
+                ListQuery {
+                    unread_only: true,
+                    flagged_only: true,
+                    ..Default::default()
+                }
+            ),
+            vec![r("a", "a_both"), r("b", "b_both"), r("a", "a_tr_flag")]
+        );
+
+        // Mailbox-scoped (role and label) + role-scoped + combined mailbox+role arms.
+        assert_eq!(
+            list_refs(
+                Some("a"),
+                ListQuery {
+                    mailbox_id: Some("lbl1".into()),
+                    flagged_only: true,
+                    ..Default::default()
+                }
+            ),
+            vec![r("a", "a_both")]
+        );
+        assert_eq!(
+            list_refs(
+                Some("a"),
+                ListQuery {
+                    mailbox_id: Some("a-tr".into()),
+                    flagged_only: true,
+                    ..Default::default()
+                }
+            ),
+            vec![r("a", "a_tr_flag")]
+        );
+        assert_eq!(
+            list_refs(
+                Some("a"),
+                ListQuery {
+                    mailbox_id: Some("lbl1".into()),
+                    role: Some("inbox".into()),
+                    flagged_only: true,
+                    ..Default::default()
+                }
+            ),
+            vec![r("a", "a_both")]
+        );
+        assert_eq!(
+            list_refs(
+                Some("a"),
+                ListQuery {
+                    role: Some("inbox".into()),
+                    flagged_only: true,
+                    limit: 2,
+                    ..Default::default()
+                }
+            ),
+            vec![r("a", "a_both"), r("a", "a_flag_read")]
+        );
+        assert_eq!(
+            list_refs(
+                None,
+                ListQuery {
+                    role: Some("inbox".into()),
+                    flagged_only: true,
+                    ..Default::default()
+                }
+            ),
+            vec![
+                r("a", "a_both"),
+                r("b", "b_both"),
+                r("a", "a_flag_read"),
+                r("a", "z"),
+                r("b", "a"),
+            ]
+        );
+        assert_eq!(
+            list_refs(
+                None,
+                ListQuery {
+                    mailbox_id: Some("lbl1".into()),
+                    flagged_only: true,
+                    ..Default::default()
+                }
+            ),
+            vec![r("a", "a_both")]
+        );
+        assert_eq!(
+            list_refs(
+                None,
+                ListQuery {
+                    mailbox_id: Some("lbl1".into()),
+                    role: Some("inbox".into()),
+                    flagged_only: true,
+                    ..Default::default()
+                }
+            ),
+            vec![r("a", "a_both")]
+        );
+        // Empty and whitespace account inputs return empty without error.
+        assert!(
+            list_refs(
+                Some(""),
+                ListQuery {
+                    flagged_only: true,
+                    ..Default::default()
+                }
+            )
+            .is_empty()
+        );
+        assert!(
+            list_refs(
+                Some("   "),
+                ListQuery {
+                    flagged_only: true,
+                    ..Default::default()
+                }
+            )
+            .is_empty()
+        );
+
+        // ── 2. list_emails_in (role and label arms + dedup + edges) ────────
+        let role_members = members(&[("a", "a-in"), ("b", "b-in")]);
+        let label_members = members(&[("a", "lbl1"), ("a", "lbl2"), ("b", "b-lbl")]);
+
+        assert_eq!(
+            refs(
+                store
+                    .list_emails_in(
+                        &role_members,
+                        &ListQuery {
+                            flagged_only: true,
+                            ..Default::default()
+                        }
+                    )
+                    .unwrap()
+            ),
+            vec![
+                r("a", "a_both"),
+                r("b", "b_both"),
+                r("a", "a_flag_read"),
+                r("a", "z"),
+                r("b", "a"),
+            ]
+        );
+        assert_eq!(
+            refs(
+                store
+                    .list_emails_in(
+                        &role_members,
+                        &ListQuery {
+                            flagged_only: true,
+                            limit: 2,
+                            offset: 1,
+                            ..Default::default()
+                        }
+                    )
+                    .unwrap()
+            ),
+            vec![r("b", "b_both"), r("a", "a_flag_read")]
+        );
+        assert_eq!(
+            refs(
+                store
+                    .list_emails_in(
+                        &role_members,
+                        &ListQuery {
+                            unread_only: true,
+                            flagged_only: true,
+                            ..Default::default()
+                        }
+                    )
+                    .unwrap()
+            ),
+            vec![r("a", "a_both"), r("b", "b_both")]
+        );
+
+        // Label arm: a_both shared across lbl1 & lbl2 is deduplicated; a_tr_flag is hidden.
+        assert_eq!(
+            refs(
+                store
+                    .list_emails_in(&label_members, &ListQuery::default())
+                    .unwrap()
+            ),
+            vec![
+                r("a", "a_plain2"),
+                r("a", "a_unread"),
+                r("a", "a_both"),
+                r("b", "b_both"),
+                r("a", "a_flag_read"),
+            ]
+        );
+        assert_eq!(
+            refs(
+                store
+                    .list_emails_in(
+                        &label_members,
+                        &ListQuery {
+                            flagged_only: true,
+                            ..Default::default()
+                        }
+                    )
+                    .unwrap()
+            ),
+            vec![r("a", "a_both"), r("b", "b_both"), r("a", "a_flag_read")]
+        );
+        assert_eq!(
+            refs(
+                store
+                    .list_emails_in(
+                        &label_members,
+                        &ListQuery {
+                            unread_only: true,
+                            flagged_only: true,
+                            ..Default::default()
+                        }
+                    )
+                    .unwrap()
+            ),
+            vec![r("a", "a_both"), r("b", "b_both")]
+        );
+        assert_eq!(
+            refs(
+                store
+                    .list_emails_in(
+                        &label_members,
+                        &ListQuery {
+                            flagged_only: true,
+                            limit: 2,
+                            offset: 1,
+                            ..Default::default()
+                        }
+                    )
+                    .unwrap()
+            ),
+            vec![r("b", "b_both"), r("a", "a_flag_read")]
+        );
+        // Duplicate, empty, and whitespace members.
+        assert_eq!(
+            refs(
+                store
+                    .list_emails_in(
+                        &members(&[("a", "lbl1"), ("a", "lbl1"), ("a", "lbl2")]),
+                        &ListQuery {
+                            flagged_only: true,
+                            ..Default::default()
+                        }
+                    )
+                    .unwrap()
+            ),
+            vec![r("a", "a_both"), r("a", "a_flag_read")]
+        );
+        assert!(
+            store
+                .list_emails_in(
+                    &[],
+                    &ListQuery {
+                        flagged_only: true,
+                        ..Default::default()
+                    }
+                )
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .list_emails_in(
+                    &members(&[("   ", "   ")]),
+                    &ListQuery {
+                        flagged_only: true,
+                        ..Default::default()
+                    }
+                )
+                .unwrap()
+                .is_empty()
+        );
+
+        // ── 3. search_filtered ─────────────────────────────────────────────
+        assert_eq!(
+            refs(store.search_filtered(None, "beacon", f_none, 20).unwrap()),
+            vec![
+                r("a", "a_plain1"),
+                r("a", "a_plain2"),
+                r("a", "a_unread"),
+                r("a", "a_both"),
+                r("b", "b_both"),
+                r("a", "a_flag_read"),
+            ]
+        );
+        assert_eq!(
+            refs(store.search_filtered(None, "beacon", f_unread, 20).unwrap()),
+            vec![r("a", "a_unread"), r("a", "a_both"), r("b", "b_both")]
+        );
+        assert_eq!(
+            refs(
+                store
+                    .search_filtered(None, "beacon", f_flagged, 20)
+                    .unwrap()
+            ),
+            vec![r("a", "a_both"), r("b", "b_both"), r("a", "a_flag_read")]
+        );
+        assert_eq!(
+            refs(store.search_filtered(None, "beacon", f_both, 20).unwrap()),
+            vec![r("a", "a_both"), r("b", "b_both")]
+        );
+        // limit = 1 finds older flagged match past page 1; Some("a") excludes "b".
+        assert_eq!(
+            refs(store.search_filtered(None, "beacon", f_none, 1).unwrap()),
+            vec![r("a", "a_plain1")]
+        );
+        assert_eq!(
+            refs(store.search_filtered(None, "beacon", f_flagged, 1).unwrap()),
+            vec![r("a", "a_both")]
+        );
+        assert_eq!(
+            refs(
+                store
+                    .search_filtered(Some("a"), "beacon", f_flagged, 20)
+                    .unwrap()
+            ),
+            vec![r("a", "a_both"), r("a", "a_flag_read")]
+        );
+        // Empty and whitespace queries / accounts.
+        assert!(
+            store
+                .search_filtered(None, "", f_flagged, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .search_filtered(None, "   ", f_flagged, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .search_filtered(Some(""), "beacon", f_flagged, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .search_filtered(Some("   "), "beacon", f_flagged, 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        // ── 4. triage_email_ids_filtered & list_triage_filtered ────────────
+        assert_eq!(
+            store.triage_email_ids_filtered("a", f_none).unwrap(),
+            ["z", "a_flag_read", "a_both", "a_unread", "a_plain2"]
+        );
+        assert_eq!(
+            store.triage_email_ids_filtered("a", f_unread).unwrap(),
+            ["a_both", "a_unread"]
+        );
+        assert_eq!(
+            store.triage_email_ids_filtered("a", f_flagged).unwrap(),
+            ["z", "a_flag_read", "a_both"]
+        );
+        assert_eq!(
+            store.triage_email_ids_filtered("a", f_both).unwrap(),
+            ["a_both"]
+        );
+        assert!(
+            store
+                .triage_email_ids_filtered("", f_flagged)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .triage_email_ids_filtered("   ", f_flagged)
+                .unwrap()
+                .is_empty()
+        );
+
+        let ab = vec!["a".to_string(), "b".to_string()];
+        let ba = vec!["b".to_string(), "a".to_string()];
+        let expected_flagged_triage = vec![
+            r("a", "z"),
+            r("b", "a"),
+            r("a", "a_flag_read"),
+            r("b", "b_both"),
+            r("a", "a_both"),
+        ];
+
+        assert_eq!(
+            refs(store.list_triage_filtered(&ab, f_flagged, 20, 0).unwrap()),
+            expected_flagged_triage
+        );
+        assert_eq!(
+            refs(store.list_triage_filtered(&ba, f_flagged, 20, 0).unwrap()),
+            expected_flagged_triage
+        );
+        assert_eq!(
+            refs(store.list_triage_filtered(&ba, f_both, 20, 0).unwrap()),
+            vec![r("b", "b_both"), r("a", "a_both")]
+        );
+        // Offset = 1 and past page 1 under reversed account input.
+        assert_eq!(
+            refs(store.list_triage_filtered(&ba, f_flagged, 2, 1).unwrap()),
+            vec![r("b", "a"), r("a", "a_flag_read")]
+        );
+        assert_eq!(
+            refs(store.list_triage_filtered(&ba, f_flagged, 2, 2).unwrap()),
+            vec![r("a", "a_flag_read"), r("b", "b_both")]
+        );
+        // Duplicate, empty, and whitespace accounts.
+        assert_eq!(
+            refs(
+                store
+                    .list_triage_filtered(&["a".into(), "a".into()], f_flagged, 20, 0)
+                    .unwrap()
+            ),
+            vec![r("a", "z"), r("a", "a_flag_read"), r("a", "a_both")]
+        );
+        assert!(
+            store
+                .list_triage_filtered(&[], f_flagged, 20, 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .list_triage_filtered(&["   ".into()], f_flagged, 20, 0)
+                .unwrap()
+                .is_empty()
+        );
+
+        // ── 5. unsure_email_ids_filtered ───────────────────────────────────
+        assert_eq!(
+            store
+                .unsure_email_ids_filtered("a", "Unsure", f_none)
+                .unwrap(),
+            ["a_unread", "a_both", "a_flag_read"]
+        );
+        assert_eq!(
+            store
+                .unsure_email_ids_filtered("a", "Unsure", f_unread)
+                .unwrap(),
+            ["a_unread", "a_both"]
+        );
+        assert_eq!(
+            store
+                .unsure_email_ids_filtered("a", "Unsure", f_flagged)
+                .unwrap(),
+            ["a_both", "a_flag_read"]
+        );
+        assert_eq!(
+            store
+                .unsure_email_ids_filtered("a", "Unsure", f_both)
+                .unwrap(),
+            ["a_both"]
+        );
+        assert_eq!(
+            store
+                .unsure_email_ids_filtered("b", "Unsure", f_flagged)
+                .unwrap(),
+            ["b_both"]
+        );
+        assert!(
+            store
+                .unsure_email_ids_filtered("a", "", f_flagged)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .unsure_email_ids_filtered("", "Unsure", f_flagged)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .unsure_email_ids_filtered("   ", "Unsure", f_flagged)
+                .unwrap()
+                .is_empty()
         );
     }
 }

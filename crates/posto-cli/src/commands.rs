@@ -541,6 +541,7 @@ pub fn email_list(
     limit: u32,
     offset: u32,
     unread: bool,
+    flagged: bool,
     triage: bool,
 ) -> Result<Value> {
     let cfg = Config::load()?;
@@ -562,6 +563,7 @@ pub fn email_list(
         limit,
         offset,
         unread_only: unread,
+        flagged_only: flagged,
         ..ListQuery::default()
     };
 

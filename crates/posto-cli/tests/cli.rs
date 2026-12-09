@@ -1307,3 +1307,48 @@ fn classify_senders_and_forget_sender() {
     let bad = sb.run_with(&["classify", "forget-sender", "   "], None);
     assert_eq!(bad.status.code(), Some(2));
 }
+
+#[test]
+fn email_list_flagged_cli_flag() {
+    let sb = Sandbox::seeded();
+    let list_ids = |args: &[&str]| -> Vec<String> {
+        let out = sb.run_with(args, None);
+
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "{args:?} wrote stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let v: Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
+
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    assert_eq!(
+        list_ids(&["email", "list", "--flagged"]),
+        ["fx-11", "fx-03", "fx-07"]
+    );
+    assert_eq!(
+        list_ids(&["email", "list", "--unread", "--flagged"]),
+        ["fx-11", "fx-03"]
+    );
+    assert_eq!(
+        list_ids(&["email", "list", "--mailbox", "Inbox", "--flagged"]),
+        ["fx-11", "fx-03", "fx-07"]
+    );
+
+    let conflict = sb.run_with(&["email", "list", "--triage", "--flagged"], None);
+
+    assert_eq!(conflict.status.code(), Some(2));
+}
