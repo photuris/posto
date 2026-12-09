@@ -33,8 +33,8 @@ use crate::selection::{Click, Selection};
 use crate::state::{Folder, row_key};
 use crate::theme::{ensure_contrast_on, mix_hsla};
 use crate::views::{
-    HEAD, RADIUS_MD, RADIUS_SM, avatar_colors, categorical_color, pill_colors, sidebar, text,
-    tray_color,
+    HEAD, RADIUS_MD, RADIUS_SM, SHEET_RADIUS, TRAY_GAP, avatar_colors, categorical_color,
+    pill_colors, sheet_border_color, sidebar, text, tray_color,
 };
 
 /// Stepped-down subject ink for read rows, clamped to at least 4.5:1 WCAG AA
@@ -872,7 +872,15 @@ impl MessageListView {
 impl Render for MessageListView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let today = chrono::Local::now().date_naive();
-        let (list_rev, picked, sidebar_open, unread_only, is_triage_empty, empty_hints) = {
+        let (
+            list_rev,
+            picked,
+            sidebar_open,
+            enabled_account_count,
+            unread_only,
+            is_triage_empty,
+            empty_hints,
+        ) = {
             let s = self.state.read(cx);
             let searching = !s.search_query.trim().is_empty();
             let is_triage = s.selected_mailbox == Some(Folder::Triage) && !searching;
@@ -888,11 +896,15 @@ impl Render for MessageListView {
                 s.list_rev,
                 s.selection.len(),
                 s.sidebar_open,
+                s.backend.cfg.accounts_enabled().count(),
                 s.list_filter == ListFilter::Unread,
                 is_triage,
                 hints,
             )
         };
+        let has_scope_bar = enabled_account_count > 1;
+        let show_local_toggle = !sidebar_open && !has_scope_bar;
+        let sheet_top = if has_scope_bar { 0.0 } else { TRAY_GAP };
 
         if self.cache_key != Some((list_rev, today)) {
             self.rebuild_cache(list_rev, today, cx);
@@ -911,12 +923,12 @@ impl Render for MessageListView {
             .flex_none()
             .h(px(HEAD))
             .pr(px(12.0))
-            .pl(px(if sidebar_open { 12.0 } else { 8.0 }))
+            .pl(px(if show_local_toggle { 8.0 } else { 12.0 }))
             .gap(px(10.0))
             .items_center()
             .border_b_1()
             .border_color(cx.theme().border)
-            .when(!sidebar_open, |this| {
+            .when(show_local_toggle, |this| {
                 this.child(sidebar::sidebar_open_button(self.state.clone()))
             })
             .child(
@@ -1030,16 +1042,31 @@ impl Render for MessageListView {
             .test_support()
             .size_full()
             .overflow_hidden()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child(head)
+            .pt(px(sheet_top))
+            .pb(px(TRAY_GAP))
+            .pl(px(if sidebar_open { 0.0 } else { TRAY_GAP }))
+            .pr(px(TRAY_GAP / 2.0))
+            .bg(cx.theme().sidebar)
             .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .child(body)
-                    .vertical_scrollbar(&self.scroll_handle),
+                v_flex()
+                    .id("message-list-sheet")
+                    .test_support()
+                    .size_full()
+                    .overflow_hidden()
+                    .rounded(px(SHEET_RADIUS))
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(sheet_border_color(cx.theme()))
+                    .text_color(cx.theme().foreground)
+                    .child(head)
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .child(body)
+                            .vertical_scrollbar(&self.scroll_handle),
+                    ),
             )
     }
 }

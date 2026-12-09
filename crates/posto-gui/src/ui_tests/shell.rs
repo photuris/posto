@@ -2480,3 +2480,622 @@ fn remapped_escape_plain_and_modified_close_palette_without_breaking_search(
         "plain remapped Escape chord 'q' must still type 'q' into Search"
     );
 }
+
+#[gpui_kit::test]
+fn account_scope_strip_and_sidebar_disclosure_chevron(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseDownEvent, MouseUpEvent, PlatformInput};
+
+    let assert_sheet_geometry = |cx: &mut TestAppContext, window: AnyWindowHandle, label: &str| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            let list_sheet = window.find("message-list-sheet").bounds();
+            let reader_sheet = window.find("reader-sheet").bounds();
+            let gap = reader_sheet.origin.x.as_f32()
+                - (list_sheet.origin.x.as_f32() + list_sheet.size.width.as_f32());
+
+            assert!(
+                (gap - 6.0).abs() <= 1.0,
+                "{label}: expected 6.0px horizontal gap between message-list-sheet and reader-sheet, got {gap}px"
+            );
+            assert!(
+                (list_sheet.origin.y.as_f32() - reader_sheet.origin.y.as_f32()).abs() <= 1.0,
+                "{label}: sheet top Y mismatch: list={}, reader={}",
+                list_sheet.origin.y.as_f32(),
+                reader_sheet.origin.y.as_f32()
+            );
+            assert!(
+                (list_sheet.bottom().as_f32() - reader_sheet.bottom().as_f32()).abs() <= 1.0,
+                "{label}: sheet bottom Y mismatch: list={}, reader={}",
+                list_sheet.bottom().as_f32(),
+                reader_sheet.bottom().as_f32()
+            );
+        })
+        .unwrap();
+    };
+
+    let assert_collapsed_toggle_uniqueness =
+        |cx: &mut TestAppContext,
+         window: AnyWindowHandle,
+         state: &Entity<AppState>,
+         check_mail_sheets: bool,
+         label: &str| {
+            // Collapse sidebar.
+            if cx.read(|cx| state.read(cx).sidebar_open) {
+                in_app(cx, state, |s, cx| s.toggle_sidebar(cx));
+                cx.run_until_parked();
+            }
+
+            // Mail view (collapsed): exactly one #show-sidebar.
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let toggles = window.find_all("show-sidebar");
+                assert_eq!(
+                    toggles.len(),
+                    1,
+                    "{label} (mail, collapsed): expected exactly 1 #show-sidebar, found {}",
+                    toggles.len()
+                );
+            })
+            .unwrap();
+
+            if check_mail_sheets {
+                assert_sheet_geometry(cx, window, &format!("{label} (collapsed)"));
+            }
+
+            // Settings normal view (collapsed): #settings-sheet mounted, exactly one #show-sidebar.
+            in_app(cx, state, |s, cx| s.open_settings(cx));
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(
+                    window.try_find("settings-sheet").is_some(),
+                    "{label} (settings, collapsed): #settings-sheet must be mounted"
+                );
+                let toggles = window.find_all("show-sidebar");
+                assert_eq!(
+                    toggles.len(),
+                    1,
+                    "{label} (settings, collapsed): expected exactly 1 #show-sidebar, found {}",
+                    toggles.len()
+                );
+            })
+            .unwrap();
+
+            // Settings config_error branch (collapsed): #settings-sheet + #settings-error mounted,
+            // still exactly one #show-sidebar.
+            in_app(cx, state, |s, cx| {
+                s.backend.config_error = Some("simulated invalid config.toml".into());
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("settings-sheet").is_some(),
+                "{label} (settings config_error, collapsed): #settings-sheet must be mounted"
+            );
+            assert!(
+                window.try_find("settings-error").is_some(),
+                "{label} (settings config_error, collapsed): #settings-error must be mounted"
+            );
+            let toggles = window.find_all("show-sidebar");
+            assert_eq!(
+                toggles.len(),
+                1,
+                "{label} (settings config_error, collapsed): expected exactly 1 #show-sidebar, found {}",
+                toggles.len()
+            );
+        })
+        .unwrap();
+
+            // Restore clean state and reopen sidebar.
+            in_app(cx, state, |s, cx| {
+                s.backend.config_error = None;
+                s.show_settings = false;
+                s.toggle_sidebar(cx);
+            });
+            cx.run_until_parked();
+        };
+
+    // ── 1. Single-account mode: scope bar absent, 6px sheet gutter, exact pane widths,
+    //       grouped toolbar capsules, and custom gutter resize handle states ──
+    let (window1, state1, _order1) = seeded_shell(Config::default(), cx);
+
+    assert_sheet_geometry(cx, window1, "single-account open");
+
+    cx.update_window(window1, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("account-scope-bar").is_none(),
+            "single-account mode must not render #account-scope-bar"
+        );
+
+        let sidebar_w = window.find("sidebar").bounds().size.width.as_f32().round() as u32;
+        let list_w = window
+            .find("message-list")
+            .bounds()
+            .size
+            .width
+            .as_f32()
+            .round() as u32;
+        assert_eq!(sidebar_w, 220, "sidebar outer width must remain 220px");
+        assert_eq!(list_w, 360, "message-list outer width must remain 360px");
+
+        let reply_cap = window.find("toolbar-reply-capsule");
+        let disp_cap = window.find("toolbar-disposition-capsule");
+        assert!(
+            reply_cap.path().contains(&ElementId::from("toolbar")),
+            "#toolbar-reply-capsule must be mounted inside #toolbar"
+        );
+        assert!(
+            disp_cap.path().contains(&ElementId::from("toolbar")),
+            "#toolbar-disposition-capsule must be mounted inside #toolbar"
+        );
+        assert!(
+            window
+                .find((ElementId::from("tool"), "Reply"))
+                .path()
+                .contains(&ElementId::from("toolbar-reply-capsule")),
+            "Reply button must live inside #toolbar-reply-capsule"
+        );
+        assert!(
+            window
+                .find((ElementId::from("tool"), "Delete"))
+                .path()
+                .contains(&ElementId::from("toolbar-disposition-capsule")),
+            "Delete button must live inside #toolbar-disposition-capsule"
+        );
+    })
+    .unwrap();
+
+    // ── 2. Custom gutter resizer verification (Idle -> Hovered -> Pressed -> Dragging) ──
+    let panes_line = (ElementId::from("gutter-resize-line"), "panes");
+    let panes_pill = (ElementId::from("gutter-resize-pill"), "panes");
+    let mail_line = (ElementId::from("gutter-resize-line"), "mail-panes");
+    let mail_pill = (ElementId::from("gutter-resize-pill"), "mail-panes");
+
+    cx.update_window(window1, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(panes_line.clone()).is_some(),
+            "gutter-resize-line for 'panes' must be mounted at Idle"
+        );
+        assert!(
+            window.try_find(mail_line.clone()).is_some(),
+            "gutter-resize-line for 'mail-panes' must be mounted at Idle"
+        );
+        assert!(
+            window.try_find(panes_pill.clone()).is_none(),
+            "gutter-resize-pill for 'panes' must be absent at Idle"
+        );
+        assert!(
+            window.try_find(mail_pill.clone()).is_none(),
+            "gutter-resize-pill for 'mail-panes' must be absent at Idle"
+        );
+    })
+    .unwrap();
+
+    for (tag, is_sidebar) in [("panes", true), ("mail-panes", false)] {
+        let line_id = (ElementId::from("gutter-resize-line"), tag);
+        let pill_id = (ElementId::from("gutter-resize-pill"), tag);
+        let before_width = cx.read(|cx| {
+            let s = state1.read(cx);
+            if is_sidebar {
+                s.sidebar_width
+            } else {
+                s.list_width
+            }
+        });
+
+        let center = cx
+            .update_window(window1, |_, window, cx| {
+                window.render_frame(cx);
+                window.find(line_id.clone()).bounds().center()
+            })
+            .unwrap();
+
+        // Hovered -> 20.0px pill
+        cx.update_window(window1, |_, window, cx| {
+            window.pointer_move(center, None, cx);
+            window.render_frame(cx);
+            let pill = window
+                .try_find(pill_id.clone())
+                .unwrap_or_else(|| panic!("gutter-resize-pill ({tag}) must mount on Hovered"));
+            let h = pill.bounds().size.height.as_f32();
+            assert!(
+                (h - 20.0).abs() <= 0.5,
+                "{tag} Hovered pill height expected 20.0px (±0.5px), got {h}px"
+            );
+        })
+        .unwrap();
+
+        // Pressed -> 28.0px pill
+        cx.update_window(window1, |_, window, cx| {
+            window.pointer_down(center, MouseButton::Left, cx);
+            window.render_frame(cx);
+            let pill = window
+                .try_find(pill_id.clone())
+                .unwrap_or_else(|| panic!("gutter-resize-pill ({tag}) must mount on Pressed"));
+            let h = pill.bounds().size.height.as_f32();
+            assert!(
+                (h - 28.0).abs() <= 0.5,
+                "{tag} Pressed pill height expected 28.0px (±0.5px), got {h}px"
+            );
+        })
+        .unwrap();
+
+        // Dragging -> 44.0px pill + pane resizes (first move starts drag, second moves panel)
+        let mid = Point::new(center.x + px(15.0), center.y);
+        let target = Point::new(center.x + px(30.0), center.y);
+        cx.update_window(window1, |_, window, cx| {
+            window.pointer_move(mid, Some(MouseButton::Left), cx);
+            window.render_frame(cx);
+            window.pointer_move(target, Some(MouseButton::Left), cx);
+            window.render_frame(cx);
+            let pill = window
+                .try_find(pill_id.clone())
+                .unwrap_or_else(|| panic!("gutter-resize-pill ({tag}) must mount on Dragging"));
+            let h = pill.bounds().size.height.as_f32();
+            assert!(
+                (h - 44.0).abs() <= 0.5,
+                "{tag} Dragging pill height expected 44.0px (±0.5px), got {h}px"
+            );
+            window.pointer_up(target, MouseButton::Left, cx);
+            window.pointer_move(Point::new(px(10.0), px(10.0)), None, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let after_width = cx.read(|cx| {
+            let s = state1.read(cx);
+            if is_sidebar {
+                s.sidebar_width
+            } else {
+                s.list_width
+            }
+        });
+        assert!(
+            after_width >= before_width + 25 && after_width <= before_width + 35,
+            "{tag} drag by +30px should resize width from {before_width} to ~{}, got {after_width}",
+            before_width + 30
+        );
+        cx.update_window(window1, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find(pill_id).is_none(),
+                "{tag} gutter-resize-pill must disappear after returning to Idle"
+            );
+        })
+        .unwrap();
+    }
+
+    // ── 3a. Collapsed sidebar + Settings toggle uniqueness (1 enabled account) ──
+    assert_collapsed_toggle_uniqueness(cx, window1, &state1, true, "1-account");
+
+    // ── 3b. Collapsed sidebar + Settings toggle uniqueness (0 enabled accounts) ──
+    let mut cfg0 = Config::default();
+    cfg0.sync.refresh_minutes = 0;
+    cfg0.accounts[0].enabled = false;
+    let mut ui0 = backend_with(cfg0);
+    ui0.ui_test = true;
+    let (window0, state0) = setup(ui0, cx);
+    cx.update_window(window0, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("account-scope-bar").is_none(),
+            "0-account mode must not render #account-scope-bar"
+        );
+    })
+    .unwrap();
+    assert_collapsed_toggle_uniqueness(cx, window0, &state0, true, "0-account");
+
+    // ── 4. Multi-account scope strip + disclosure chevron stop-propagation (2 enabled accounts) ──
+    let mut cfg2 = Config::default();
+    cfg2.sync.refresh_minutes = 0;
+    cfg2.accounts = vec![
+        {
+            let mut a = Account::new("a", "a@example.com");
+            a.name = "Alpha".into();
+            a
+        },
+        {
+            let mut b = Account::new("b", "b@example.com");
+            b.name = "Beta".into();
+            b
+        },
+    ];
+    let mut ui2 = backend_with(cfg2);
+    ui2.ui_test = true;
+    ui2.store
+        .upsert_mailboxes(&[
+            Mailbox {
+                account_id: "a".into(),
+                id: "in-a".into(),
+                name: "Inbox".into(),
+                role: Some("inbox".into()),
+                parent_id: None,
+                sort_order: 0,
+                total: 2,
+                unread: 1,
+            },
+            Mailbox {
+                account_id: "b".into(),
+                id: "in-b".into(),
+                name: "Inbox".into(),
+                role: Some("inbox".into()),
+                parent_id: None,
+                sort_order: 0,
+                total: 2,
+                unread: 1,
+            },
+        ])
+        .unwrap();
+
+    let make_email = |acc: &str, id: &str, ts: &str, mb: &str, kw: &[&str]| EmailSummary {
+        account_id: acc.into(),
+        id: id.into(),
+        thread_id: format!("t-{acc}-{id}"),
+        received_at: ts.into(),
+        from: vec![Address {
+            name: Some(format!("Sender {acc}")),
+            email: format!("{acc}@example.com"),
+        }],
+        to: vec![],
+        cc: vec![],
+        subject: format!("Subject {acc} {id}"),
+        preview: format!("Preview {acc} {id}"),
+        size: 128,
+        has_attachment: false,
+        mailbox_ids: vec![mb.into()],
+        keywords: kw.iter().map(|s| (*s).to_string()).collect(),
+    };
+
+    ui2.store
+        .upsert_emails(&[
+            make_email("a", "a1", "2026-12-09T10:00:00Z", "in-a", &["$flagged"]),
+            make_email("a", "a2", "2026-12-09T09:00:00Z", "in-a", &["$seen"]),
+            make_email("b", "b1", "2026-12-09T11:00:00Z", "in-b", &["$flagged"]),
+            make_email("b", "b2", "2026-12-09T08:00:00Z", "in-b", &["$seen"]),
+        ])
+        .unwrap();
+
+    let (window2, state2) = setup(ui2, cx);
+
+    assert_sheet_geometry(cx, window2, "2-account open");
+
+    let scope_a = (ElementId::from("scope-account"), SharedString::from("a"));
+    let scope_b = (ElementId::from("scope-account"), SharedString::from("b"));
+
+    cx.update_window(window2, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("account-scope-bar").is_some());
+        assert!(window.try_find("scope-all").is_some());
+        assert!(window.try_find(scope_a.clone()).is_some());
+        assert!(window.try_find(scope_b.clone()).is_some());
+    })
+    .unwrap();
+
+    // Click account "b" scope pill -> scopes strictly to "b".
+    cx.update_window(window2, |_, window, cx| {
+        window.click(scope_b.clone(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.read(|cx| {
+        let s = state2.read(cx);
+        assert_eq!(s.account_scope.as_deref(), Some("b"));
+        assert_eq!(s.emails.len(), 2, "scoped account 'b' should list 2 emails");
+        assert!(
+            s.emails.iter().all(|e| e.account_id == "b"),
+            "all listed emails must belong to scoped account 'b'"
+        );
+    });
+
+    // Click #scope-all -> restores None and lists both accounts.
+    cx.update_window(window2, |_, window, cx| {
+        window.click("scope-all", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.read(|cx| {
+        let s = state2.read(cx);
+        assert_eq!(s.account_scope, None);
+        assert_eq!(s.emails.len(), 4, "All Accounts should list all 4 emails");
+        assert!(s.emails.iter().any(|e| e.account_id == "a"));
+        assert!(s.emails.iter().any(|e| e.account_id == "b"));
+    });
+
+    // ── 3c. Collapsed sidebar + Settings toggle uniqueness (2 enabled accounts) ──
+    assert_collapsed_toggle_uniqueness(cx, window2, &state2, true, "2-account");
+
+    // ── 5. Disclosure chevron stop-propagation & single/double-click on group row ──
+    in_app(cx, &state2, |s, cx| {
+        s.select_mailbox(Folder::Triage, cx);
+    });
+    cx.run_until_parked();
+    in_app(cx, &state2, |s, cx| {
+        s.set_list_filter(ListFilter::Flagged, cx);
+    });
+    cx.run_until_parked();
+
+    let first_triage_key = cx.read(|cx| {
+        let order = state2.read(cx).list_order();
+        assert!(
+            !order.is_empty(),
+            "Triage + Flagged must contain flagged messages"
+        );
+        order[0].clone()
+    });
+    in_app(cx, &state2, |s, cx| {
+        s.click_email(&first_triage_key, Click::Plain, cx);
+    });
+    cx.run_until_parked();
+
+    let (before_ref, before_gen) = cx.read(|cx| {
+        let s = state2.read(cx);
+        assert_eq!(s.selected_mailbox, Some(Folder::Triage));
+        assert_eq!(s.list_filter, ListFilter::Flagged);
+        let sel = s.selected_ref();
+        assert!(sel.is_some());
+        (sel, s.list_gen)
+    });
+
+    let toggle_inbox = (
+        ElementId::from("folder-toggle"),
+        SharedString::from("role:inbox"),
+    );
+    let sub_a = (
+        ElementId::from("folder"),
+        SharedString::from(format!(
+            "{:?}",
+            Folder::Mailbox {
+                account_id: "a".into(),
+                id: "in-a".into(),
+            }
+        )),
+    );
+    let sub_b = (
+        ElementId::from("folder"),
+        SharedString::from(format!(
+            "{:?}",
+            Folder::Mailbox {
+                account_id: "b".into(),
+                id: "in-b".into(),
+            }
+        )),
+    );
+
+    cx.update_window(window2, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(toggle_inbox.clone()).is_some());
+        assert!(window.try_find(sub_a.clone()).is_none());
+        assert!(window.try_find(sub_b.clone()).is_none());
+
+        // Click disclosure chevron -> expands merged Inbox without changing folder/filter/selection/list_gen!
+        window.click(toggle_inbox.clone(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window2, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(sub_a.clone()).is_some(),
+            "clicking folder-toggle must mount account 'a' sub-row"
+        );
+        assert!(
+            window.try_find(sub_b.clone()).is_some(),
+            "clicking folder-toggle must mount account 'b' sub-row"
+        );
+    })
+    .unwrap();
+    cx.read(|cx| {
+        let s = state2.read(cx);
+        assert!(s.expanded.contains("role:inbox"));
+        assert_eq!(
+            s.selected_mailbox,
+            Some(Folder::Triage),
+            "chevron click must not change selected_mailbox"
+        );
+        assert_eq!(
+            s.list_filter,
+            ListFilter::Flagged,
+            "chevron click must not reset list_filter"
+        );
+        assert_eq!(
+            s.selected_ref(),
+            before_ref,
+            "chevron click must not change message selection"
+        );
+        assert_eq!(
+            s.list_gen, before_gen,
+            "chevron click must not trigger a list reload (list_gen must stay unchanged)"
+        );
+    });
+
+    // Click disclosure chevron again -> collapses merged Inbox while preserving everything.
+    cx.update_window(window2, |_, window, cx| {
+        window.click(toggle_inbox.clone(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window2, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(sub_a.clone()).is_none(),
+            "second chevron click must collapse account 'a' sub-row"
+        );
+        assert!(window.try_find(sub_b.clone()).is_none());
+    })
+    .unwrap();
+    cx.read(|cx| {
+        let s = state2.read(cx);
+        assert!(!s.expanded.contains("role:inbox"));
+        assert_eq!(s.selected_mailbox, Some(Folder::Triage));
+        assert_eq!(s.list_filter, ListFilter::Flagged);
+        assert_eq!(s.selected_ref(), before_ref);
+        assert_eq!(s.list_gen, before_gen);
+    });
+
+    // Normal single-click on the Inbox row selects merged Inbox without expanding it.
+    let folder_inbox = (ElementId::from("folder"), SharedString::from("role:inbox"));
+    cx.update_window(window2, |_, window, cx| {
+        window.click(folder_inbox.clone(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let s = state2.read(cx);
+        assert_eq!(
+            s.selected_mailbox,
+            Some(Folder::Merged {
+                key: "role:inbox".into()
+            })
+        );
+        assert!(!s.expanded.contains("role:inbox"));
+    });
+
+    // Double-clicking the Inbox row toggles expansion.
+    cx.update_window(window2, |_, window, cx| {
+        window.render_frame(cx);
+        let center = window.find(folder_inbox.clone()).bounds().center();
+        let _ = window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: center,
+                modifiers: Modifiers::default(),
+                click_count: 2,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        let _ = window.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: center,
+                modifiers: Modifiers::default(),
+                click_count: 2,
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window2, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(sub_a).is_some(),
+            "double-clicking merged Inbox row must expand its members"
+        );
+    })
+    .unwrap();
+    assert!(cx.read(|cx| state2.read(cx).expanded.contains("role:inbox")));
+}

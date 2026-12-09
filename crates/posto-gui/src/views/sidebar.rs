@@ -22,7 +22,7 @@ use crate::app::{AppState, SidebarRow, sidebar_rows};
 use crate::keymap;
 use crate::state::Folder;
 use crate::views::input::{Ownership, ValueSync, observe_value};
-use crate::views::{HEAD, RADIUS_SM, categorical_color, pill_colors, text};
+use crate::views::{HEAD, RADIUS_SM, TRAY_GAP, categorical_color, pill_colors, text};
 
 /// OpenType tabular-numerals font feature (`tnum = 1`) for aligned badge counts.
 fn tabular_nums() -> FontFeatures {
@@ -88,13 +88,25 @@ fn render_eyebrow(title: &'static str, cx: &App) -> impl IntoElement {
 }
 
 /// Leading visual marker for a sidebar navigation row.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum RowMarker {
     /// Navigation icon (`theme.primary` when selected, `theme.muted_foreground`
     /// otherwise) so the sidebar stays calm and scannable.
     Icon(IconName),
+    /// Custom label color dot tinted by label name via [`categorical_color`].
+    LabelDot(String),
     /// Expanded account sub-row dot tinted by `account_id` via [`categorical_color`].
     AccountDot(String),
+}
+
+/// Resolves the leading marker for a mailbox or custom label row: role rows get
+/// a monochrome role icon, while role-less custom labels get a colored dot.
+fn row_marker(role: Option<&str>, name: &str) -> RowMarker {
+    if role.is_some() {
+        RowMarker::Icon(role_icon(role))
+    } else {
+        RowMarker::LabelDot(name.to_string())
+    }
 }
 
 /// Icon color for a sidebar navigation row: `theme.primary` when active,
@@ -145,8 +157,10 @@ struct RowSpec {
     folder: Folder,
     /// Indented under an expanded group when true.
     member: bool,
-    /// Group key for double-click expand/collapse on merged rows.
+    /// Group key for expand/collapse on merged rows.
     group_key: Option<String>,
+    /// Whether this merged group row is currently expanded.
+    expanded: bool,
     /// Display name for the Trash/Spam "Empty …" menu on right-click.
     empty_name: Option<String>,
 }
@@ -171,6 +185,19 @@ fn render_row(spec: &RowSpec, state: Entity<AppState>, cx: &App) -> impl IntoEle
         RowMarker::Icon(icon) => Icon::new(*icon)
             .size_4()
             .text_color(row_icon_color(selected, theme))
+            .into_any_element(),
+        RowMarker::LabelDot(name) => div()
+            .flex_none()
+            .size(px(16.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .size(px(7.0))
+                    .rounded_full()
+                    .bg(categorical_color(name, theme)),
+            )
             .into_any_element(),
         RowMarker::AccountDot(account_id) => div()
             .flex_none()
@@ -225,6 +252,8 @@ fn render_row(spec: &RowSpec, state: Entity<AppState>, cx: &App) -> impl IntoEle
             }
         })
         .when_some(empty_name, |this, name| {
+            let state = state.clone();
+
             this.on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                 cx.stop_propagation();
                 state.update(cx, |s, cx| {
@@ -306,6 +335,46 @@ fn render_row(spec: &RowSpec, state: Entity<AppState>, cx: &App) -> impl IntoEle
                         .child(text::text(count_text)),
                 ),
             }
+        })
+        .when_some(spec.group_key.clone(), |this, key| {
+            let state = state.clone();
+            let chevron = if spec.expanded {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            };
+            let label = if spec.expanded {
+                format!("Collapse {}", spec.name)
+            } else {
+                format!("Expand {}", spec.name)
+            };
+
+            this.child(
+                div()
+                    .id((
+                        ElementId::from("folder-toggle"),
+                        SharedString::from(key.clone()),
+                    ))
+                    .test_support()
+                    .flex_none()
+                    .size(px(20.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(RADIUS_SM))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.list_hover))
+                    .aria_label(label)
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        state.update(cx, |s, cx| s.toggle_expanded(&key, cx));
+                    })
+                    .child(
+                        Icon::new(chevron)
+                            .size(px(12.0))
+                            .text_color(theme.muted_foreground),
+                    ),
+            )
         })
 }
 
@@ -512,6 +581,7 @@ impl SidebarView {
             folder: Folder::Triage,
             member: false,
             group_key: None,
+            expanded: false,
             empty_name: None,
         }));
 
@@ -526,6 +596,7 @@ impl SidebarView {
                 folder: Folder::Unsure,
                 member: false,
                 group_key: None,
+                expanded: false,
                 empty_name: None,
             }));
         }
@@ -541,7 +612,7 @@ impl SidebarView {
                     name,
                     role,
                     unread,
-                    ..
+                    expanded,
                 } => {
                     let folder = Folder::Merged { key: key.clone() };
                     let empty_name = emptyable(role.as_deref(), &name);
@@ -550,7 +621,7 @@ impl SidebarView {
                     } else {
                         BadgeTier::Muted
                     };
-                    let marker = RowMarker::Icon(role_icon(role.as_deref()));
+                    let marker = row_marker(role.as_deref(), &name);
 
                     items.push(CachedSidebarItem::Row(RowSpec {
                         key: key.clone(),
@@ -562,6 +633,7 @@ impl SidebarView {
                         folder,
                         member: false,
                         group_key: Some(key),
+                        expanded,
                         empty_name,
                     }));
                 }
@@ -592,6 +664,7 @@ impl SidebarView {
                         folder,
                         member: true,
                         group_key: None,
+                        expanded: false,
                         empty_name,
                     }));
                 }
@@ -612,7 +685,7 @@ impl SidebarView {
             } else {
                 BadgeTier::Muted
             };
-            let marker = RowMarker::Icon(role_icon(m.role.as_deref()));
+            let marker = row_marker(m.role.as_deref(), &m.name);
 
             items.push(CachedSidebarItem::Row(RowSpec {
                 key: format!("{}/{}", m.account_id, m.id),
@@ -624,6 +697,7 @@ impl SidebarView {
                 folder,
                 member: false,
                 group_key: None,
+                expanded: false,
                 empty_name: emptyable(m.role.as_deref(), &m.name),
             }));
         }
@@ -669,11 +743,10 @@ impl Render for SidebarView {
         let head = h_flex()
             .flex_none()
             .h(px(HEAD))
-            .px(px(8.0))
+            .pl(px(8.0))
+            .pr(px(TRAY_GAP))
             .gap(px(4.0))
             .items_center()
-            .border_b_1()
-            .border_color(cx.theme().border)
             .child(
                 Button::new("hide-sidebar")
                     .ghost()
@@ -710,46 +783,55 @@ impl Render for SidebarView {
                 )
             });
 
-        let compose_cta = div().flex_none().px(px(8.0)).pt(px(8.0)).pb(px(4.0)).child(
-            Button::new("sidebar-compose")
-                .primary()
-                .small()
-                .w_full()
-                .icon(Icon::new(IconName::SquarePen).size_4())
-                .accessibility_label("Compose")
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .child(div().font_medium().child(text::text("Compose")))
-                        .when_some(compose_chord, |this, chord| {
-                            this.child(
-                                div()
-                                    .flex_none()
-                                    .px(px(5.0))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(cx.theme().primary_foreground.opacity(0.16))
-                                    .text_size(px(11.0))
-                                    .text_color(cx.theme().primary_foreground.opacity(0.9))
-                                    .child(text::text(chord)),
-                            )
-                        }),
-                )
-                .on_click({
-                    let state = state.clone();
-                    move |_, _, cx| {
-                        state.update(cx, |s, cx| s.dispatch(Action::Compose, false, cx));
-                    }
-                }),
-        );
+        let compose_cta = div()
+            .flex_none()
+            .pl(px(8.0))
+            .pr(px(TRAY_GAP))
+            .pt(px(8.0))
+            .pb(px(4.0))
+            .child(
+                Button::new("sidebar-compose")
+                    .primary()
+                    .small()
+                    .w_full()
+                    .rounded_full()
+                    .icon(Icon::new(IconName::SquarePen).size_4())
+                    .accessibility_label("Compose")
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(div().font_medium().child(text::text("Compose")))
+                            .when_some(compose_chord, |this, chord| {
+                                this.child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded_full()
+                                        .bg(cx.theme().primary_foreground.opacity(0.16))
+                                        .text_size(px(11.0))
+                                        .text_color(cx.theme().primary_foreground.opacity(0.9))
+                                        .child(text::text(chord)),
+                                )
+                            }),
+                    )
+                    .on_click({
+                        let state = state.clone();
+                        move |_, _, cx| {
+                            state.update(cx, |s, cx| s.dispatch(Action::Compose, false, cx));
+                        }
+                    }),
+            );
 
         let footer = div()
             .flex_none()
-            .p(px(8.0))
+            .pl(px(8.0))
+            .pr(px(TRAY_GAP))
+            .py(px(8.0))
             .border_t_1()
             .border_color(cx.theme().border)
             .child(
@@ -788,7 +870,8 @@ impl Render for SidebarView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .px(px(8.0))
+                    .pl(px(8.0))
+                    .pr(px(TRAY_GAP))
                     .pt(px(2.0))
                     .pb(px(8.0))
                     .gap(px(2.0))
@@ -825,5 +908,21 @@ mod tests {
             assert_eq!(row_icon_color(true, theme), theme.primary);
             assert_eq!(row_icon_color(false, theme), theme.muted_foreground);
         });
+    }
+
+    #[test]
+    fn sidebar_uses_label_dot_for_custom_labels_and_monochrome_icon_for_roles() {
+        assert_eq!(
+            row_marker(Some("inbox"), "Inbox"),
+            RowMarker::Icon(IconName::Inbox)
+        );
+        assert_eq!(
+            row_marker(Some("trash"), "Trash"),
+            RowMarker::Icon(IconName::Trash)
+        );
+        assert_eq!(
+            row_marker(None, "Receipts"),
+            RowMarker::LabelDot("Receipts".to_string())
+        );
     }
 }

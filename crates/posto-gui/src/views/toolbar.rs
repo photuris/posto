@@ -13,7 +13,7 @@ use posto_core::shortcuts::{Action, Keymap};
 
 use crate::app::AppState;
 use crate::keymap;
-use crate::views::{HEAD, RADIUS_SM, text};
+use crate::views::{HEAD, RADIUS_MD, RADIUS_SM, sheet_border_color, text};
 
 /// Formats a toolbar button tooltip such as `Archive (e)` or
 /// `Archive (e) (3 selected)`.
@@ -28,16 +28,6 @@ fn title(keymap: &Keymap, picked: usize, label: &str, action: Action) -> String 
     }
 
     text
-}
-
-/// Renders a subtle `1px × 16px` vertical hairline divider between toolbar groups.
-fn divider(cx: &App) -> impl IntoElement {
-    div()
-        .flex_none()
-        .w(px(1.0))
-        .h(px(16.0))
-        .mx(px(2.0))
-        .bg(cx.theme().border)
 }
 
 /// Renders a standard ghost icon action button in the toolbar (or a
@@ -201,44 +191,17 @@ pub fn render(state: Entity<AppState>, cx: &App) -> impl IntoElement + use<> {
             .child(text::text(palette_label))
     };
 
-    h_flex()
-        .id("toolbar")
+    let capsule_border = sheet_border_color(theme);
+    let reply_capsule = h_flex()
+        .id("toolbar-reply-capsule")
         .test_support()
-        .flex_none()
-        .h(px(HEAD))
-        .px(px(12.0))
-        .gap(px(4.0))
         .items_center()
-        .justify_end()
-        .border_b_1()
-        .border_color(theme.border)
-        .when(syncing, |this| {
-            this.child(
-                div()
-                    .id("sync-indicator")
-                    .test_support()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .mr(px(4.0))
-                    .child(text::text("Syncing…")),
-            )
-        })
-        .when(!sidebar_open, |this| {
-            let state_compose = state.clone();
-
-            this.child(
-                Button::new((ElementId::from("tool"), "Compose"))
-                    .primary()
-                    .small()
-                    .icon(Icon::new(IconName::SquarePen).size_4())
-                    .accessibility_label(compose_tip.clone())
-                    .tooltip(compose_tip)
-                    .on_click(move |_, _, cx| {
-                        state_compose.update(cx, |s, cx| s.dispatch(Action::Compose, false, cx));
-                    }),
-            )
-            .child(divider(cx))
-        })
+        .gap(px(2.0))
+        .p(px(2.0))
+        .rounded(px(RADIUS_MD))
+        .bg(theme.secondary)
+        .border_1()
+        .border_color(capsule_border)
         .child(action_button(
             state.clone(),
             IconName::Reply,
@@ -258,8 +221,17 @@ pub fn render(state: Entity<AppState>, cx: &App) -> impl IntoElement + use<> {
             no_selection,
             false,
             cx,
-        ))
-        .child(divider(cx))
+        ));
+    let disposition_capsule = h_flex()
+        .id("toolbar-disposition-capsule")
+        .test_support()
+        .items_center()
+        .gap(px(2.0))
+        .p(px(2.0))
+        .rounded(px(RADIUS_MD))
+        .bg(theme.secondary)
+        .border_1()
+        .border_color(capsule_border)
         .child(action_button(
             state.clone(),
             IconName::Archive,
@@ -281,7 +253,7 @@ pub fn render(state: Entity<AppState>, cx: &App) -> impl IntoElement + use<> {
             cx,
         ))
         .child(action_button(
-            state,
+            state.clone(),
             IconName::Trash,
             "Delete",
             Action::Delete,
@@ -289,8 +261,57 @@ pub fn render(state: Entity<AppState>, cx: &App) -> impl IntoElement + use<> {
             no_selection,
             true,
             cx,
-        ))
-        .child(divider(cx))
+        ));
+
+    let left_cluster = h_flex()
+        .items_center()
+        .gap(px(8.0))
+        .when(!sidebar_open, |this| {
+            let state_compose = state.clone();
+
+            this.child(
+                Button::new((ElementId::from("tool"), "Compose"))
+                    .primary()
+                    .small()
+                    .icon(Icon::new(IconName::SquarePen).size_4())
+                    .accessibility_label(compose_tip.clone())
+                    .tooltip(compose_tip)
+                    .on_click(move |_, _, cx| {
+                        state_compose.update(cx, |s, cx| s.dispatch(Action::Compose, false, cx));
+                    }),
+            )
+        })
+        .child(reply_capsule)
+        .child(disposition_capsule);
+
+    let right_cluster = h_flex()
+        .items_center()
+        .gap(px(6.0))
+        .when(syncing, |this| {
+            this.child(
+                div()
+                    .id("sync-indicator")
+                    .test_support()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .mr(px(2.0))
+                    .child(text::text("Syncing…")),
+            )
+        })
         .child(palette_pill)
-        .child(sync_button)
+        .child(sync_button);
+
+    h_flex()
+        .id("toolbar")
+        .test_support()
+        .flex_none()
+        .h(px(HEAD))
+        .px(px(12.0))
+        .gap(px(8.0))
+        .items_center()
+        .justify_between()
+        .border_b_1()
+        .border_color(theme.border)
+        .child(left_cluster)
+        .child(right_cluster)
 }

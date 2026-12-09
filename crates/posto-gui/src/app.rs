@@ -13,13 +13,13 @@ use std::time::{Duration, Instant};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Action as GpuiAction, App, AppContext as _, AsyncApp, Context, Entity, FocusHandle, Global,
-    InteractiveElement as _, IntoElement, KeyBinding, KeyBindingContextPredicate,
-    ParentElement as _, Render, Styled as _, Subscription, Task, TestSupportExt as _, WeakEntity,
-    Window, div, px,
+    Action as GpuiAction, App, AppContext as _, AsyncApp, Context, ElementId, Entity, FocusHandle,
+    Global, InteractiveElement as _, IntoElement, KeyBinding, KeyBindingContextPredicate,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, TestSupportExt as _, WeakEntity, Window, div, px,
 };
 use posto_core::classify::{self, Classifier, ClassifyReport, JEV_BASE_URL, JevClient, Tray};
 use posto_core::config::{Account, Config, Secrets};
@@ -5891,9 +5891,17 @@ impl Render for Shell {
             has_confirm,
             has_menu,
             inbox_unread,
+            enabled_accounts,
+            account_scope,
         ) = {
             let s = self.state.read(cx);
             let inbox_unread = s.inbox_unread_cache;
+            let enabled_accounts: Vec<(String, String)> = s
+                .backend
+                .cfg
+                .accounts_enabled()
+                .map(|a| (a.id.clone(), a.display_name().to_string()))
+                .collect();
 
             (
                 s.sidebar_open,
@@ -5915,6 +5923,8 @@ impl Render for Shell {
                 s.confirm.is_some(),
                 s.menu.is_some(),
                 inbox_unread,
+                enabled_accounts,
+                s.account_scope.clone(),
             )
         };
 
@@ -6108,19 +6118,67 @@ impl Render for Shell {
         let state_for_banner = self.state.clone();
         let state_for_sidebar_resize = self.state.clone();
         let sidebar_view = self.sidebar.clone();
-        let main_pane = if let Some(settings) = self.settings.clone() {
-            settings.into_any_element()
+        let theme = cx.theme();
+        let chrome_bg = theme.sidebar;
+        let sheet_bg = theme.background;
+        let sheet_border = crate::views::sheet_border_color(theme);
+        let has_scope_bar = enabled_accounts.len() > 1;
+        let sheet_top = if has_scope_bar {
+            0.0
+        } else {
+            crate::views::TRAY_GAP
+        };
+        let main_content = if let Some(settings) = self.settings.clone() {
+            div()
+                .size_full()
+                .pt(px(sheet_top))
+                .pb(px(crate::views::TRAY_GAP))
+                .pl(px(if sidebar_open {
+                    0.0
+                } else {
+                    crate::views::TRAY_GAP
+                }))
+                .pr(px(crate::views::TRAY_GAP))
+                .bg(chrome_bg)
+                .child(
+                    div()
+                        .id("settings-sheet")
+                        .test_support()
+                        .size_full()
+                        .overflow_hidden()
+                        .rounded(px(crate::views::SHEET_RADIUS))
+                        .bg(sheet_bg)
+                        .border_1()
+                        .border_color(sheet_border)
+                        .child(settings),
+                )
+                .into_any_element()
         } else {
             let state_for_list_resize = self.state.clone();
             let toolbar_view = crate::views::toolbar::render(self.state.clone(), cx);
-            let right_column = v_flex()
+            let right_column = div()
                 .size_full()
-                .overflow_hidden()
-                .bg(cx.theme().background)
-                .child(toolbar_view)
-                .child(self.reader.clone());
+                .pt(px(sheet_top))
+                .pb(px(crate::views::TRAY_GAP))
+                .pl(px(crate::views::TRAY_GAP / 2.0))
+                .pr(px(crate::views::TRAY_GAP))
+                .bg(chrome_bg)
+                .child(
+                    v_flex()
+                        .id("reader-sheet")
+                        .test_support()
+                        .size_full()
+                        .overflow_hidden()
+                        .rounded(px(crate::views::SHEET_RADIUS))
+                        .bg(sheet_bg)
+                        .border_1()
+                        .border_color(sheet_border)
+                        .child(toolbar_view)
+                        .child(self.reader.clone()),
+                );
 
             h_resizable("mail-panes")
+                .with_handle_appearance(crate::views::gutter_resize_handle_appearance("mail-panes"))
                 .on_resize(move |resizable, _, cx| {
                     let sizes = resizable.read(cx).sizes();
                     let list = sizes.first().map(|p| p.as_f32().round().max(0.0) as u32);
@@ -6139,7 +6197,114 @@ impl Render for Shell {
                 .child(resizable_panel().child(right_column))
                 .into_any_element()
         };
+        let main_pane = if has_scope_bar {
+            let state_all = self.state.clone();
+            let all_active = account_scope.is_none();
+            let list_hover = theme.list_hover;
+            let fg = theme.foreground;
+            let muted_fg = theme.muted_foreground;
+            let transparent = theme.transparent;
+            let mut scope_bar = h_flex()
+                .id("account-scope-bar")
+                .test_support()
+                .flex_none()
+                .w_full()
+                .h(px(38.0))
+                .px(px(crate::views::TRAY_GAP))
+                .gap(px(4.0))
+                .items_center()
+                .bg(chrome_bg);
+
+            if !sidebar_open {
+                scope_bar = scope_bar.child(crate::views::sidebar::sidebar_open_button(
+                    self.state.clone(),
+                ));
+            }
+
+            scope_bar = scope_bar.child(
+                h_flex()
+                    .id("scope-all")
+                    .test_support()
+                    .flex_none()
+                    .h(px(26.0))
+                    .px(px(10.0))
+                    .items_center()
+                    .gap(px(6.0))
+                    .rounded_full()
+                    .text_xs()
+                    .cursor_pointer()
+                    .when(all_active, |this| {
+                        this.bg(sheet_bg)
+                            .border_1()
+                            .border_color(sheet_border)
+                            .font_semibold()
+                            .text_color(fg)
+                    })
+                    .when(!all_active, |this| {
+                        this.border_1()
+                            .border_color(transparent)
+                            .text_color(muted_fg)
+                            .hover(move |s| s.bg(list_hover))
+                    })
+                    .on_click(move |_, _, cx| {
+                        state_all.update(cx, |s, cx| s.set_account_scope(None, cx));
+                    })
+                    .child(crate::views::text::text("All Accounts")),
+            );
+
+            for (acc_id, acc_name) in enabled_accounts {
+                let state_acc = self.state.clone();
+                let active = account_scope.as_deref() == Some(acc_id.as_str());
+                let dot_color = crate::views::categorical_color(&acc_id, theme);
+                let click_id = acc_id.clone();
+
+                scope_bar = scope_bar.child(
+                    h_flex()
+                        .id((ElementId::from("scope-account"), SharedString::from(acc_id)))
+                        .test_support()
+                        .flex_none()
+                        .h(px(26.0))
+                        .px(px(10.0))
+                        .items_center()
+                        .gap(px(6.0))
+                        .rounded_full()
+                        .text_xs()
+                        .cursor_pointer()
+                        .when(active, |this| {
+                            this.bg(sheet_bg)
+                                .border_1()
+                                .border_color(sheet_border)
+                                .font_semibold()
+                                .text_color(fg)
+                        })
+                        .when(!active, |this| {
+                            this.border_1()
+                                .border_color(transparent)
+                                .text_color(muted_fg)
+                                .hover(move |s| s.bg(list_hover))
+                        })
+                        .on_click(move |_, _, cx| {
+                            state_acc.update(cx, |s, cx| {
+                                s.set_account_scope(Some(click_id.clone()), cx);
+                            });
+                        })
+                        .child(div().flex_none().size(px(6.0)).rounded_full().bg(dot_color))
+                        .child(crate::views::text::text(acc_name)),
+                );
+            }
+
+            v_flex()
+                .size_full()
+                .overflow_hidden()
+                .bg(chrome_bg)
+                .child(scope_bar)
+                .child(div().flex_1().min_h_0().w_full().child(main_content))
+                .into_any_element()
+        } else {
+            main_content
+        };
         let panes = h_resizable("panes")
+            .with_handle_appearance(crate::views::gutter_resize_handle_appearance("panes"))
             .on_resize(move |resizable, _, cx| {
                 let sizes = resizable.read(cx).sizes();
                 let sidebar = sidebar_open
@@ -6167,7 +6332,7 @@ impl Render for Shell {
             .key_context("Shell")
             .relative()
             .size_full()
-            .bg(cx.theme().background)
+            .bg(chrome_bg)
             .text_color(cx.theme().foreground)
             .on_action(cx.listener(|this, _: &Next, window, cx| {
                 this.dispatch_action(Action::Next, window, cx);

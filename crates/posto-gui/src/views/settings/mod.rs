@@ -457,16 +457,18 @@ impl Settings {
 
 impl Render for Settings {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (ui_test, sidebar_open, config_error) = {
+        let (ui_test, sidebar_open, enabled_account_count, config_error) = {
             let s = self.state.read(cx);
 
             (
                 s.backend.ui_test,
                 s.sidebar_open,
+                s.backend.cfg.accounts_enabled().count(),
                 s.backend.config_error.clone(),
             )
         };
-        let top_bar = (!sidebar_open).then(|| {
+        let show_local_toggle = !sidebar_open && enabled_account_count <= 1;
+        let top_bar = show_local_toggle.then(|| {
             h_flex()
                 .flex_none()
                 .h(px(HEAD))
@@ -607,12 +609,13 @@ impl Render for Settings {
                             .min_h_0()
                             .h_full()
                             .overflow_y_scroll()
-                            .p(px(GAP))
+                            .px(px(GAP))
+                            .py(px(12.0))
                             .child(
                                 v_flex()
                                     .w_full()
                                     .max_w(px(SETTINGS_MAX_WIDTH))
-                                    .gap(px(12.0))
+                                    .gap(px(8.0))
                                     .child(
                                         div()
                                             .text_size(px(16.0))
@@ -643,7 +646,7 @@ impl Render for Settings {
                     .items_center()
                     .gap(px(8.0))
                     .px(px(GAP))
-                    .py(px(10.0))
+                    .py(px(8.0))
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .when(ui_test, |this| {
