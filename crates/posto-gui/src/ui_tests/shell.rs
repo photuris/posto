@@ -3425,7 +3425,111 @@ fn segmented_filter_bar_date_headers_and_aligned_unread_rows(cx: &mut TestAppCon
     })
     .unwrap();
 
-    // 1c. Segmented filter bar clicks & selection states across Flagged / Unread / All.
+    // 1b-ii. Unread-dot cutout ring matches hover_surface when hovering an unselected unread row,
+    //        and retains active_surface when that unread row is selected (even while hovered).
+    {
+        use crate::theme::mix_hsla;
+        use gpui_kit::Hsla;
+
+        let hsla_close = |a: Hsla, b: Hsla| {
+            (a.l - b.l).abs() <= 0.002 && (a.a - b.a).abs() <= 0.002 && (a.s - b.s).abs() <= 0.01
+        };
+        let unread_key = SharedString::from("default/m-today-u");
+        let unread_row_id = (ElementId::from("row"), unread_key.clone());
+        let unread_dot_id = (ElementId::from("row-unread"), unread_key.clone());
+
+        let (hover_surface, active_surface, row_center) = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let theme = cx.theme();
+                let hover_surface = mix_hsla(
+                    theme.list_hover,
+                    f64::from(theme.list_hover.a),
+                    theme.background,
+                );
+                let active_surface = mix_hsla(
+                    theme.list_active,
+                    f64::from(theme.list_active.a),
+                    theme.background,
+                );
+                let center = window.find(unread_row_id.clone()).bounds().center();
+                (hover_surface, active_surface, center)
+            })
+            .unwrap();
+
+        // Hover unselected unread row -> cutout ring paints hover_surface.
+        cx.update_window(window, |_, window, cx| {
+            window.pointer_move(row_center, None, cx);
+            window.render_frame(cx);
+
+            let dot_bounds = window
+                .find(unread_dot_id.clone())
+                .bounds()
+                .scale(window.scale_factor());
+            let dot_quad = window
+                .painted_quads()
+                .into_iter()
+                .find(|q| {
+                    q.border_widths.top.0 > 0.0
+                        && (q.bounds.origin.x.0 - dot_bounds.origin.x.0).abs() <= 1.0
+                        && (q.bounds.origin.y.0 - dot_bounds.origin.y.0).abs() <= 1.0
+                        && (q.bounds.size.width.0 - dot_bounds.size.width.0).abs() <= 1.0
+                        && (q.bounds.size.height.0 - dot_bounds.size.height.0).abs() <= 1.0
+                })
+                .expect("hovered unread row must paint row-unread border quad");
+            assert!(
+                hsla_close(dot_quad.border_color, hover_surface),
+                "hovered inactive unread-dot border {:?} must match hover_surface {:?}",
+                dot_quad.border_color,
+                hover_surface
+            );
+        })
+        .unwrap();
+
+        // Select the unread row (making it active) while hovered -> cutout ring retains active_surface.
+        in_app(cx, &state, |s, cx| {
+            s.click_email("default/m-today-u", Click::Plain, cx);
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.pointer_move(row_center, None, cx);
+            window.render_frame(cx);
+
+            let dot_bounds = window
+                .find(unread_dot_id.clone())
+                .bounds()
+                .scale(window.scale_factor());
+            let dot_quad = window
+                .painted_quads()
+                .into_iter()
+                .find(|q| {
+                    q.border_widths.top.0 > 0.0
+                        && (q.bounds.origin.x.0 - dot_bounds.origin.x.0).abs() <= 1.0
+                        && (q.bounds.origin.y.0 - dot_bounds.origin.y.0).abs() <= 1.0
+                        && (q.bounds.size.width.0 - dot_bounds.size.width.0).abs() <= 1.0
+                        && (q.bounds.size.height.0 - dot_bounds.size.height.0).abs() <= 1.0
+                })
+                .expect("selected unread row must paint row-unread border quad");
+            assert!(
+                hsla_close(dot_quad.border_color, active_surface),
+                "selected unread-dot border {:?} must retain active_surface {:?}",
+                dot_quad.border_color,
+                active_surface
+            );
+
+            // Move pointer away and restore neutral focus/selection.
+            window.pointer_move(Point::new(px(1.0), px(1.0)), None, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        in_app(cx, &state, |s, cx| {
+            s.selection = crate::selection::Selection::default();
+            s.focus_root(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    // 1c. Segmented filter bar clicks, focusability, Tab traversal, and Space/Enter activation.
     click_seg(cx, "filter-flagged");
     assert_eq!(
         listed_ids(cx),
@@ -3473,6 +3577,88 @@ fn segmented_filter_bar_date_headers_and_aligned_unread_rows(cx: &mut TestAppCon
         assert_eq!(window.find("filter-flagged").selected(), Some(false));
     })
     .unwrap();
+
+    // Keyboard focusability, Tab traversal across All -> Unread -> Flagged, and Space/Enter activation.
+    cx.update_window(window, |_, window, cx| {
+        window.activate_window();
+        window.render_frame(cx);
+        assert!(
+            window.find("filter-all").focused().is_some(),
+            "filter-all segment must expose keyboard focus state"
+        );
+        assert!(
+            window.find("filter-unread").focused().is_some(),
+            "filter-unread segment must expose keyboard focus state"
+        );
+        assert!(
+            window.find("filter-flagged").focused().is_some(),
+            "filter-flagged segment must expose keyboard focus state"
+        );
+
+        let mut reached_all = false;
+        for _ in 0..32 {
+            window.press("tab", cx);
+            window.render_frame(cx);
+            if window.find("filter-all").focused() == Some(true) {
+                reached_all = true;
+                break;
+            }
+        }
+        assert!(reached_all, "Tab traversal must reach #filter-all segment");
+
+        // Tab to #filter-unread and activate with Space.
+        window.press("tab", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("filter-unread").focused(),
+            Some(true),
+            "Tab from #filter-all must focus #filter-unread"
+        );
+        window.press("space", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| state.read(cx).list_filter),
+        ListFilter::Unread,
+        "Space on focused #filter-unread must activate Unread filter"
+    );
+    assert_eq!(
+        listed_ids(cx),
+        vec!["m-today-uf".to_string(), "m-today-u".to_string()]
+    );
+
+    // Tab to #filter-flagged and activate with Enter.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("filter-unread").selected(), Some(true));
+        window.press("tab", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("filter-flagged").focused(),
+            Some(true),
+            "Tab from #filter-unread must focus #filter-flagged"
+        );
+        window.press("enter", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| state.read(cx).list_filter),
+        ListFilter::Flagged,
+        "Enter on focused #filter-flagged must activate Flagged filter"
+    );
+    assert_eq!(
+        listed_ids(cx),
+        vec!["m-today-uf".to_string(), "m-old-f".to_string()]
+    );
+
+    // Restore All filter and root focus before subsequent sections.
+    click_seg(cx, "filter-all");
+    in_app(cx, &state, |s, cx| s.focus_root(cx));
+    cx.run_until_parked();
 
     // 1d. Triage omits date headers, while Search on top of Triage DOES show date headers.
     in_app(cx, &state, |s, cx| s.select_mailbox(Folder::Triage, cx));

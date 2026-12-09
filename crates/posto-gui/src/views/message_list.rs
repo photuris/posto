@@ -19,9 +19,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, ElementId, Entity, FontFeatures, Hsla, InteractiveElement as _,
-    IntoElement, MouseButton, ParentElement as _, Pixels, Render, Role, ScrollStrategy,
-    SharedString, Size, StatefulInteractiveElement as _, Styled as _, Subscription,
+    AnyElement, App, Context, ElementId, Entity, FocusHandle, FontFeatures, Hsla,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, Render, Role,
+    ScrollStrategy, SharedString, Size, StatefulInteractiveElement as _, Styled as _, Subscription,
     TestSupportExt as _, Window, div, px, size,
 };
 use posto_core::classify::Tray;
@@ -143,6 +143,8 @@ pub struct MessageListView {
     state: Entity<AppState>,
     /// Scroll handle shared by `v_virtual_list` and its vertical scrollbar.
     scroll_handle: VirtualListScrollHandle,
+    /// Focus handles for the three segmented filter controls (`All`, `Unread`, `Flagged`).
+    filter_focus: [FocusHandle; 3],
     /// `(list_rev, local_date)` for which the cached items and sizes were built.
     cache_key: Option<(u64, NaiveDate)>,
     /// Precomputed `(account_id, mailbox_id) -> name` lookup map.
@@ -174,6 +176,7 @@ impl MessageListView {
         Self {
             state,
             scroll_handle: VirtualListScrollHandle::new(),
+            filter_focus: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
             cache_key: None,
             mailbox_names: HashMap::new(),
             items: Vec::new(),
@@ -809,7 +812,7 @@ impl MessageListView {
             .flex_1()
             .min_h_0()
             .mb(px(1.0))
-            .group(group_name)
+            .group(group_name.clone())
             .w_full()
             .items_start()
             .gap(px(10.0))
@@ -898,7 +901,12 @@ impl MessageListView {
                                 .rounded_full()
                                 .bg(theme.primary)
                                 .border_2()
-                                .border_color(row_surface),
+                                .border_color(row_surface)
+                                .when(!is_active, |dot| {
+                                    dot.group_hover(group_name.clone(), move |s| {
+                                        s.border_color(hover_surface)
+                                    })
+                                }),
                         )
                     }),
             )
@@ -1166,13 +1174,17 @@ impl Render for MessageListView {
                     ),
             );
 
-        let filter_segment = |id: &'static str, label: &'static str, target: ListFilter| {
+        let filter_segment = |id: &'static str,
+                              label: &'static str,
+                              target: ListFilter,
+                              focus_handle: FocusHandle| {
             let is_active = list_filter == target;
             let state = self.state.clone();
             let active_bg = theme.background;
             let fg = theme.foreground;
             let muted_fg = theme.muted_foreground;
             let transparent = theme.transparent;
+            let ring = theme.ring;
 
             h_flex()
                 .id(id)
@@ -1180,6 +1192,7 @@ impl Render for MessageListView {
                 .role(Role::Tab)
                 .aria_label(label)
                 .aria_selected(is_active)
+                .track_focus(&focus_handle.tab_index(0).tab_stop(true))
                 .flex_1()
                 .min_w_0()
                 .h(px(24.0))
@@ -1203,6 +1216,12 @@ impl Render for MessageListView {
                         .text_color(muted_fg)
                         .hover(move |s| s.text_color(fg))
                 })
+                .focus_visible(move |s| s.border_color(ring))
+                .on_any_mouse_down(|event, window, _| {
+                    if event.button == MouseButton::Left {
+                        window.prevent_default();
+                    }
+                })
                 .on_click(move |_, _, cx| {
                     state.update(cx, |s, cx| s.set_list_filter(target, cx));
                 })
@@ -1224,16 +1243,23 @@ impl Render for MessageListView {
                     .rounded(px(RADIUS_MD))
                     .p(px(2.0))
                     .gap(px(2.0))
-                    .child(filter_segment("filter-all", "All", ListFilter::All))
+                    .child(filter_segment(
+                        "filter-all",
+                        "All",
+                        ListFilter::All,
+                        self.filter_focus[0].clone(),
+                    ))
                     .child(filter_segment(
                         "filter-unread",
                         "Unread",
                         ListFilter::Unread,
+                        self.filter_focus[1].clone(),
                     ))
                     .child(filter_segment(
                         "filter-flagged",
                         "Flagged",
                         ListFilter::Flagged,
+                        self.filter_focus[2].clone(),
                     )),
             );
 
