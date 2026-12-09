@@ -6252,15 +6252,22 @@ impl Render for Shell {
                     .child(crate::views::text::text("All Accounts")),
             );
 
-            for (acc_id, acc_name) in enabled_accounts {
+            let enabled_id_refs: Vec<&str> =
+                enabled_accounts.iter().map(|(id, _)| id.as_str()).collect();
+
+            for (acc_id, acc_name) in &enabled_accounts {
                 let state_acc = self.state.clone();
                 let active = account_scope.as_deref() == Some(acc_id.as_str());
-                let dot_color = crate::views::categorical_color(&acc_id, theme);
+                let dot_color = crate::views::account_color(acc_id, &enabled_id_refs, theme);
+                let active_pill = crate::views::pill_colors(dot_color, sheet_bg);
                 let click_id = acc_id.clone();
 
                 scope_bar = scope_bar.child(
                     h_flex()
-                        .id((ElementId::from("scope-account"), SharedString::from(acc_id)))
+                        .id((
+                            ElementId::from("scope-account"),
+                            SharedString::from(acc_id.clone()),
+                        ))
                         .test_support()
                         .flex_none()
                         .h(px(26.0))
@@ -6271,25 +6278,25 @@ impl Render for Shell {
                         .text_xs()
                         .cursor_pointer()
                         .when(active, |this| {
-                            this.bg(sheet_bg)
+                            this.bg(active_pill.bg)
                                 .border_1()
-                                .border_color(sheet_border)
+                                .border_color(active_pill.border)
                                 .font_semibold()
-                                .text_color(fg)
+                                .text_color(active_pill.fg)
                         })
                         .when(!active, |this| {
                             this.border_1()
                                 .border_color(transparent)
                                 .text_color(muted_fg)
-                                .hover(move |s| s.bg(list_hover))
+                                .hover(move |s| s.bg(list_hover).text_color(fg))
                         })
                         .on_click(move |_, _, cx| {
                             state_acc.update(cx, |s, cx| {
                                 s.set_account_scope(Some(click_id.clone()), cx);
                             });
                         })
-                        .child(div().flex_none().size(px(6.0)).rounded_full().bg(dot_color))
-                        .child(crate::views::text::text(acc_name)),
+                        .child(div().flex_none().size(px(7.0)).rounded_full().bg(dot_color))
+                        .child(crate::views::text::text(acc_name.clone())),
                 );
             }
 

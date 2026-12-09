@@ -22,7 +22,9 @@ use crate::app::{AppState, SidebarRow, sidebar_rows};
 use crate::keymap;
 use crate::state::Folder;
 use crate::views::input::{Ownership, ValueSync, observe_value};
-use crate::views::{HEAD, RADIUS_SM, TRAY_GAP, categorical_color, pill_colors, text};
+use crate::views::{
+    HEAD, RADIUS_SM, TRAY_GAP, account_color, categorical_color, pill_colors, role_color, text,
+};
 
 /// OpenType tabular-numerals font feature (`tnum = 1`) for aligned badge counts.
 fn tabular_nums() -> FontFeatures {
@@ -87,35 +89,47 @@ fn render_eyebrow(title: &'static str, cx: &App) -> impl IntoElement {
         .child(text::text(title.to_uppercase()))
 }
 
+/// Semantic tint for a sidebar navigation icon.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SidebarIconTint {
+    /// High-signal primary tint (`Triage`).
+    Primary,
+    /// Attention warning tint (`Unsure`).
+    Warning,
+    /// Mailbox role semantic tint (`inbox`, `drafts`, `sent`, `archive`, `junk`, `trash`).
+    Role(String),
+}
+
 /// Leading visual marker for a sidebar navigation row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RowMarker {
-    /// Navigation icon (`theme.primary` when selected, `theme.muted_foreground`
-    /// otherwise) so the sidebar stays calm and scannable.
-    Icon(IconName),
+    /// Semantic role or focus icon tinted from the active theme palette.
+    Icon(IconName, SidebarIconTint),
     /// Custom label color dot tinted by label name via [`categorical_color`].
     LabelDot(String),
-    /// Expanded account sub-row dot tinted by `account_id` via [`categorical_color`].
+    /// Expanded account sub-row dot tinted by `account_id` via [`account_color`].
     AccountDot(String),
 }
 
 /// Resolves the leading marker for a mailbox or custom label row: role rows get
-/// a monochrome role icon, while role-less custom labels get a colored dot.
+/// a semantic role icon, while role-less custom labels get a colored dot.
 fn row_marker(role: Option<&str>, name: &str) -> RowMarker {
-    if role.is_some() {
-        RowMarker::Icon(role_icon(role))
+    if let Some(role) = role {
+        RowMarker::Icon(
+            role_icon(Some(role)),
+            SidebarIconTint::Role(role.to_string()),
+        )
     } else {
         RowMarker::LabelDot(name.to_string())
     }
 }
 
-/// Icon color for a sidebar navigation row: `theme.primary` when active,
-/// `theme.muted_foreground` when inactive.
-fn row_icon_color(selected: bool, theme: &gpui_kit::component::Theme) -> gpui_kit::Hsla {
-    if selected {
-        theme.primary
-    } else {
-        theme.muted_foreground
+/// Resolves the icon color for a sidebar navigation row from the active theme.
+fn row_icon_color(tint: &SidebarIconTint, theme: &gpui_kit::component::Theme) -> gpui_kit::Hsla {
+    match tint {
+        SidebarIconTint::Primary => theme.primary,
+        SidebarIconTint::Warning => theme.warning,
+        SidebarIconTint::Role(role) => role_color(Some(role.as_str()), theme),
     }
 }
 
@@ -166,7 +180,12 @@ struct RowSpec {
 }
 
 /// Renders a single folder or group row in the sidebar.
-fn render_row(spec: &RowSpec, state: Entity<AppState>, cx: &App) -> impl IntoElement {
+fn render_row(
+    spec: &RowSpec,
+    enabled_account_ids: &[&str],
+    state: Entity<AppState>,
+    cx: &App,
+) -> impl IntoElement {
     let theme = cx.theme();
     let id = (
         ElementId::from("folder"),
@@ -182,9 +201,9 @@ fn render_row(spec: &RowSpec, state: Entity<AppState>, cx: &App) -> impl IntoEle
         theme.sidebar
     };
     let leading = match &spec.marker {
-        RowMarker::Icon(icon) => Icon::new(*icon)
+        RowMarker::Icon(icon, tint) => Icon::new(*icon)
             .size_4()
-            .text_color(row_icon_color(selected, theme))
+            .text_color(row_icon_color(tint, theme))
             .into_any_element(),
         RowMarker::LabelDot(name) => div()
             .flex_none()
@@ -204,7 +223,7 @@ fn render_row(spec: &RowSpec, state: Entity<AppState>, cx: &App) -> impl IntoEle
             .size(px(8.0))
             .mx(px(4.0))
             .rounded_full()
-            .bg(categorical_color(account_id, theme))
+            .bg(account_color(account_id, enabled_account_ids, theme))
             .into_any_element(),
     };
 
@@ -573,7 +592,7 @@ impl SidebarView {
         items.push(CachedSidebarItem::Eyebrow("Focus"));
         items.push(CachedSidebarItem::Row(RowSpec {
             key: "triage".into(),
-            marker: RowMarker::Icon(IconName::SquareCheck),
+            marker: RowMarker::Icon(IconName::SquareCheck, SidebarIconTint::Primary),
             name: "Triage".into(),
             unread: s.triage as i64,
             badge_tier: BadgeTier::Primary,
@@ -588,7 +607,7 @@ impl SidebarView {
         if classifying || unsure_count > 0 {
             items.push(CachedSidebarItem::Row(RowSpec {
                 key: "unsure".into(),
-                marker: RowMarker::Icon(IconName::Flag),
+                marker: RowMarker::Icon(IconName::Flag, SidebarIconTint::Warning),
                 name: "Unsure".into(),
                 unread: unsure_count as i64,
                 badge_tier: BadgeTier::Warning,
@@ -713,20 +732,27 @@ impl SidebarView {
 
 impl Render for SidebarView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (sidebar_rev, show_settings, compose_chord) = {
+        let (sidebar_rev, show_settings, compose_chord, enabled_account_ids) = {
             let s = self.state.read(cx);
             let chord = s
                 .keymap
                 .chord_for(Action::Compose)
                 .map(|c| keymap::chord_text(&c));
+            let enabled: Vec<String> = s
+                .backend
+                .cfg
+                .accounts_enabled()
+                .map(|a| a.id.clone())
+                .collect();
 
-            (s.sidebar_rev, s.show_settings, chord)
+            (s.sidebar_rev, s.show_settings, chord, enabled)
         };
 
         if self.cached_rev != Some(sidebar_rev) {
             self.rebuild_items(sidebar_rev, cx);
         }
 
+        let enabled_refs: Vec<&str> = enabled_account_ids.iter().map(String::as_str).collect();
         let state = self.state.clone();
         let items: Vec<gpui_kit::AnyElement> = self
             .cached_items
@@ -734,7 +760,7 @@ impl Render for SidebarView {
             .map(|entry| match entry {
                 CachedSidebarItem::Eyebrow(title) => render_eyebrow(title, cx).into_any_element(),
                 CachedSidebarItem::Row(spec) => {
-                    render_row(spec, state.clone(), cx).into_any_element()
+                    render_row(spec, &enabled_refs, state.clone(), cx).into_any_element()
                 }
             })
             .collect();
@@ -898,27 +924,39 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn row_icon_color_simplifies_to_primary_when_selected_and_muted_otherwise(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
+    fn row_icon_color_uses_semantic_theme_hues(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
         cx.update(|cx| {
             let theme = cx.theme();
 
-            assert_eq!(row_icon_color(true, theme), theme.primary);
-            assert_eq!(row_icon_color(false, theme), theme.muted_foreground);
+            assert_eq!(
+                row_icon_color(&SidebarIconTint::Primary, theme),
+                theme.primary
+            );
+            assert_eq!(
+                row_icon_color(&SidebarIconTint::Warning, theme),
+                theme.warning
+            );
+            assert_eq!(
+                row_icon_color(&SidebarIconTint::Role("inbox".into()), theme),
+                theme.blue
+            );
+            assert_eq!(
+                row_icon_color(&SidebarIconTint::Role("trash".into()), theme),
+                theme.danger
+            );
         });
     }
 
     #[test]
-    fn sidebar_uses_label_dot_for_custom_labels_and_monochrome_icon_for_roles() {
+    fn sidebar_uses_label_dot_for_custom_labels_and_semantic_icon_for_roles() {
         assert_eq!(
             row_marker(Some("inbox"), "Inbox"),
-            RowMarker::Icon(IconName::Inbox)
+            RowMarker::Icon(IconName::Inbox, SidebarIconTint::Role("inbox".to_string()))
         );
         assert_eq!(
             row_marker(Some("trash"), "Trash"),
-            RowMarker::Icon(IconName::Trash)
+            RowMarker::Icon(IconName::Trash, SidebarIconTint::Role("trash".to_string()))
         );
         assert_eq!(
             row_marker(None, "Receipts"),

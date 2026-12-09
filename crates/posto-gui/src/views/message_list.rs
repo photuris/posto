@@ -34,7 +34,7 @@ use crate::selection::{Click, Selection};
 use crate::state::{Folder, row_key};
 use crate::theme::{ensure_contrast_on, mix_hsla};
 use crate::views::{
-    RADIUS_MD, RADIUS_SM, SHEET_RADIUS, TRAY_GAP, avatar_colors, categorical_color,
+    RADIUS_MD, RADIUS_SM, SHEET_RADIUS, TRAY_GAP, account_color, avatar_colors, categorical_color,
     sheet_border_color, sidebar, soft_chip_colors, text, tray_color,
 };
 
@@ -516,14 +516,27 @@ impl MessageListView {
 
     /// Renders only the visible index `range` requested by `v_virtual_list`.
     fn render_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let selection = self.state.read(cx).selection.clone();
+        let (selection, enabled_account_ids) = {
+            let s = self.state.read(cx);
+            let enabled: Vec<String> = s
+                .backend
+                .cfg
+                .accounts_enabled()
+                .map(|a| a.id.clone())
+                .collect();
+
+            (s.selection.clone(), enabled)
+        };
+        let enabled_refs: Vec<&str> = enabled_account_ids.iter().map(String::as_str).collect();
 
         range
             .filter_map(|ix| match self.items.get(ix) {
                 Some(PreparedItem::DateHeader { key, label, count }) => {
                     Some(self.build_date_header(key, label, *count, cx))
                 }
-                Some(PreparedItem::Row(row)) => Some(self.build_row(row, &selection, cx)),
+                Some(PreparedItem::Row(row)) => {
+                    Some(self.build_row(row, &selection, &enabled_refs, cx))
+                }
                 None if self.has_more && ix == self.items.len() => Some(self.build_load_more(cx)),
                 None => None,
             })
@@ -568,7 +581,13 @@ impl MessageListView {
     }
 
     /// Builds one email row element inside its fixed-height gutter wrapper.
-    fn build_row(&self, row: &PreparedRow, selection: &Selection, cx: &App) -> AnyElement {
+    fn build_row(
+        &self,
+        row: &PreparedRow,
+        selection: &Selection,
+        enabled_account_ids: &[&str],
+        cx: &App,
+    ) -> AnyElement {
         #[cfg(test)]
         self.row_build_count.set(self.row_build_count.get() + 1);
 
@@ -946,16 +965,26 @@ impl MessageListView {
                                 .gap(px(6.0))
                                 .mt(px(4.0))
                                 .children(row.chips.iter().map(|chip| {
-                                    let accent = categorical_color(chip.color_seed.as_ref(), theme);
-
                                     if chip.is_account {
+                                        let accent = account_color(
+                                            chip.color_seed.as_ref(),
+                                            enabled_account_ids,
+                                            theme,
+                                        );
+                                        let chip_colors = soft_chip_colors(accent, row_surface);
+
                                         h_flex()
                                             .flex_none()
                                             .items_center()
                                             .gap(px(4.0))
                                             .whitespace_nowrap()
                                             .text_size(px(11.0))
-                                            .text_color(theme.muted_foreground)
+                                            .font_medium()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(5.0))
+                                            .bg(chip_colors.bg)
+                                            .text_color(chip_colors.fg)
                                             .child(
                                                 div()
                                                     .flex_none()
@@ -965,6 +994,8 @@ impl MessageListView {
                                             )
                                             .child(text::text(chip.label.clone()))
                                     } else {
+                                        let accent =
+                                            categorical_color(chip.color_seed.as_ref(), theme);
                                         let chip_colors = soft_chip_colors(accent, row_surface);
 
                                         h_flex()

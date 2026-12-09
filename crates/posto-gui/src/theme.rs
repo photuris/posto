@@ -238,7 +238,7 @@ pub(crate) fn ensure_contrast(fg: Hsla, bg: Hsla, target: f64) -> Hsla {
 }
 
 /// WCAG relative luminance of `color`.
-fn relative_luminance(color: Hsla) -> f64 {
+pub(crate) fn relative_luminance(color: Hsla) -> f64 {
     let (r, g, b) = hsla_to_rgb8(color);
     let linear = |channel: u8| -> f64 {
         let c = f64::from(channel) / 255.0;
@@ -413,27 +413,32 @@ pub fn apply(theme: Option<&Theme>, appearance: WindowAppearance, cx: &mut App) 
     KitTheme::update(cx, |kit| {
         kit.apply_config(&config);
 
-        if let Some(c) = base_hues.red {
+        // Preserve GPUI Kit's default semantic palette hues when an Omarchy
+        // theme ships near-monochrome ANSI slots (saturation < 0.08), so
+        // account pills, labels, role icons, and avatars stay visually
+        // distinguishable even on monochrome themes.
+        const MIN_CHROMA: f32 = 0.08;
+        if let Some(c) = base_hues.red.filter(|c| c.s >= MIN_CHROMA) {
             kit.red = c;
             kit.tokens.red = c.into();
         }
-        if let Some(c) = base_hues.green {
+        if let Some(c) = base_hues.green.filter(|c| c.s >= MIN_CHROMA) {
             kit.green = c;
             kit.tokens.green = c.into();
         }
-        if let Some(c) = base_hues.blue {
+        if let Some(c) = base_hues.blue.filter(|c| c.s >= MIN_CHROMA) {
             kit.blue = c;
             kit.tokens.blue = c.into();
         }
-        if let Some(c) = base_hues.yellow {
+        if let Some(c) = base_hues.yellow.filter(|c| c.s >= MIN_CHROMA) {
             kit.yellow = c;
             kit.tokens.yellow = c.into();
         }
-        if let Some(c) = base_hues.magenta {
+        if let Some(c) = base_hues.magenta.filter(|c| c.s >= MIN_CHROMA) {
             kit.magenta = c;
             kit.tokens.magenta = c.into();
         }
-        if let Some(c) = base_hues.cyan {
+        if let Some(c) = base_hues.cyan.filter(|c| c.s >= MIN_CHROMA) {
             kit.cyan = c;
             kit.tokens.cyan = c.into();
         }
@@ -777,5 +782,44 @@ mod tests {
         let multi = ensure_contrast_on(dark_blue, &[dark_bg, card_bg], 4.5);
         assert!(contrast_ratio(multi, dark_bg) >= 4.5);
         assert!(contrast_ratio(multi, card_bg) >= 4.5);
+    }
+
+    #[gpui_kit::test]
+    fn monochrome_omarchy_theme_preserves_chromatic_semantic_hues(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+
+        let mono_dark = Theme {
+            mode: "dark".to_string(),
+            colors: BTreeMap::from([
+                ("background".to_string(), "#111111".to_string()),
+                ("foreground".to_string(), "#e5e5e5".to_string()),
+                ("red".to_string(), "#777777".to_string()),
+                ("green".to_string(), "#888888".to_string()),
+                ("blue".to_string(), "#999999".to_string()),
+                ("yellow".to_string(), "#aaaaaa".to_string()),
+                ("magenta".to_string(), "#bbbbbb".to_string()),
+                ("cyan".to_string(), "#cccccc".to_string()),
+            ]),
+        };
+
+        cx.update(|cx| {
+            apply(Some(&mono_dark), WindowAppearance::Dark, cx);
+            let kit = cx.theme();
+
+            for (name, color) in [
+                ("red", kit.red),
+                ("green", kit.green),
+                ("blue", kit.blue),
+                ("yellow", kit.yellow),
+                ("magenta", kit.magenta),
+                ("cyan", kit.cyan),
+            ] {
+                assert!(
+                    color.s >= 0.08,
+                    "monochrome Omarchy theme must preserve chromatic default for {name}, got s={}",
+                    color.s
+                );
+            }
+        });
     }
 }

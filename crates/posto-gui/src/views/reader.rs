@@ -35,8 +35,8 @@ use crate::format;
 use crate::keymap;
 use crate::theme::mix_hsla;
 use crate::views::{
-    RADIUS_MD, READER_MAX_WIDTH, avatar_colors, categorical_color, mail_view, soft_chip_colors,
-    text, tray_color,
+    RADIUS_MD, READER_MAX_WIDTH, account_color, avatar_colors, categorical_color, mail_view,
+    soft_chip_colors, text, tray_color,
 };
 
 gpui_kit::actions!(posto_reader, [ReaderPageDown, ReaderPageUp]);
@@ -725,9 +725,11 @@ impl ReaderView {
 
     /// Renders the message header: subject, avatar, sender, recipients, chips,
     /// classifier badge, date, and reader action links.
+    #[allow(clippy::too_many_arguments)]
     fn render_head(
         &self,
         email: &EmailSummary,
+        account_chip: Option<(String, gpui_kit::Hsla)>,
         chips: Vec<String>,
         badge: Option<(String, String, String)>,
         can_unsubscribe: bool,
@@ -816,39 +818,22 @@ impl ReaderView {
                                         .child(text::text(line)),
                                 )
                             })
-                            .when(!chips.is_empty() || badge.is_some(), |this| {
-                                this.child(
-                                    h_flex()
-                                        .flex_wrap()
-                                        .gap(px(4.0))
-                                        .mt(px(6.0))
-                                        .children(chips.into_iter().map(|chip| {
-                                            let chip_colors = soft_chip_colors(
-                                                categorical_color(&chip, theme),
-                                                theme.background,
-                                            );
-
-                                            div()
-                                                .text_size(px(11.0))
-                                                .px(px(7.0))
-                                                .py(px(1.0))
-                                                .rounded(px(5.0))
-                                                .bg(chip_colors.bg)
-                                                .text_color(chip_colors.fg)
-                                                .child(text::text(chip))
-                                        }))
-                                        .when_some(
-                                            badge,
-                                            |this, (short_label, detail, tray_key)| {
-                                                let chip_colors = soft_chip_colors(
-                                                    tray_color(&tray_key, theme),
-                                                    theme.background,
-                                                );
+                            .when(
+                                account_chip.is_some() || !chips.is_empty() || badge.is_some(),
+                                |this| {
+                                    this.child(
+                                        h_flex()
+                                            .flex_wrap()
+                                            .gap(px(4.0))
+                                            .mt(px(6.0))
+                                            .when_some(account_chip, |this, (acc_name, accent)| {
+                                                let chip_colors =
+                                                    soft_chip_colors(accent, theme.background);
 
                                                 this.child(
-                                                    div()
-                                                        .id("reader-classification")
-                                                        .test_support()
+                                                    h_flex()
+                                                        .items_center()
+                                                        .gap(px(4.0))
                                                         .text_size(px(11.0))
                                                         .font_medium()
                                                         .px(px(7.0))
@@ -856,16 +841,61 @@ impl ReaderView {
                                                         .rounded(px(5.0))
                                                         .bg(chip_colors.bg)
                                                         .text_color(chip_colors.fg)
-                                                        .tooltip(move |window, cx| {
-                                                            Tooltip::new(detail.clone())
-                                                                .build(window, cx)
-                                                        })
-                                                        .child(text::text(short_label)),
+                                                        .child(
+                                                            div()
+                                                                .flex_none()
+                                                                .size(px(5.0))
+                                                                .rounded_full()
+                                                                .bg(accent),
+                                                        )
+                                                        .child(text::text(acc_name)),
                                                 )
-                                            },
-                                        ),
-                                )
-                            }),
+                                            })
+                                            .children(chips.into_iter().map(|chip| {
+                                                let chip_colors = soft_chip_colors(
+                                                    categorical_color(&chip, theme),
+                                                    theme.background,
+                                                );
+
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .px(px(7.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(chip_colors.bg)
+                                                    .text_color(chip_colors.fg)
+                                                    .child(text::text(chip))
+                                            }))
+                                            .when_some(
+                                                badge,
+                                                |this, (short_label, detail, tray_key)| {
+                                                    let chip_colors = soft_chip_colors(
+                                                        tray_color(&tray_key, theme),
+                                                        theme.background,
+                                                    );
+
+                                                    this.child(
+                                                        div()
+                                                            .id("reader-classification")
+                                                            .test_support()
+                                                            .text_size(px(11.0))
+                                                            .font_medium()
+                                                            .px(px(7.0))
+                                                            .py(px(1.0))
+                                                            .rounded(px(5.0))
+                                                            .bg(chip_colors.bg)
+                                                            .text_color(chip_colors.fg)
+                                                            .tooltip(move |window, cx| {
+                                                                Tooltip::new(detail.clone())
+                                                                    .build(window, cx)
+                                                            })
+                                                            .child(text::text(short_label)),
+                                                    )
+                                                },
+                                            ),
+                                    )
+                                },
+                            ),
                     )
                     .child(
                         v_flex()
@@ -1435,6 +1465,26 @@ impl Render for ReaderView {
             .map(|(_, b)| b.attachments.clone())
             .unwrap_or_default();
 
+        let account_chip = {
+            let s = self.state.read(cx);
+            let enabled: Vec<(&str, &str)> = s
+                .backend
+                .cfg
+                .accounts_enabled()
+                .map(|a| (a.id.as_str(), a.display_name()))
+                .collect();
+
+            if enabled.len() > 1 {
+                let ids: Vec<&str> = enabled.iter().map(|(id, _)| *id).collect();
+                enabled
+                    .iter()
+                    .find(|(id, _)| *id == email.account_id)
+                    .map(|(id, name)| ((*name).to_string(), account_color(id, &ids, cx.theme())))
+            } else {
+                None
+            }
+        };
+
         v_flex()
             .id("reader")
             .test_support()
@@ -1444,7 +1494,15 @@ impl Render for ReaderView {
             .overflow_hidden()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(self.render_head(&email, chips, badge, can_unsubscribe, reader_mode, cx))
+            .child(self.render_head(
+                &email,
+                account_chip,
+                chips,
+                badge,
+                can_unsubscribe,
+                reader_mode,
+                cx,
+            ))
             .when(had_remote && !allow_remote && !reader_mode, |this| {
                 this.child(self.render_remote_bar(domain, cx))
             })

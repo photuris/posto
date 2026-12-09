@@ -148,6 +148,20 @@ pub fn tray_color(tray_key: &str, theme: &KitTheme) -> Hsla {
     }
 }
 
+/// Six distinct semantic/categorical hues from the active theme, ordered so
+/// adjacent accounts and labels separate cleanly without duplicating
+/// `theme.primary` when it matches `theme.blue`.
+fn categorical_palette(theme: &KitTheme) -> [Hsla; 6] {
+    [
+        theme.blue,
+        theme.magenta,
+        theme.yellow,
+        theme.green,
+        theme.cyan,
+        theme.red,
+    ]
+}
+
 /// Deterministic FNV-1a categorical color chosen from the active theme's
 /// 6-hue harmonized palette. Blank inputs return `theme.muted_foreground`.
 pub fn categorical_color(key: &str, theme: &KitTheme) -> Hsla {
@@ -165,16 +179,21 @@ pub fn categorical_color(key: &str, theme: &KitTheme) -> Hsla {
         hash = hash.wrapping_mul(FNV_PRIME);
     }
 
-    let palette = [
-        theme.blue,
-        theme.cyan,
-        theme.green,
-        theme.magenta,
-        theme.yellow,
-        theme.primary,
-    ];
+    let palette = categorical_palette(theme);
 
     palette[(hash as usize) % palette.len()]
+}
+
+/// Collision-free semantic color for `account_id` based on its position among
+/// `enabled_ids`, falling back to [`categorical_color`] when absent.
+pub fn account_color(account_id: &str, enabled_ids: &[&str], theme: &KitTheme) -> Hsla {
+    let palette = categorical_palette(theme);
+
+    if let Some(pos) = enabled_ids.iter().position(|id| *id == account_id) {
+        palette[pos % palette.len()]
+    } else {
+        categorical_color(account_id, theme)
+    }
 }
 
 /// Tinted surface, hairline border, and WCAG-verified foreground for a pill,
@@ -194,9 +213,11 @@ pub fn sheet_border_color(theme: &KitTheme) -> Hsla {
 
 /// Computes softly tinted pill colors from `accent` over `surface` with a
 /// foreground guaranteed to reach at least 4.5:1 WCAG AA contrast against `bg`.
+/// Uses slightly stronger tints on dark surfaces so colors remain distinct.
 pub fn pill_colors(accent: Hsla, surface: Hsla) -> PillColors {
-    let bg = crate::theme::mix_hsla(accent, 0.14, surface);
-    let border = crate::theme::mix_hsla(accent, 0.32, surface);
+    let dark = crate::theme::relative_luminance(surface) < 0.2;
+    let bg = crate::theme::mix_hsla(accent, if dark { 0.22 } else { 0.14 }, surface);
+    let border = crate::theme::mix_hsla(accent, if dark { 0.42 } else { 0.32 }, surface);
     let fg = crate::theme::ensure_contrast(accent, bg, 4.5);
 
     PillColors { bg, border, fg }
@@ -204,9 +225,11 @@ pub fn pill_colors(accent: Hsla, surface: Hsla) -> PillColors {
 
 /// Computes borderless soft chip colors from `accent` over `surface` with a
 /// transparent border and a foreground guaranteed to reach at least 4.5:1 WCAG
-/// AA contrast against `bg`.
+/// AA contrast against `bg`. Uses a slightly stronger tint on dark surfaces so
+/// category and account chips read clearly without harsh borders.
 pub fn soft_chip_colors(accent: Hsla, surface: Hsla) -> PillColors {
-    let bg = crate::theme::mix_hsla(accent, 0.14, surface);
+    let dark = crate::theme::relative_luminance(surface) < 0.2;
+    let bg = crate::theme::mix_hsla(accent, if dark { 0.22 } else { 0.14 }, surface);
     let border = Hsla::transparent_black();
     let fg = crate::theme::ensure_contrast(accent, bg, 4.5);
 
@@ -446,6 +469,20 @@ mod tests {
                         "{label}: avatar contrast for {seed:?} is {ratio:.2} (< 4.5)"
                     );
                 }
+                // Account colors remain distinct across enabled accounts even when
+                // `primary` matches `blue` (common in Omarchy dark themes).
+                let ids = ["default", "proton", "firefly777"];
+                let c0 = account_color("default", &ids, theme);
+                let c1 = account_color("proton", &ids, theme);
+                let c2 = account_color("firefly777", &ids, theme);
+                assert_ne!(c0, c1, "{label}: account 0 and 1 must differ");
+                assert_ne!(c1, c2, "{label}: account 1 and 2 must differ");
+                assert_ne!(c0, c2, "{label}: account 0 and 2 must differ");
+                assert_eq!(
+                    account_color("unknown", &ids, theme),
+                    categorical_color("unknown", theme),
+                    "{label}: unknown account falls back to categorical_color"
+                );
             });
         }
     }
