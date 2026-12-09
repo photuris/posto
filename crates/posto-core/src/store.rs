@@ -2049,6 +2049,10 @@ impl Store {
         unsure_mailbox: &str,
         filter: EmailFilter,
     ) -> Result<Vec<String>> {
+        if unsure_mailbox.is_empty() {
+            return Ok(Vec::new());
+        }
+
         let label = self
             .top_level_mailbox_by_name(account, unsure_mailbox)?
             .map(|m| m.id);
@@ -6689,11 +6693,43 @@ mod tests {
                 .unwrap(),
             ["b_both"]
         );
+
+        // Unapplied flagged unsure classification: empty mailbox name returns
+        // empty, while a nonempty nonexistent mailbox still returns pending rows.
+        store
+            .upsert_emails(&[make_email(
+                "a",
+                "a_pending_unsure",
+                "2026-10-03T10:00:00Z",
+                "pending unsure",
+                &[],
+                &["$seen", "$flagged"],
+                310,
+                false,
+                "th-a-pending",
+            )])
+            .unwrap();
+        let mut pending = cls("a", "a_pending_unsure", "receipts", true);
+        pending.applied = false;
+        store.put_classification(&pending).unwrap();
+
+        assert_eq!(
+            store
+                .unsure_email_ids_filtered("a", "Unsure", f_flagged)
+                .unwrap(),
+            ["a_both", "a_flag_read", "a_pending_unsure"]
+        );
         assert!(
             store
                 .unsure_email_ids_filtered("a", "", f_flagged)
                 .unwrap()
                 .is_empty()
+        );
+        assert_eq!(
+            store
+                .unsure_email_ids_filtered("a", "Elsewhere", f_flagged)
+                .unwrap(),
+            ["a_pending_unsure"]
         );
         assert!(
             store
