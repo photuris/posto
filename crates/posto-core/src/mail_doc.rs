@@ -72,11 +72,26 @@ pub fn to_markdown(sanitised_html: &str, mode: MailRenderMode) -> String {
         dom: &dom,
         mode,
         in_data_table: false,
+        active_marks: Marks::default(),
+        active_link: None,
+        zero_font: false,
     };
 
     let mut blocks = Vec::new();
     ctx.emit_children_blocks(&children, true, &mut blocks);
     join_blocks(blocks, true)
+}
+
+/// Wraps plain `text` (stripped of at most one trailing `\n`) in a dynamic
+/// backtick code fence with an empty info string so arbitrary plain text
+/// renders safely as a literal block in `TextView::markdown`.
+pub fn plain_text_code_fence(text: &str) -> String {
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    if body.is_empty() {
+        return String::new();
+    }
+    let fence = fence_for_body(body);
+    format!("{fence}\n{body}\n{fence}")
 }
 
 // ---------------------------------------------------------------------------
@@ -510,7 +525,12 @@ impl Dom {
         false
     }
 
+    #[allow(dead_code)]
     fn is_hidden(&self, id: NodeId) -> bool {
+        self.is_hidden_in(id, false)
+    }
+
+    fn is_hidden_in(&self, id: NodeId, parent_zero_font: bool) -> bool {
         let Some(_) = self.tag(id) else {
             return false;
         };
@@ -518,14 +538,139 @@ impl Dom {
         if self.is_hidden_direct(id, &style) {
             return true;
         }
-        let zero_font = style.font_size.value == Some(Some(0.0))
-            || (style.font_size.value.flatten().is_some_and(|fs| fs <= 1.0)
-                && style
-                    .line_height
-                    .value
-                    .flatten()
-                    .is_some_and(|lh| lh <= 1.0));
-        zero_font && !self.subtree_has_surviving_image(id)
+        let eff = resolve_zero_font(parent_zero_font, &style);
+        if !eff {
+            return false;
+        }
+        !self.subtree_has_visible_content_under_zero_font(id, &style, parent_zero_font)
+    }
+
+    fn subtree_has_visible_content_under_zero_font(
+        &self,
+        id: NodeId,
+        style: &InlineStyle,
+        parent_zero_font: bool,
+    ) -> bool {
+        if (self.tag(id) == Some("img") && self.is_surviving_image(id))
+            || self.tag(id) == Some("hr")
+            || self.is_css_divider(id, style, parent_zero_font)
+        {
+            return true;
+        }
+        self.children_have_visible_content_under_zero_font(self.children(id))
+    }
+
+    fn children_have_visible_content_under_zero_font(&self, children: &[NodeId]) -> bool {
+        for &child in children {
+            match &self.nodes[child] {
+                DomNode::Element { .. } => {
+                    let child_style = self.style(child);
+                    if self.is_hidden_direct(child, &child_style) {
+                        continue;
+                    }
+                    let tag = self.tag(child);
+                    if (tag == Some("img") && self.is_surviving_image(child))
+                        || tag == Some("hr")
+                        || self.is_css_divider(child, &child_style, true)
+                    {
+                        return true;
+                    }
+                    if !resolve_zero_font(true, &child_style) {
+                        let has_content = match tag {
+                            Some("pre") => {
+                                let raw = self.collect_pre_text_in(child, false);
+                                !raw.strip_suffix('\n').unwrap_or(&raw).is_empty()
+                            }
+                            Some("code") => !self.collect_code_text_in(child, false).is_empty(),
+                            _ => {
+                                self.has_visible_text_in(child, false)
+                                    || self.subtree_has_surviving_image(child)
+                                    || self.has_surviving_hr_descendant_in(child, false)
+                            }
+                        };
+                        if has_content {
+                            return true;
+                        }
+                    } else if self
+                        .children_have_visible_content_under_zero_font(self.children(child))
+                    {
+                        return true;
+                    }
+                }
+                DomNode::Document { children: sub } => {
+                    if self.children_have_visible_content_under_zero_font(sub) {
+                        return true;
+                    }
+                }
+                DomNode::Text(_) | DomNode::Ignored => {}
+            }
+        }
+        false
+    }
+
+    fn is_css_divider(&self, id: NodeId, style: &InlineStyle, parent_zero_font: bool) -> bool {
+        if !matches!(self.tag(id), Some("p" | "div" | "td")) {
+            return false;
+        }
+        if self.is_hidden_direct(id, style) {
+            return false;
+        }
+        let has_horiz = style.borders[0].is_visible() || style.borders[2].is_visible();
+        let has_vert = style.borders[1].is_visible() || style.borders[3].is_visible();
+        if !has_horiz || has_vert {
+            return false;
+        }
+        let eff_zero_font = resolve_zero_font(parent_zero_font, style);
+        if self.has_visible_text_in(id, eff_zero_font) {
+            return false;
+        }
+        if self.subtree_has_surviving_image(id) {
+            return false;
+        }
+        let mut stack: Vec<(NodeId, bool)> = self
+            .children(id)
+            .iter()
+            .copied()
+            .map(|c| (c, eff_zero_font))
+            .collect();
+        while let Some((cur, cur_zf)) = stack.pop() {
+            match &self.nodes[cur] {
+                DomNode::Element { .. } => {
+                    if self.is_hidden_in(cur, cur_zf) {
+                        continue;
+                    }
+                    if matches!(
+                        self.tag(cur),
+                        Some(
+                            "hr" | "table"
+                                | "ul"
+                                | "ol"
+                                | "blockquote"
+                                | "h1"
+                                | "h2"
+                                | "h3"
+                                | "h4"
+                                | "h5"
+                                | "h6"
+                        )
+                    ) {
+                        return false;
+                    }
+                    let cur_style = self.style(cur);
+                    let next_zf = resolve_zero_font(cur_zf, &cur_style);
+                    for &c in self.children(cur) {
+                        stack.push((c, next_zf));
+                    }
+                }
+                DomNode::Document { children } => {
+                    for &c in children {
+                        stack.push((c, cur_zf));
+                    }
+                }
+                DomNode::Text(_) | DomNode::Ignored => {}
+            }
+        }
+        true
     }
 
     fn subtree_has_surviving_image(&self, id: NodeId) -> bool {
@@ -546,113 +691,145 @@ impl Dom {
         false
     }
 
-    fn has_visible_text(&self, id: NodeId) -> bool {
-        let mut stack = self.children(id).to_vec();
-        while let Some(cur) = stack.pop() {
+    fn has_visible_text_in(&self, id: NodeId, zero_font: bool) -> bool {
+        let mut stack: Vec<(NodeId, bool)> = self
+            .children(id)
+            .iter()
+            .copied()
+            .map(|c| (c, zero_font))
+            .collect();
+        while let Some((cur, cur_zf)) = stack.pop() {
             match &self.nodes[cur] {
                 DomNode::Text(t) => {
-                    if !normalize_text_trimmed(t).is_empty() {
+                    if !cur_zf && !normalize_text_trimmed(t).is_empty() {
                         return true;
                     }
                 }
                 DomNode::Element { .. } => {
-                    if self.is_hidden(cur) {
+                    if self.is_hidden_in(cur, cur_zf) {
                         continue;
                     }
+                    let cur_style = self.style(cur);
+                    let next_zf = resolve_zero_font(cur_zf, &cur_style);
                     if self.tag(cur) == Some("pre") {
-                        let raw = self.collect_pre_text(cur);
+                        let raw = self.collect_pre_text_in(cur, next_zf);
                         if !raw.strip_suffix('\n').unwrap_or(&raw).is_empty() {
                             return true;
                         }
                         continue;
                     }
                     if self.tag(cur) == Some("code") {
-                        if !self.collect_code_text(cur).is_empty() {
+                        if !self.collect_code_text_in(cur, next_zf).is_empty() {
                             return true;
                         }
                         continue;
                     }
-                    stack.extend(self.children(cur));
+                    for &c in self.children(cur) {
+                        stack.push((c, next_zf));
+                    }
                 }
-                DomNode::Document { children } => stack.extend(children),
+                DomNode::Document { children } => {
+                    for &c in children {
+                        stack.push((c, cur_zf));
+                    }
+                }
                 DomNode::Ignored => {}
             }
         }
         false
     }
 
-    fn normalized_plain_text(&self, id: NodeId) -> String {
+    fn normalized_plain_text_in(&self, id: NodeId, zero_font: bool) -> String {
         let mut raw = String::new();
-        self.collect_plain_text(id, &mut raw);
+        self.collect_plain_text_in(id, zero_font, &mut raw);
         collapse_whitespace(&raw).trim().to_string()
     }
 
-    fn collect_plain_text(&self, id: NodeId, out: &mut String) {
+    fn collect_plain_text_in(&self, id: NodeId, zero_font: bool, out: &mut String) {
         for &child in self.children(id) {
             match &self.nodes[child] {
                 DomNode::Text(t) => {
-                    out.push_str(&strip_filler_chars(t));
+                    if !zero_font {
+                        out.push_str(&strip_filler_chars(t));
+                    }
                 }
                 DomNode::Element { .. } => {
-                    if self.is_hidden(child) {
+                    if self.is_hidden_in(child, zero_font) {
                         continue;
                     }
+                    let child_style = self.style(child);
+                    let next_zf = resolve_zero_font(zero_font, &child_style);
                     match self.tag(child) {
-                        Some("br") => out.push(' '),
+                        Some("br") => {
+                            if !next_zf {
+                                out.push(' ');
+                            }
+                        }
                         Some(
                             "p" | "div" | "tr" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
                             | "blockquote" | "section" | "article" | "header" | "footer" | "main"
                             | "center" | "address",
                         ) => {
                             out.push(' ');
-                            self.collect_plain_text(child, out);
+                            self.collect_plain_text_in(child, next_zf, out);
                             out.push(' ');
                         }
-                        _ => self.collect_plain_text(child, out),
+                        _ => self.collect_plain_text_in(child, next_zf, out),
                     }
                 }
-                DomNode::Document { .. } => self.collect_plain_text(child, out),
+                DomNode::Document { .. } => self.collect_plain_text_in(child, zero_font, out),
                 DomNode::Ignored => {}
             }
         }
     }
 
-    fn collect_pre_text(&self, id: NodeId) -> String {
+    fn collect_pre_text_in(&self, id: NodeId, zero_font: bool) -> String {
         let mut out = String::new();
-        self.collect_pre_text_inner(id, &mut out);
+        self.collect_pre_text_inner(id, zero_font, &mut out);
         out
     }
 
-    fn collect_pre_text_inner(&self, id: NodeId, out: &mut String) {
-        for &child in self.children(id) {
-            match &self.nodes[child] {
-                DomNode::Text(t) => out.push_str(t),
-                DomNode::Element { .. } => {
-                    if self.is_hidden(child) {
-                        continue;
-                    }
-                    if self.tag(child) == Some("br") {
-                        out.push('\n');
-                    } else {
-                        self.collect_pre_text_inner(child, out);
-                    }
-                }
-                DomNode::Document { .. } => self.collect_pre_text_inner(child, out),
-                DomNode::Ignored => {}
-            }
-        }
-    }
-
-    fn collect_code_text(&self, id: NodeId) -> String {
-        let mut out = String::new();
-        self.collect_code_text_inner(id, &mut out);
-        out
-    }
-
-    fn collect_code_text_inner(&self, id: NodeId, out: &mut String) {
+    fn collect_pre_text_inner(&self, id: NodeId, zero_font: bool, out: &mut String) {
         for &child in self.children(id) {
             match &self.nodes[child] {
                 DomNode::Text(t) => {
+                    if !zero_font {
+                        out.push_str(t);
+                    }
+                }
+                DomNode::Element { .. } => {
+                    if self.is_hidden_in(child, zero_font) {
+                        continue;
+                    }
+                    let child_style = self.style(child);
+                    let next_zf = resolve_zero_font(zero_font, &child_style);
+                    if self.tag(child) == Some("br") {
+                        if !next_zf {
+                            out.push('\n');
+                        }
+                    } else {
+                        self.collect_pre_text_inner(child, next_zf, out);
+                    }
+                }
+                DomNode::Document { .. } => self.collect_pre_text_inner(child, zero_font, out),
+                DomNode::Ignored => {}
+            }
+        }
+    }
+
+    fn collect_code_text_in(&self, id: NodeId, zero_font: bool) -> String {
+        let mut out = String::new();
+        self.collect_code_text_inner(id, zero_font, &mut out);
+        out
+    }
+
+    fn collect_code_text_inner(&self, id: NodeId, zero_font: bool, out: &mut String) {
+        for &child in self.children(id) {
+            match &self.nodes[child] {
+                DomNode::Text(t) => {
+                    if zero_font {
+                        continue;
+                    }
                     let mut chars = t.chars().peekable();
                     while let Some(c) = chars.next() {
                         if c == '\r' {
@@ -668,58 +845,134 @@ impl Dom {
                     }
                 }
                 DomNode::Element { .. } => {
-                    if self.is_hidden(child) {
+                    if self.is_hidden_in(child, zero_font) {
                         continue;
                     }
+                    let child_style = self.style(child);
+                    let next_zf = resolve_zero_font(zero_font, &child_style);
                     if self.tag(child) == Some("br") {
-                        out.push(' ');
+                        if !next_zf {
+                            out.push(' ');
+                        }
                     } else {
-                        self.collect_code_text_inner(child, out);
+                        self.collect_code_text_inner(child, next_zf, out);
                     }
                 }
-                DomNode::Document { .. } => self.collect_code_text_inner(child, out),
+                DomNode::Document { .. } => self.collect_code_text_inner(child, zero_font, out),
                 DomNode::Ignored => {}
             }
         }
     }
 
-    fn has_surviving_hr_descendant(&self, id: NodeId) -> bool {
+    fn has_surviving_hr_descendant_in(&self, id: NodeId, zero_font: bool) -> bool {
         for &child in self.children(id) {
-            if self.tag(child).is_none() || self.is_hidden(child) {
-                continue;
-            }
-            if self.tag(child) == Some("hr") {
-                return true;
-            }
-            if self.has_surviving_hr_descendant(child) {
-                return true;
+            match &self.nodes[child] {
+                DomNode::Element { .. } => {
+                    if self.is_hidden_in(child, zero_font) {
+                        continue;
+                    }
+                    let child_style = self.style(child);
+                    if self.tag(child) == Some("hr")
+                        || self.is_css_divider(child, &child_style, zero_font)
+                    {
+                        return true;
+                    }
+                    let next_zf = resolve_zero_font(zero_font, &child_style);
+                    if self.has_surviving_hr_descendant_in(child, next_zf) {
+                        return true;
+                    }
+                }
+                DomNode::Document { .. } => {
+                    if self.has_surviving_hr_descendant_in(child, zero_font) {
+                        return true;
+                    }
+                }
+                DomNode::Text(_) | DomNode::Ignored => {}
             }
         }
         false
     }
 
-    fn visible_table_rows(&self, table: NodeId) -> Vec<Vec<NodeId>> {
+    fn has_visible_block_descendant_in(&self, id: NodeId, zero_font: bool) -> bool {
+        for &child in self.children(id) {
+            match &self.nodes[child] {
+                DomNode::Element { .. } => {
+                    if self.is_hidden_in(child, zero_font) {
+                        continue;
+                    }
+                    let tag = self.tag(child).unwrap_or("");
+                    if RenderCtx::is_block_tag(tag) {
+                        return true;
+                    }
+                    let child_style = self.style(child);
+                    let next_zf = resolve_zero_font(zero_font, &child_style);
+                    if tag != "code" && self.has_visible_block_descendant_in(child, next_zf) {
+                        return true;
+                    }
+                }
+                DomNode::Document { .. } => {
+                    if self.has_visible_block_descendant_in(child, zero_font) {
+                        return true;
+                    }
+                }
+                DomNode::Text(_) | DomNode::Ignored => {}
+            }
+        }
+        false
+    }
+
+    fn visible_table_rows_in(
+        &self,
+        table: NodeId,
+        parent_zero_font: bool,
+        parent_marks: Marks,
+    ) -> Vec<Vec<TableCell>> {
+        let table_style = self.style(table);
+        let table_zf = resolve_zero_font(parent_zero_font, &table_style);
+        let table_marks = apply_css_marks(parent_marks, &table_style);
         let mut rows = Vec::new();
-        self.collect_table_rows(table, &mut rows);
+        self.collect_table_rows_in(table, table_zf, table_marks, &mut rows);
         rows
     }
 
-    fn collect_table_rows(&self, parent: NodeId, rows: &mut Vec<Vec<NodeId>>) {
+    fn collect_table_rows_in(
+        &self,
+        parent: NodeId,
+        cur_zf: bool,
+        cur_marks: Marks,
+        rows: &mut Vec<Vec<TableCell>>,
+    ) {
         for &child in self.children(parent) {
             let Some(tag) = self.tag(child) else {
                 continue;
             };
-            if self.is_hidden(child) {
+            if self.is_hidden_in(child, cur_zf) {
                 continue;
             }
+            let child_style = self.style(child);
+            let next_zf = resolve_zero_font(cur_zf, &child_style);
+            let next_marks = apply_css_marks(cur_marks, &child_style);
             match tag {
-                "thead" | "tbody" | "tfoot" => self.collect_table_rows(child, rows),
+                "thead" | "tbody" | "tfoot" => {
+                    self.collect_table_rows_in(child, next_zf, next_marks, rows);
+                }
                 "tr" => {
-                    let cells: Vec<NodeId> = self
+                    let cells: Vec<TableCell> = self
                         .children(child)
                         .iter()
                         .copied()
-                        .filter(|&c| matches!(self.tag(c), Some("td" | "th")) && !self.is_hidden(c))
+                        .filter(|&c| {
+                            matches!(self.tag(c), Some("td" | "th"))
+                                && !self.is_hidden_in(c, next_zf)
+                        })
+                        .map(|c| {
+                            let c_style = self.style(c);
+                            TableCell {
+                                id: c,
+                                zero_font: resolve_zero_font(next_zf, &c_style),
+                                marks: apply_css_marks(next_marks, &c_style),
+                            }
+                        })
                         .collect();
                     if !cells.is_empty() {
                         rows.push(cells);
@@ -729,6 +982,43 @@ impl Dom {
             }
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TableCell {
+    id: NodeId,
+    zero_font: bool,
+    marks: Marks,
+}
+
+fn resolve_zero_font(parent_zero_font: bool, style: &InlineStyle) -> bool {
+    if style.font_size.value == Some(Some(0.0))
+        || (style.font_size.value.flatten().is_some_and(|fs| fs <= 1.0)
+            && style
+                .line_height
+                .value
+                .flatten()
+                .is_some_and(|lh| lh <= 1.0))
+    {
+        true
+    } else if style.font_size.value.flatten().is_some_and(|fs| fs > 1.0) {
+        false
+    } else {
+        parent_zero_font
+    }
+}
+
+fn apply_css_marks(mut marks: Marks, style: &InlineStyle) -> Marks {
+    if let Some(bold) = style.font_weight.value.flatten() {
+        marks.bold = bold;
+    }
+    if let Some(italic) = style.font_style.value.flatten() {
+        marks.italic = italic;
+    }
+    if let Some(strike) = style.text_decoration_strike.value.flatten() {
+        marks.strike = strike;
+    }
+    marks
 }
 
 // ---------------------------------------------------------------------------
@@ -788,12 +1078,15 @@ struct InlineStyle {
     max_height: Cascaded<Option<f32>>,
     font_size: Cascaded<Option<f32>>,
     line_height: Cascaded<Option<f32>>,
+    font_weight: Cascaded<Option<bool>>,
+    font_style: Cascaded<Option<bool>>,
+    text_decoration_strike: Cascaded<Option<bool>>,
     overflow_x: Cascaded<String>,
     overflow_y: Cascaded<String>,
     bg_color: Cascaded<Option<String>>,
-    padding: [Cascaded<f32>; 4], // top, right, bottom, left
-    borders: [BorderSide; 4],    // top, right, bottom, left
-    border_radius: Cascaded<bool>,
+    padding: [Cascaded<f32>; 4],        // top, right, bottom, left
+    borders: [BorderSide; 4],           // top, right, bottom, left
+    border_radius: [Cascaded<bool>; 4], // top-left, top-right, bottom-right, bottom-left
 }
 
 impl InlineStyle {
@@ -814,7 +1107,7 @@ impl InlineStyle {
     }
 
     fn has_border_radius(&self) -> bool {
-        self.border_radius.value == Some(true)
+        self.border_radius.iter().any(|c| c.value == Some(true))
     }
 }
 
@@ -858,33 +1151,53 @@ fn parse_inline_style(raw: &str) -> InlineStyle {
                 }
             }
             "width" => {
-                if let Some(len) = parse_css_length(val) {
+                if let Some(len) = parse_css_length(val, LengthKind::Dimension) {
                     style.width.set(len, important);
                 }
             }
             "height" => {
-                if let Some(len) = parse_css_length(val) {
+                if let Some(len) = parse_css_length(val, LengthKind::Dimension) {
                     style.height.set(len, important);
                 }
             }
             "max-width" => {
-                if let Some(len) = parse_css_length(val) {
+                if let Some(len) = parse_css_length(val, LengthKind::MaxDimension) {
                     style.max_width.set(len, important);
                 }
             }
             "max-height" => {
-                if let Some(len) = parse_css_length(val) {
+                if let Some(len) = parse_css_length(val, LengthKind::MaxDimension) {
                     style.max_height.set(len, important);
                 }
             }
             "font-size" => {
-                if let Some(len) = parse_css_length(val) {
+                if let Some(len) = parse_css_length(val, LengthKind::FontSize) {
                     style.font_size.set(len, important);
                 }
             }
             "line-height" => {
-                if let Some(len) = parse_css_length(val) {
+                if let Some(len) = parse_css_length(val, LengthKind::LineHeight) {
                     style.line_height.set(len, important);
+                }
+            }
+            "font-weight" => {
+                if let Some(weight) = parse_font_weight(val) {
+                    style.font_weight.set(weight, important);
+                }
+            }
+            "font-style" => {
+                if let Some(italic) = parse_font_style(val) {
+                    style.font_style.set(italic, important);
+                }
+            }
+            "text-decoration" => {
+                if let Some(strike) = parse_text_decoration_shorthand(val) {
+                    style.text_decoration_strike.set(strike, important);
+                }
+            }
+            "text-decoration-line" => {
+                if let Some(strike) = parse_text_decoration_line(val) {
+                    style.text_decoration_strike.set(strike, important);
                 }
             }
             "overflow" => {
@@ -929,6 +1242,10 @@ fn parse_inline_style(raw: &str) -> InlineStyle {
                     style.bg_color.set(None, important);
                 } else {
                     for tok in css_tokens(val) {
+                        if is_transparent_color(tok) {
+                            style.bg_color.set(None, important);
+                            break;
+                        }
                         if let Some(hex) = parse_hex_color(tok) {
                             style.bg_color.set(Some(hex), important);
                             break;
@@ -1036,23 +1353,31 @@ fn parse_inline_style(raw: &str) -> InlineStyle {
                     style.borders[3].style.set(st, important);
                 }
             }
-            "border-radius"
-            | "border-top-left-radius"
-            | "border-top-right-radius"
-            | "border-bottom-right-radius"
-            | "border-bottom-left-radius" => {
-                let head = val.split('/').next().unwrap_or(val).trim();
-                let toks: Vec<&str> = head.split_whitespace().collect();
-                if !toks.is_empty()
-                    && toks.len() <= 4
-                    && toks.iter().all(|t| is_valid_radius_tok(t))
-                {
-                    let positive = toks.iter().any(|t| parse_px(t).is_some_and(|px| px > 0.0));
-                    if prop == "border-radius" {
-                        style.border_radius.set(positive, important);
-                    } else if positive {
-                        style.border_radius.set(true, important);
+            "border-radius" => {
+                if let Some(corners) = parse_border_radius_shorthand(val) {
+                    for (slot, positive) in style.border_radius.iter_mut().zip(corners) {
+                        slot.set(positive, important);
                     }
+                }
+            }
+            "border-top-left-radius" => {
+                if let Some(positive) = parse_corner_radius(val) {
+                    style.border_radius[0].set(positive, important);
+                }
+            }
+            "border-top-right-radius" => {
+                if let Some(positive) = parse_corner_radius(val) {
+                    style.border_radius[1].set(positive, important);
+                }
+            }
+            "border-bottom-right-radius" => {
+                if let Some(positive) = parse_corner_radius(val) {
+                    style.border_radius[2].set(positive, important);
+                }
+            }
+            "border-bottom-left-radius" => {
+                if let Some(positive) = parse_corner_radius(val) {
+                    style.border_radius[3].set(positive, important);
                 }
             }
             _ => {}
@@ -1225,6 +1550,78 @@ fn is_valid_radius_tok(tok: &str) -> bool {
     false
 }
 
+fn expand_four_corners<'a>(toks: &[&'a str]) -> Option<[&'a str; 4]> {
+    match toks {
+        [a] => Some([*a, *a, *a, *a]),
+        [tl_br, tr_bl] => Some([*tl_br, *tr_bl, *tl_br, *tr_bl]),
+        [tl, tr_bl, br] => Some([*tl, *tr_bl, *br, *tr_bl]),
+        [tl, tr, br, bl] => Some([*tl, *tr, *br, *bl]),
+        _ => None,
+    }
+}
+
+fn parse_border_radius_shorthand(val: &str) -> Option<[bool; 4]> {
+    let mut parts = val.split('/');
+    let horiz_str = parts.next()?.trim();
+    let vert_str = parts.next().map(str::trim);
+    if parts.next().is_some() {
+        return None;
+    }
+
+    let horiz_toks: Vec<&str> = horiz_str.split_whitespace().collect();
+    if horiz_toks.is_empty()
+        || horiz_toks.len() > 4
+        || !horiz_toks.iter().all(|t| is_valid_radius_tok(t))
+    {
+        return None;
+    }
+    let horiz = expand_four_corners(&horiz_toks)?;
+
+    let vert = if let Some(vs) = vert_str {
+        let vert_toks: Vec<&str> = vs.split_whitespace().collect();
+        if vert_toks.is_empty()
+            || vert_toks.len() > 4
+            || !vert_toks.iter().all(|t| is_valid_radius_tok(t))
+        {
+            return None;
+        }
+        Some(expand_four_corners(&vert_toks)?)
+    } else {
+        None
+    };
+
+    let mut out = [false; 4];
+    for i in 0..4 {
+        let h_px = parse_px(horiz[i]);
+        let v_px = vert.and_then(|v| parse_px(v[i]));
+        let has_zero = h_px == Some(0.0) || v_px == Some(0.0);
+        let has_pos = h_px.is_some_and(|px| px > 0.0) || v_px.is_some_and(|px| px > 0.0);
+        out[i] = !has_zero && has_pos;
+    }
+    Some(out)
+}
+
+fn parse_corner_radius(val: &str) -> Option<bool> {
+    if val.contains('/') {
+        return None;
+    }
+    let toks: Vec<&str> = val.split_whitespace().collect();
+    if toks.is_empty() || toks.len() > 2 || !toks.iter().all(|t| is_valid_radius_tok(t)) {
+        return None;
+    }
+    let has_zero = toks.iter().any(|t| parse_px(t) == Some(0.0));
+    let has_pos = toks.iter().any(|t| parse_px(t).is_some_and(|px| px > 0.0));
+    Some(!has_zero && has_pos)
+}
+
+#[derive(Clone, Copy)]
+enum LengthKind {
+    Dimension,
+    MaxDimension,
+    FontSize,
+    LineHeight,
+}
+
 fn parse_opacity(v: &str) -> Option<f32> {
     let t = v.trim();
     if let Some(pct) = t.strip_suffix('%') {
@@ -1235,30 +1632,263 @@ fn parse_opacity(v: &str) -> Option<f32> {
     (n.is_finite() && n >= 0.0).then_some(n)
 }
 
-/// Parses a CSS length value into `Some(Some(px))` for valid px values,
-/// `Some(None)` for valid non-px CSS lengths/keywords (`100%`, `auto`, `1em`),
-/// or `None` for invalid values.
-fn parse_css_length(v: &str) -> Option<Option<f32>> {
+/// Parses a CSS length value for `kind` into `Some(Some(px))` for resolved px values
+/// (and `0` with any valid CSS unit), `Some(None)` for valid inherited/relative/non-px
+/// CSS lengths or property-appropriate keywords, or `None` for invalid declarations.
+fn parse_css_length(v: &str, kind: LengthKind) -> Option<Option<f32>> {
     if let Some(px) = parse_px(v) {
         return Some(Some(px));
     }
     let lower = v.trim().to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "auto" | "none" | "normal" | "inherit" | "initial" | "unset"
-    ) {
-        return Some(None);
+    if lower.is_empty() {
+        return None;
+    }
+    if matches!(kind, LengthKind::FontSize) {
+        match lower.as_str() {
+            "xx-small" => return Some(Some(9.0)),
+            "x-small" => return Some(Some(10.0)),
+            "small" => return Some(Some(13.0)),
+            "medium" | "initial" => return Some(Some(16.0)),
+            "large" => return Some(Some(18.0)),
+            "x-large" => return Some(Some(24.0)),
+            "xx-large" => return Some(Some(32.0)),
+            "xxx-large" => return Some(Some(48.0)),
+            "smaller" | "larger" | "inherit" | "unset" | "revert" | "revert-layer" => {
+                return Some(None);
+            }
+            _ => {}
+        }
+    } else {
+        if is_css_global_keyword(&lower) {
+            return Some(None);
+        }
+        let valid_kw = match kind {
+            LengthKind::Dimension => {
+                matches!(
+                    lower.as_str(),
+                    "auto" | "min-content" | "max-content" | "fit-content"
+                )
+            }
+            LengthKind::MaxDimension => {
+                matches!(
+                    lower.as_str(),
+                    "none" | "min-content" | "max-content" | "fit-content"
+                )
+            }
+            LengthKind::LineHeight => lower == "normal",
+            LengthKind::FontSize => unreachable!(),
+        };
+        if valid_kw {
+            return Some(None);
+        }
     }
     for unit in [
         "%", "rem", "em", "pt", "vw", "vh", "ch", "ex", "cm", "mm", "in",
     ] {
-        if let Some(num) = lower.strip_suffix(unit)
-            && num.parse::<f32>().is_ok_and(|n| n.is_finite() && n >= 0.0)
-        {
+        if let Some(num) = lower.strip_suffix(unit) {
+            if num.is_empty()
+                || num.starts_with('-')
+                || num.bytes().any(|b| b.is_ascii_whitespace())
+            {
+                return None;
+            }
+            let n: f32 = num.parse().ok()?;
+            if !n.is_finite() || n < 0.0 {
+                return None;
+            }
+            if n == 0.0 {
+                return Some(Some(0.0));
+            }
+            if matches!(kind, LengthKind::FontSize) {
+                let px = match unit {
+                    "pt" => Some(n * (4.0 / 3.0)),
+                    "rem" => Some(n * 16.0),
+                    "in" => Some(n * 96.0),
+                    "cm" => Some(n * (96.0 / 2.54)),
+                    "mm" => Some(n * (96.0 / 25.4)),
+                    _ => None,
+                };
+                return Some(px);
+            }
             return Some(None);
         }
     }
     None
+}
+
+fn parse_font_weight(v: &str) -> Option<Option<bool>> {
+    let lower = v.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    match lower.as_str() {
+        "bold" | "bolder" => Some(Some(true)),
+        "normal" | "lighter" | "initial" => Some(Some(false)),
+        "inherit" | "unset" | "revert" | "revert-layer" => Some(None),
+        _ => {
+            if !lower.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+                return None;
+            }
+            let n: f32 = lower.parse().ok()?;
+            if !n.is_finite() || !(1.0..=1000.0).contains(&n) {
+                return None;
+            }
+            Some(Some(n >= 600.0))
+        }
+    }
+}
+
+fn is_css_angle(s: &str) -> bool {
+    for unit in ["deg", "grad", "rad", "turn"] {
+        if let Some(num) = s.strip_suffix(unit)
+            && !num.is_empty()
+            && !num.bytes().any(|b| b.is_ascii_whitespace())
+            && num.parse::<f32>().is_ok_and(f32::is_finite)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_font_style(v: &str) -> Option<Option<bool>> {
+    let toks: Vec<String> = v.split_whitespace().map(str::to_ascii_lowercase).collect();
+    match toks.as_slice() {
+        [only] => match only.as_str() {
+            "italic" | "oblique" => Some(Some(true)),
+            "normal" | "initial" => Some(Some(false)),
+            "inherit" | "unset" | "revert" | "revert-layer" => Some(None),
+            _ => None,
+        },
+        [first, angle] if first == "oblique" && is_css_angle(angle) => Some(Some(true)),
+        _ => None,
+    }
+}
+
+fn is_text_decoration_line_kw(s: &str) -> bool {
+    matches!(s, "underline" | "overline" | "line-through" | "blink")
+}
+
+fn is_text_decoration_style_kw(s: &str) -> bool {
+    matches!(s, "solid" | "double" | "dotted" | "dashed" | "wavy")
+}
+
+fn is_common_css_color_name(s: &str) -> bool {
+    matches!(
+        s,
+        "currentcolor"
+            | "black"
+            | "white"
+            | "red"
+            | "green"
+            | "blue"
+            | "yellow"
+            | "gray"
+            | "grey"
+            | "silver"
+            | "maroon"
+            | "olive"
+            | "lime"
+            | "aqua"
+            | "teal"
+            | "navy"
+            | "fuchsia"
+            | "purple"
+            | "orange"
+            | "pink"
+            | "brown"
+            | "cyan"
+            | "magenta"
+            | "gold"
+            | "darkgray"
+            | "darkgrey"
+            | "lightgray"
+            | "lightgrey"
+    )
+}
+
+fn parse_text_decoration_line(v: &str) -> Option<Option<bool>> {
+    let toks: Vec<String> = v.split_whitespace().map(str::to_ascii_lowercase).collect();
+    if toks.is_empty() {
+        return None;
+    }
+    if let [only] = toks.as_slice() {
+        match only.as_str() {
+            "inherit" => return Some(None),
+            "none" | "initial" | "unset" | "revert" | "revert-layer" => {
+                return Some(Some(false));
+            }
+            _ => {}
+        }
+    }
+    if toks.iter().all(|t| is_text_decoration_line_kw(t)) {
+        return Some(Some(toks.iter().any(|t| t == "line-through")));
+    }
+    None
+}
+
+fn parse_text_decoration_shorthand(v: &str) -> Option<Option<bool>> {
+    let raw_toks = css_tokens(v);
+    if raw_toks.is_empty() {
+        return None;
+    }
+    if let [only] = raw_toks.as_slice() {
+        let low = only.to_ascii_lowercase();
+        match low.as_str() {
+            "inherit" => return Some(None),
+            "none" | "initial" | "unset" | "revert" | "revert-layer" => {
+                return Some(Some(false));
+            }
+            _ => {}
+        }
+    }
+    let mut saw_none = false;
+    let mut saw_line = false;
+    let mut saw_strike = false;
+    let mut saw_style = false;
+    let mut saw_color = false;
+    let mut saw_thickness = false;
+
+    for tok in raw_toks {
+        let low = tok.to_ascii_lowercase();
+        if low == "none" {
+            if saw_none || saw_line {
+                return None;
+            }
+            saw_none = true;
+        } else if is_text_decoration_line_kw(&low) {
+            if saw_none {
+                return None;
+            }
+            saw_line = true;
+            if low == "line-through" {
+                saw_strike = true;
+            }
+        } else if !saw_style && is_text_decoration_style_kw(&low) {
+            saw_style = true;
+        } else if !saw_thickness
+            && (matches!(low.as_str(), "auto" | "from-font")
+                || parse_px(tok).is_some()
+                || ["%", "rem", "em", "pt", "ch", "ex"].iter().any(|u| {
+                    low.strip_suffix(u).is_some_and(|n| {
+                        !n.is_empty()
+                            && !n.starts_with('-')
+                            && n.parse::<f32>().is_ok_and(|x| x.is_finite() && x >= 0.0)
+                    })
+                }))
+        {
+            saw_thickness = true;
+        } else if !saw_color
+            && (parse_hex_color(tok).is_some()
+                || is_transparent_color(tok)
+                || is_common_css_color_name(&low))
+        {
+            saw_color = true;
+        } else {
+            return None;
+        }
+    }
+    Some(Some(saw_strike))
 }
 
 fn parse_px(v: &str) -> Option<f32> {
@@ -1722,13 +2352,34 @@ fn join_blocks(blocks: Vec<Block>, trim_edges: bool) -> String {
         .join("\n\n")
 }
 
+struct InlineRunEntry<'a> {
+    node: NodeId,
+    marks: Marks,
+    link: Option<(NodeId, &'a str)>,
+    zero_font: bool,
+}
+
 struct RenderCtx<'a> {
     dom: &'a Dom,
     mode: MailRenderMode,
     in_data_table: bool,
+    active_marks: Marks,
+    active_link: Option<(NodeId, &'a str)>,
+    zero_font: bool,
 }
 
 impl<'a> RenderCtx<'a> {
+    fn with_state(&self, zero_font: bool, active_marks: Marks) -> Self {
+        Self {
+            dom: self.dom,
+            mode: self.mode,
+            in_data_table: self.in_data_table,
+            active_marks,
+            active_link: self.active_link,
+            zero_font,
+        }
+    }
+
     fn is_block_tag(tag: &str) -> bool {
         matches!(
             tag,
@@ -1755,72 +2406,220 @@ impl<'a> RenderCtx<'a> {
         )
     }
 
-    fn emit_children_blocks(&self, children: &[NodeId], at_top_level: bool, out: &mut Vec<Block>) {
-        let mut inline_run: Vec<NodeId> = Vec::new();
+    fn wrap_active_link(&self, items: Vec<InlineItem>) -> Vec<InlineItem> {
+        match self.active_link {
+            Some((_, url)) if has_visible_inline_content(&items) => vec![InlineItem::Link {
+                url: url.to_string(),
+                children: items,
+            }],
+            _ => items,
+        }
+    }
 
+    fn emit_children_blocks(&self, children: &[NodeId], at_top_level: bool, out: &mut Vec<Block>) {
+        let mut inline_run: Vec<InlineRunEntry<'a>> = Vec::new();
+        self.emit_children_into(children, at_top_level, &mut inline_run, out);
+        self.flush_inline_run(&mut inline_run, at_top_level, out);
+    }
+
+    fn emit_children_into(
+        &self,
+        children: &[NodeId],
+        at_top_level: bool,
+        inline_run: &mut Vec<InlineRunEntry<'a>>,
+        out: &mut Vec<Block>,
+    ) {
         for &child in children {
             match &self.dom.nodes[child] {
                 DomNode::Ignored => {}
-                DomNode::Text(_) => inline_run.push(child),
+                DomNode::Text(_) => {
+                    if !self.zero_font {
+                        inline_run.push(InlineRunEntry {
+                            node: child,
+                            marks: self.active_marks,
+                            link: self.active_link,
+                            zero_font: false,
+                        });
+                    }
+                }
                 DomNode::Document { children: sub } => {
-                    self.flush_inline_run(&mut inline_run, at_top_level, out);
-                    self.emit_children_blocks(sub, at_top_level, out);
+                    self.emit_children_into(sub, at_top_level, inline_run, out);
                 }
                 DomNode::Element { .. } => {
-                    if self.dom.is_hidden(child) {
+                    if self.dom.is_hidden_in(child, self.zero_font) {
                         continue;
                     }
                     let tag = self.dom.tag(child).unwrap_or("");
                     if Self::is_block_tag(tag) {
-                        self.flush_inline_run(&mut inline_run, at_top_level, out);
+                        self.flush_inline_run(inline_run, at_top_level, out);
                         self.emit_block_element(child, at_top_level, out);
                     } else {
-                        inline_run.push(child);
+                        let child_style = self.dom.style(child);
+                        let child_zf = resolve_zero_font(self.zero_font, &child_style);
+                        if tag != "code"
+                            && self.dom.has_visible_block_descendant_in(child, child_zf)
+                        {
+                            self.emit_inline_wrapper_with_blocks(
+                                child,
+                                at_top_level,
+                                inline_run,
+                                out,
+                            );
+                        } else {
+                            inline_run.push(InlineRunEntry {
+                                node: child,
+                                marks: self.active_marks,
+                                link: self.active_link,
+                                zero_font: self.zero_font,
+                            });
+                        }
                     }
                 }
             }
         }
-
-        self.flush_inline_run(&mut inline_run, at_top_level, out);
     }
 
-    fn flush_inline_run(&self, run: &mut Vec<NodeId>, at_top_level: bool, out: &mut Vec<Block>) {
+    fn emit_inline_wrapper_with_blocks(
+        &self,
+        id: NodeId,
+        at_top_level: bool,
+        inline_run: &mut Vec<InlineRunEntry<'a>>,
+        out: &mut Vec<Block>,
+    ) {
+        let tag = self.dom.tag(id).unwrap_or("");
+        if tag == "small" {
+            self.flush_inline_run(inline_run, at_top_level, out);
+            self.emit_non_table_block(id, "small", at_top_level, out);
+            return;
+        }
+
+        if tag == "a"
+            && self.mode == MailRenderMode::Rich
+            && !self.in_data_table
+            && self.active_link.is_none()
+            && let Some(hero) = self.extract_sole_hero_image_from_slice_in(&[id], self.zero_font)
+        {
+            self.flush_inline_run(inline_run, at_top_level, out);
+            out.push(Block::Rendered(self.render_hero_image(&hero)));
+            return;
+        }
+
+        let style = self.dom.style(id);
+        let eff_zf = resolve_zero_font(self.zero_font, &style);
+        let tag_marks = match tag {
+            "strong" | "b" => Marks {
+                bold: true,
+                ..self.active_marks
+            },
+            "em" | "i" => Marks {
+                italic: true,
+                ..self.active_marks
+            },
+            "del" | "s" => Marks {
+                strike: true,
+                ..self.active_marks
+            },
+            _ => self.active_marks,
+        };
+        let eff_marks = apply_css_marks(tag_marks, &style);
+        let mut child_ctx = RenderCtx {
+            dom: self.dom,
+            mode: self.mode,
+            in_data_table: self.in_data_table,
+            active_marks: eff_marks,
+            active_link: self.active_link,
+            zero_font: eff_zf,
+        };
+        if tag == "a"
+            && child_ctx.active_link.is_none()
+            && let Some(href) = self.dom.attr(id, "href")
+            && is_allowed_link_url(href)
+        {
+            child_ctx.active_link = Some((id, href.trim()));
+        }
+        child_ctx.emit_children_into(self.dom.children(id), at_top_level, inline_run, out);
+    }
+
+    fn flush_inline_run(
+        &self,
+        run: &mut Vec<InlineRunEntry<'a>>,
+        at_top_level: bool,
+        out: &mut Vec<Block>,
+    ) {
         if run.is_empty() {
             return;
         }
-        let nodes = std::mem::take(run);
+        let entries = std::mem::take(run);
 
-        if self.mode == MailRenderMode::Rich && !self.in_data_table {
-            if let Some(a_id) = self.extract_sole_cta_link_from_slice(&nodes)
+        let first_zf = entries[0].zero_font;
+        if self.mode == MailRenderMode::Rich
+            && !self.in_data_table
+            && entries
+                .iter()
+                .all(|e| e.link.is_none() && e.marks.is_plain() && e.zero_font == first_zf)
+        {
+            let nodes: Vec<NodeId> = entries.iter().map(|e| e.node).collect();
+            if let Some((a_id, a_zf)) = self.extract_sole_cta_link_from_slice_in(&nodes, first_zf)
                 && self.is_standalone_styled_cta_link(a_id)
             {
-                if let Some(rendered) = self.render_button_from_link(a_id, None, None) {
+                if let Some(rendered) = self.render_button_from_link(a_id, a_zf, None, None) {
                     out.push(Block::Rendered(rendered));
                 }
                 return;
             }
-            if let Some(hero) = self.extract_sole_hero_image_from_slice(&nodes) {
+            if let Some(hero) = self.extract_sole_hero_image_from_slice_in(&nodes, first_zf) {
                 out.push(Block::Rendered(self.render_hero_image(&hero)));
                 return;
             }
-            if at_top_level
-                && let Some(small_id) = self.extract_sole_small_from_slice(&nodes)
-                && self.is_footnote_eligible_subtree(small_id)
-            {
-                let mut inner_blocks = Vec::new();
-                self.emit_children_blocks(self.dom.children(small_id), false, &mut inner_blocks);
-                let inner = join_blocks(inner_blocks, true);
-                if !inner.is_empty() {
-                    out.push(Block::Rendered(render_surface(FOOTNOTE_SURFACE, &inner)));
-                }
+            if let Some(small_id) = self.extract_sole_small_from_slice_in(&nodes, first_zf) {
+                let small_ctx = self.with_state(first_zf, Marks::default());
+                small_ctx.emit_non_table_block(small_id, "small", at_top_level, out);
                 return;
             }
         }
 
         let mut items = Vec::new();
-        for node in nodes {
-            self.collect_inline_node(node, Marks::default(), false, &mut items);
+        let mut i = 0;
+        while i < entries.len() {
+            let link = entries[i].link;
+            let mut j = i + 1;
+            while j < entries.len() && entries[j].link == link {
+                j += 1;
+            }
+            match link {
+                Some((_, url)) => {
+                    let mut group_items = Vec::new();
+                    for entry in &entries[i..j] {
+                        self.collect_inline_node(
+                            entry.node,
+                            entry.marks,
+                            entry.zero_font,
+                            true,
+                            &mut group_items,
+                        );
+                    }
+                    if has_visible_inline_content(&group_items) {
+                        items.push(InlineItem::Link {
+                            url: url.to_string(),
+                            children: group_items,
+                        });
+                    }
+                }
+                None => {
+                    for entry in &entries[i..j] {
+                        self.collect_inline_node(
+                            entry.node,
+                            entry.marks,
+                            entry.zero_font,
+                            false,
+                            &mut items,
+                        );
+                    }
+                }
+            }
+            i = j;
         }
+
         let rendered = emit_inline_items(items, false);
         if !rendered.is_empty() {
             out.push(Block::Rendered(rendered));
@@ -1831,7 +2630,7 @@ impl<'a> RenderCtx<'a> {
         let Some(tag) = self.dom.tag(id) else {
             return;
         };
-        if self.dom.is_hidden(id) {
+        if self.dom.is_hidden_in(id, self.zero_font) {
             return;
         }
 
@@ -1839,12 +2638,25 @@ impl<'a> RenderCtx<'a> {
             "hr" => out.push(Block::Hr),
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 let level = tag.as_bytes()[1].saturating_sub(b'0') as usize;
+                let style = self.dom.style(id);
+                let eff_zf = resolve_zero_font(self.zero_font, &style);
+                let mut h_marks = apply_css_marks(self.active_marks, &style);
+                if !self.active_marks.bold && style.font_weight.value.flatten() == Some(true) {
+                    h_marks.bold = false;
+                }
                 let mut items = Vec::new();
                 for &child in self.dom.children(id) {
-                    self.collect_inline_node(child, Marks::default(), false, &mut items);
+                    self.collect_inline_node(
+                        child,
+                        h_marks,
+                        eff_zf,
+                        self.active_link.is_some(),
+                        &mut items,
+                    );
                 }
                 // Flatten line breaks inside headings to spaces.
                 flatten_line_breaks(&mut items);
+                let items = self.wrap_active_link(items);
                 let text = emit_inline_items(items, false);
                 if !text.is_empty() {
                     out.push(Block::Rendered(format!("{} {text}", "#".repeat(level))));
@@ -1861,8 +2673,12 @@ impl<'a> RenderCtx<'a> {
                 }
             }
             "blockquote" => {
+                let style = self.dom.style(id);
+                let eff_zf = resolve_zero_font(self.zero_font, &style);
+                let eff_marks = apply_css_marks(self.active_marks, &style);
+                let child_ctx = self.with_state(eff_zf, eff_marks);
                 let mut inner_blocks = Vec::new();
-                self.emit_children_blocks(self.dom.children(id), false, &mut inner_blocks);
+                child_ctx.emit_children_blocks(self.dom.children(id), false, &mut inner_blocks);
                 let mut inner = join_blocks(inner_blocks, false);
                 if !inner.is_empty() {
                     if inner.starts_with("[!") {
@@ -1872,7 +2688,9 @@ impl<'a> RenderCtx<'a> {
                 }
             }
             "pre" => {
-                if let Some(rendered) = self.render_pre(id) {
+                let style = self.dom.style(id);
+                let eff_zf = resolve_zero_font(self.zero_font, &style);
+                if let Some(rendered) = self.render_pre(id, eff_zf) {
                     out.push(Block::Rendered(rendered));
                 }
             }
@@ -1882,9 +2700,60 @@ impl<'a> RenderCtx<'a> {
                 self.emit_non_table_block(id, tag, at_top_level, out);
             }
             _ => {
-                self.emit_children_blocks(self.dom.children(id), at_top_level, out);
+                let style = self.dom.style(id);
+                let eff_zf = resolve_zero_font(self.zero_font, &style);
+                let eff_marks = apply_css_marks(self.active_marks, &style);
+                let child_ctx = self.with_state(eff_zf, eff_marks);
+                child_ctx.emit_children_blocks(self.dom.children(id), at_top_level, out);
             }
         }
+    }
+
+    fn detect_pseudo_heading_level(
+        &self,
+        id: NodeId,
+        tag: &str,
+        style: &InlineStyle,
+        eff_zero_font: bool,
+    ) -> Option<usize> {
+        if !matches!(tag, "div" | "p" | "td" | "th") || eff_zero_font {
+            return None;
+        }
+        if self.dom.has_visible_block_descendant_in(id, eff_zero_font)
+            || self.dom.subtree_has_surviving_image(id)
+        {
+            return None;
+        }
+        if self
+            .extract_sole_cta_link_in(id, eff_zero_font)
+            .is_some_and(|(a, _)| self.is_standalone_styled_cta_link(a))
+        {
+            return None;
+        }
+        let fs = style.font_size.value.flatten()?;
+        let bold = style
+            .font_weight
+            .value
+            .flatten()
+            .unwrap_or(self.active_marks.bold);
+        let level = if fs >= 26.0 || (fs >= 24.0 && bold) {
+            1
+        } else if fs >= 22.0 || (fs >= 20.0 && bold) {
+            2
+        } else if fs >= 18.0 && bold {
+            3
+        } else {
+            return None;
+        };
+        let len = self
+            .dom
+            .normalized_plain_text_in(id, eff_zero_font)
+            .chars()
+            .count();
+        if !(1..=140).contains(&len) {
+            return None;
+        }
+        Some(level)
     }
 
     fn emit_non_table_block(
@@ -1895,14 +2764,23 @@ impl<'a> RenderCtx<'a> {
         out: &mut Vec<Block>,
     ) {
         let style = self.dom.style(id);
+        let eff_zf = resolve_zero_font(self.zero_font, &style);
+        let eff_marks = apply_css_marks(self.active_marks, &style);
+
+        // CSS horizontal-rule divider (both Rich and Reader modes, not inside data table).
+        if !self.in_data_table && self.dom.is_css_divider(id, &style, self.zero_font) {
+            out.push(Block::Hr);
+            return;
+        }
 
         // Priority 1: Standalone CTA button (Rich mode only).
         if self.mode == MailRenderMode::Rich
             && !self.in_data_table
-            && let Some(a_id) = self.extract_sole_cta_link(id)
+            && self.active_link.is_none()
+            && let Some((a_id, a_zf)) = self.extract_sole_cta_link_in(id, eff_zf)
             && self.is_standalone_styled_cta_link(a_id)
         {
-            if let Some(rendered) = self.render_button_from_link(a_id, None, None) {
+            if let Some(rendered) = self.render_button_from_link(a_id, a_zf, None, None) {
                 out.push(Block::Rendered(rendered));
             }
             return;
@@ -1911,23 +2789,53 @@ impl<'a> RenderCtx<'a> {
         // Priority 2: Standalone Hero/Banner image (Rich mode only).
         if self.mode == MailRenderMode::Rich
             && !self.in_data_table
-            && let Some(hero) = self.extract_sole_hero_image(id)
+            && self.active_link.is_none()
+            && let Some(hero) = self.extract_sole_hero_image_in(id, eff_zf)
         {
             out.push(Block::Rendered(self.render_hero_image(&hero)));
             return;
         }
+
+        // Standalone pseudo-heading promotion (both Rich and Reader modes, not inside data table).
+        if !self.in_data_table
+            && let Some(level) = self.detect_pseudo_heading_level(id, tag, &style, eff_zf)
+        {
+            let heading_marks = Marks {
+                bold: false,
+                ..eff_marks
+            };
+            let mut items = Vec::new();
+            for &child in self.dom.children(id) {
+                self.collect_inline_node(
+                    child,
+                    heading_marks,
+                    eff_zf,
+                    self.active_link.is_some(),
+                    &mut items,
+                );
+            }
+            flatten_line_breaks(&mut items);
+            let items = self.wrap_active_link(items);
+            let text = emit_inline_items(items, false);
+            if !text.is_empty() {
+                out.push(Block::Rendered(format!("{} {text}", "#".repeat(level))));
+            }
+            return;
+        }
+
+        let child_ctx = self.with_state(eff_zf, eff_marks);
 
         // Priority 3: Card div/section/article (Rich mode only, at_top_level).
         if self.mode == MailRenderMode::Rich
             && at_top_level
             && matches!(tag, "div" | "section" | "article")
             && self.has_card_visual_cue(id, &style)
-            && self.dom.has_visible_text(id)
-            && !self.dom.has_surviving_hr_descendant(id)
-            && !self.has_disqualifying_nested_table(id)
+            && self.dom.has_visible_text_in(id, eff_zf)
+            && !self.dom.has_surviving_hr_descendant_in(id, eff_zf)
+            && !self.has_disqualifying_nested_table_in(id, eff_zf)
         {
             let mut inner_blocks = Vec::new();
-            self.emit_children_blocks(self.dom.children(id), false, &mut inner_blocks);
+            child_ctx.emit_children_blocks(self.dom.children(id), false, &mut inner_blocks);
             let inner = join_blocks(inner_blocks, true);
             if !inner.is_empty() {
                 out.push(Block::Rendered(render_surface(CARD_SURFACE, &inner)));
@@ -1939,10 +2847,10 @@ impl<'a> RenderCtx<'a> {
         if self.mode == MailRenderMode::Rich
             && at_top_level
             && self.is_footnote_trigger(tag, &style)
-            && self.is_footnote_eligible_subtree(id)
+            && self.is_footnote_eligible_subtree_in(id, eff_zf)
         {
             let mut inner_blocks = Vec::new();
-            self.emit_children_blocks(self.dom.children(id), false, &mut inner_blocks);
+            child_ctx.emit_children_blocks(self.dom.children(id), false, &mut inner_blocks);
             let inner = join_blocks(inner_blocks, true);
             if !inner.is_empty() {
                 out.push(Block::Rendered(render_surface(FOOTNOTE_SURFACE, &inner)));
@@ -1951,11 +2859,13 @@ impl<'a> RenderCtx<'a> {
         }
 
         // Priority 5: Ordinary block container preserving at_top_level.
-        self.emit_children_blocks(self.dom.children(id), at_top_level, out);
+        child_ctx.emit_children_blocks(self.dom.children(id), at_top_level, out);
     }
 
     fn emit_table(&self, table: NodeId, at_top_level: bool, out: &mut Vec<Block>) {
-        let rows = self.dom.visible_table_rows(table);
+        let rows = self
+            .dom
+            .visible_table_rows_in(table, self.zero_font, self.active_marks);
 
         // Priority 1: Empty.
         if rows.is_empty() {
@@ -1965,6 +2875,7 @@ impl<'a> RenderCtx<'a> {
         // Priority 2: Bulletproof CTA button (Rich mode only, not inside data table).
         if self.mode == MailRenderMode::Rich
             && !self.in_data_table
+            && self.active_link.is_none()
             && let Some(rendered) = self.try_bulletproof_cta_table(table, &rows)
         {
             out.push(Block::Rendered(rendered));
@@ -1978,19 +2889,26 @@ impl<'a> RenderCtx<'a> {
             && rows[0].len() == 1
         {
             let td = rows[0][0];
-            if self.table_cell_has_card_cue(table, td)
-                && self.dom.has_visible_text(td)
-                && !self.dom.has_surviving_hr_descendant(td)
-                && !self.has_disqualifying_nested_table(td)
+            if self.table_cell_has_card_cue(table, td.id)
+                && self.dom.has_visible_text_in(td.id, td.zero_font)
+                && !self.dom.has_surviving_hr_descendant_in(td.id, td.zero_font)
+                && !self.has_disqualifying_nested_table_in(td.id, td.zero_font)
             {
+                let td_ctx = self.with_state(td.zero_font, td.marks);
                 let mut inner_blocks = Vec::new();
-                self.emit_children_blocks(self.dom.children(td), false, &mut inner_blocks);
+                td_ctx.emit_children_blocks(self.dom.children(td.id), false, &mut inner_blocks);
                 let inner = join_blocks(inner_blocks, true);
                 if !inner.is_empty() {
                     out.push(Block::Rendered(render_surface(CARD_SURFACE, &inner)));
                 }
                 return;
             }
+        }
+
+        // Priority 3.5: Bordered 2-column headerless key-value card table (both modes).
+        if let Some(rendered) = self.try_render_kv_card_table(table, &rows, at_top_level) {
+            out.push(Block::Rendered(rendered));
+            return;
         }
 
         // Priority 4: Real data table (both modes, not nested in another data table).
@@ -2004,25 +2922,164 @@ impl<'a> RenderCtx<'a> {
         // Priority 5: Layout table — unwrap cells preserving at_top_level.
         for row in rows {
             for cell in row {
-                let cell_tag = self.dom.tag(cell).unwrap_or("td");
-                self.emit_non_table_block(cell, cell_tag, at_top_level, out);
+                let cell_tag = self.dom.tag(cell.id).unwrap_or("td");
+                let cell_ctx = self.with_state(cell.zero_font, cell.marks);
+                cell_ctx.emit_non_table_block(cell.id, cell_tag, at_top_level, out);
             }
         }
     }
 
-    fn try_bulletproof_cta_table(&self, table: NodeId, rows: &[Vec<NodeId>]) -> Option<String> {
+    fn try_render_kv_card_table(
+        &self,
+        table: NodeId,
+        rows: &[Vec<TableCell>],
+        at_top_level: bool,
+    ) -> Option<String> {
+        if self.in_data_table || rows.len() < 2 {
+            return None;
+        }
+        if rows.iter().any(|row| row.len() != 2) {
+            return None;
+        }
+        if rows
+            .iter()
+            .flatten()
+            .any(|cell| self.dom.tag(cell.id) == Some("th"))
+        {
+            return None;
+        }
+
+        let table_style = self.dom.style(table);
+        let has_border_cue = table_style.has_visible_border()
+            || rows[1..].iter().flatten().any(|cell| {
+                let st = self.dom.style(cell.id);
+                st.borders[0].is_visible() || st.borders[2].is_visible()
+            });
+        if !has_border_cue {
+            return None;
+        }
+
+        let mut any_non_empty_value = false;
+        for row in rows {
+            for cell in row {
+                if !self.is_data_table_cell_valid(cell) {
+                    return None;
+                }
+                if self.dom.subtree_has_surviving_image(cell.id) {
+                    return None;
+                }
+                if self
+                    .dom
+                    .normalized_plain_text_in(cell.id, cell.zero_font)
+                    .chars()
+                    .count()
+                    > 120
+                {
+                    return None;
+                }
+            }
+            let key_len = self
+                .dom
+                .normalized_plain_text_in(row[0].id, row[0].zero_font)
+                .chars()
+                .count();
+            if !(1..=60).contains(&key_len) {
+                return None;
+            }
+            if !self
+                .dom
+                .normalized_plain_text_in(row[1].id, row[1].zero_font)
+                .is_empty()
+            {
+                any_non_empty_value = true;
+            }
+        }
+        if !any_non_empty_value {
+            return None;
+        }
+
+        let mut lines = Vec::with_capacity(rows.len());
+        for row in rows {
+            let key_cell = row[0];
+            let val_cell = row[1];
+
+            let mut key_items = Vec::new();
+            let key_marks = Marks {
+                bold: true,
+                ..key_cell.marks
+            };
+            for &child in self.dom.children(key_cell.id) {
+                self.collect_inline_node(
+                    child,
+                    key_marks,
+                    key_cell.zero_font,
+                    self.active_link.is_some(),
+                    &mut key_items,
+                );
+            }
+            flatten_line_breaks(&mut key_items);
+            let mut key_items = normalize_inline_items(key_items);
+            strip_trailing_colon(&mut key_items);
+            let key_items = self.wrap_active_link(key_items);
+
+            let key_md = if let [InlineItem::Text { text, marks }] = key_items.as_slice()
+                && marks.bold
+                && !marks.strike
+            {
+                let inner = format!("{}:", escape_md_text(text, false));
+                format_marked_text(&inner, *marks, None, Some(' '), false)
+                    .unwrap_or_else(|| format!("{}:", emit_inline_items(key_items, false)))
+            } else {
+                let rendered = emit_inline_items(key_items, false);
+                if rendered.is_empty() {
+                    String::new()
+                } else {
+                    format!("{rendered}:")
+                }
+            };
+
+            let mut val_items = Vec::new();
+            for &child in self.dom.children(val_cell.id) {
+                self.collect_inline_node(
+                    child,
+                    val_cell.marks,
+                    val_cell.zero_font,
+                    self.active_link.is_some(),
+                    &mut val_items,
+                );
+            }
+            flatten_line_breaks(&mut val_items);
+            let val_items = self.wrap_active_link(val_items);
+            let val_md = emit_inline_items(val_items, false);
+
+            if val_md.is_empty() {
+                lines.push(key_md);
+            } else {
+                lines.push(format!("{key_md} {val_md}"));
+            }
+        }
+
+        let body = lines.join("  \n");
+        if self.mode == MailRenderMode::Rich && at_top_level {
+            Some(render_surface(CARD_SURFACE, &body))
+        } else {
+            Some(body)
+        }
+    }
+
+    fn try_bulletproof_cta_table(&self, table: NodeId, rows: &[Vec<TableCell>]) -> Option<String> {
         if rows.len() != 1 || rows[0].len() != 1 {
             return None;
         }
         let td = rows[0][0];
-        let a_id = self.extract_sole_cta_link(td)?;
+        let (a_id, a_zf) = self.extract_sole_cta_link_in(td.id, td.zero_font)?;
 
         let table_style = self.dom.style(table);
-        let td_style = self.dom.style(td);
+        let td_style = self.dom.style(td.id);
         let a_style = self.dom.style(a_id);
 
         let a_bg = self.dom.non_neutral_bg(a_id, &a_style);
-        let td_bg = self.dom.non_neutral_bg(td, &td_style);
+        let td_bg = self.dom.non_neutral_bg(td.id, &td_style);
         let table_bg = self.dom.non_neutral_bg(table, &table_style);
 
         let has_cue = a_bg.is_some()
@@ -2036,7 +3093,7 @@ impl<'a> RenderCtx<'a> {
             return None;
         }
 
-        self.render_button_from_link(a_id, Some(td), Some(table))
+        self.render_button_from_link(a_id, a_zf, Some(td.id), Some(table))
     }
 
     fn has_card_visual_cue(&self, id: NodeId, style: &InlineStyle) -> bool {
@@ -2060,19 +3117,23 @@ impl<'a> RenderCtx<'a> {
                 || td_style.has_card_padding())
     }
 
-    fn has_disqualifying_nested_table(&self, container: NodeId) -> bool {
+    fn has_disqualifying_nested_table_in(&self, container: NodeId, zero_font: bool) -> bool {
         for &child in self.dom.children(container) {
-            if self.dom.tag(child).is_none() || self.dom.is_hidden(child) {
+            if self.dom.tag(child).is_none() || self.dom.is_hidden_in(child, zero_font) {
                 continue;
             }
             if self.dom.tag(child) == Some("table") {
-                let rows = self.dom.visible_table_rows(child);
+                let rows = self
+                    .dom
+                    .visible_table_rows_in(child, zero_font, self.active_marks);
                 if rows.is_empty() || self.try_bulletproof_cta_table(child, &rows).is_some() {
                     continue;
                 }
                 return true;
             }
-            if self.has_disqualifying_nested_table(child) {
+            let child_style = self.dom.style(child);
+            let next_zf = resolve_zero_font(zero_font, &child_style);
+            if self.has_disqualifying_nested_table_in(child, next_zf) {
                 return true;
             }
         }
@@ -2093,20 +3154,34 @@ impl<'a> RenderCtx<'a> {
         false
     }
 
-    fn is_footnote_eligible_subtree(&self, root: NodeId) -> bool {
-        let mut stack = self.dom.children(root).to_vec();
-        while let Some(cur) = stack.pop() {
+    fn is_footnote_eligible_subtree_in(&self, root: NodeId, zero_font: bool) -> bool {
+        let mut stack: Vec<(NodeId, bool)> = self
+            .dom
+            .children(root)
+            .iter()
+            .copied()
+            .map(|c| (c, zero_font))
+            .collect();
+        while let Some((cur, cur_zf)) = stack.pop() {
             let Some(tag) = self.dom.tag(cur) else {
                 continue;
             };
-            if self.dom.is_hidden(cur) {
+            if self.dom.is_hidden_in(cur, cur_zf) {
                 continue;
+            }
+            let st = self.dom.style(cur);
+            if self.dom.is_css_divider(cur, &st, cur_zf) {
+                return false;
             }
             match tag {
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "li" | "blockquote"
                 | "pre" | "hr" => return false,
                 "table" => {
-                    if !self.dom.visible_table_rows(cur).is_empty() {
+                    if !self
+                        .dom
+                        .visible_table_rows_in(cur, cur_zf, self.active_marks)
+                        .is_empty()
+                    {
                         return false;
                     }
                     continue;
@@ -2122,20 +3197,20 @@ impl<'a> RenderCtx<'a> {
                         return false;
                     }
                 }
-                "div" | "section" | "article" => {
-                    let st = self.dom.style(cur);
-                    if self.has_card_visual_cue(cur, &st) {
-                        return false;
-                    }
+                "div" | "section" | "article" if self.has_card_visual_cue(cur, &st) => {
+                    return false;
                 }
                 _ => {}
             }
-            stack.extend(self.dom.children(cur));
+            let next_zf = resolve_zero_font(cur_zf, &st);
+            for &c in self.dom.children(cur) {
+                stack.push((c, next_zf));
+            }
         }
         true
     }
 
-    fn is_real_data_table(&self, table: NodeId, rows: &[Vec<NodeId>]) -> bool {
+    fn is_real_data_table(&self, table: NodeId, rows: &[Vec<TableCell>]) -> bool {
         if let Some(role) = self.dom.attr(table, "role") {
             let lower = role.trim().to_ascii_lowercase();
             if lower == "presentation" || lower == "none" {
@@ -2151,13 +3226,13 @@ impl<'a> RenderCtx<'a> {
         let any_th = rows
             .iter()
             .flatten()
-            .any(|&cell| self.dom.tag(cell) == Some("th"));
+            .any(|cell| self.dom.tag(cell.id) == Some("th"));
         if rows.len() < 2 && !any_th {
             return false;
         }
 
         for row in rows {
-            for &cell in row {
+            for cell in row {
                 if !self.is_data_table_cell_valid(cell) {
                     return false;
                 }
@@ -2166,18 +3241,34 @@ impl<'a> RenderCtx<'a> {
         true
     }
 
-    fn is_data_table_cell_valid(&self, cell: NodeId) -> bool {
-        if self.dom.normalized_plain_text(cell).chars().count() > 240 {
+    fn is_data_table_cell_valid(&self, cell: &TableCell) -> bool {
+        if self
+            .dom
+            .normalized_plain_text_in(cell.id, cell.zero_font)
+            .chars()
+            .count()
+            > 240
+        {
             return false;
         }
         let mut block_p_div_count = 0usize;
-        let mut stack = self.dom.children(cell).to_vec();
-        while let Some(cur) = stack.pop() {
+        let mut stack: Vec<(NodeId, bool)> = self
+            .dom
+            .children(cell.id)
+            .iter()
+            .copied()
+            .map(|c| (c, cell.zero_font))
+            .collect();
+        while let Some((cur, cur_zf)) = stack.pop() {
             let Some(tag) = self.dom.tag(cur) else {
                 continue;
             };
-            if self.dom.is_hidden(cur) {
+            if self.dom.is_hidden_in(cur, cur_zf) {
                 continue;
+            }
+            let st = self.dom.style(cur);
+            if self.dom.is_css_divider(cur, &st, cur_zf) {
+                return false;
             }
             match tag {
                 "table" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "blockquote"
@@ -2190,7 +3281,6 @@ impl<'a> RenderCtx<'a> {
                 }
                 "img" => {
                     if self.dom.is_surviving_image(cur) {
-                        let st = self.dom.style(cur);
                         let (w, _) = self.dom.resolve_image_dims(cur, &st);
                         if w.is_some_and(|w| w >= 100.0) {
                             return false;
@@ -2200,12 +3290,15 @@ impl<'a> RenderCtx<'a> {
                 }
                 _ => {}
             }
-            stack.extend(self.dom.children(cur));
+            let next_zf = resolve_zero_font(cur_zf, &st);
+            for &c in self.dom.children(cur) {
+                stack.push((c, next_zf));
+            }
         }
         true
     }
 
-    fn render_data_table(&self, rows: &[Vec<NodeId>]) -> Option<String> {
+    fn render_data_table(&self, rows: &[Vec<TableCell>]) -> Option<String> {
         let max_cols = rows.iter().map(Vec::len).max().unwrap_or(0);
         if max_cols < 2 {
             return None;
@@ -2215,17 +3308,27 @@ impl<'a> RenderCtx<'a> {
             dom: self.dom,
             mode: self.mode,
             in_data_table: true,
+            active_marks: self.active_marks,
+            active_link: self.active_link,
+            zero_font: self.zero_font,
         };
 
         let mut rendered_rows: Vec<Vec<String>> = Vec::with_capacity(rows.len());
         for row in rows {
             let mut cells = Vec::with_capacity(max_cols);
-            for &cell in row {
+            for cell in row {
                 let mut items = Vec::new();
-                for &child in self.dom.children(cell) {
-                    table_ctx.collect_inline_node(child, Marks::default(), false, &mut items);
+                for &child in self.dom.children(cell.id) {
+                    table_ctx.collect_inline_node(
+                        child,
+                        cell.marks,
+                        cell.zero_font,
+                        table_ctx.active_link.is_some(),
+                        &mut items,
+                    );
                 }
                 flatten_line_breaks(&mut items);
+                let items = table_ctx.wrap_active_link(items);
                 let text = emit_inline_items(items, true);
                 cells.push(text.replace('\n', " "));
             }
@@ -2245,45 +3348,61 @@ impl<'a> RenderCtx<'a> {
         Some(lines.join("\n"))
     }
 
-    fn extract_sole_cta_link(&self, container: NodeId) -> Option<NodeId> {
-        self.extract_sole_cta_link_from_slice(self.dom.children(container))
+    fn extract_sole_cta_link_in(
+        &self,
+        container: NodeId,
+        zero_font: bool,
+    ) -> Option<(NodeId, bool)> {
+        self.extract_sole_cta_link_from_slice_in(self.dom.children(container), zero_font)
     }
 
-    fn extract_sole_cta_link_from_slice(&self, children: &[NodeId]) -> Option<NodeId> {
-        let mut found: Option<NodeId> = None;
+    fn extract_sole_cta_link_from_slice_in(
+        &self,
+        children: &[NodeId],
+        zero_font: bool,
+    ) -> Option<(NodeId, bool)> {
+        let mut found: Option<(NodeId, bool)> = None;
 
         for &child in children {
             match &self.dom.nodes[child] {
                 DomNode::Ignored => {}
                 DomNode::Text(t) => {
-                    if !normalize_text_trimmed(t).is_empty() {
+                    if !zero_font && !normalize_text_trimmed(t).is_empty() {
                         return None;
                     }
                 }
                 DomNode::Document { children: sub } => {
-                    if let Some(a) = self.extract_sole_cta_link_from_slice(sub) {
+                    if let Some(a) = self.extract_sole_cta_link_from_slice_in(sub, zero_font) {
                         if found.is_some() {
                             return None;
                         }
                         found = Some(a);
-                    } else if self.slice_has_meaningful_content(sub) {
+                    } else if self.slice_has_meaningful_content_in(sub, zero_font) {
                         return None;
                     }
                 }
                 DomNode::Element { .. } => {
-                    if self.dom.is_hidden(child) {
+                    if self.dom.is_hidden_in(child, zero_font) {
                         continue;
                     }
+                    let child_style = self.dom.style(child);
+                    if self.dom.is_css_divider(child, &child_style, zero_font) {
+                        return None;
+                    }
+                    let next_zf = resolve_zero_font(zero_font, &child_style);
                     match self.dom.tag(child) {
                         Some("a") => {
                             let href = self.dom.attr(child, "href")?;
                             if !is_allowed_link_url(href) {
                                 return None;
                             }
+                            if self.dom.has_visible_block_descendant_in(child, next_zf) {
+                                return None;
+                            }
                             if self.dom.subtree_has_surviving_image(child) {
                                 return None;
                             }
-                            let label = self.dom.normalized_plain_text(child);
+                            let label = self.dom.normalized_plain_text_in(child, next_zf);
                             let len = label.chars().count();
                             if !(1..=80).contains(&len) {
                                 return None;
@@ -2291,18 +3410,20 @@ impl<'a> RenderCtx<'a> {
                             if found.is_some() {
                                 return None;
                             }
-                            found = Some(child);
+                            found = Some((child, next_zf));
                         }
                         Some(
                             "p" | "div" | "span" | "center" | "font" | "strong" | "b" | "em" | "i"
-                            | "u",
+                            | "u" | "small",
                         ) => {
-                            if let Some(a) = self.extract_sole_cta_link(child) {
+                            if let Some(a) = self.extract_sole_cta_link_in(child, next_zf) {
                                 if found.is_some() {
                                     return None;
                                 }
                                 found = Some(a);
-                            } else if self.slice_has_meaningful_content(self.dom.children(child)) {
+                            } else if self
+                                .slice_has_meaningful_content_in(self.dom.children(child), next_zf)
+                            {
                                 return None;
                             }
                         }
@@ -2337,6 +3458,7 @@ impl<'a> RenderCtx<'a> {
     fn render_button_from_link(
         &self,
         a_id: NodeId,
+        a_zero_font: bool,
         td: Option<NodeId>,
         table: Option<NodeId>,
     ) -> Option<String> {
@@ -2344,7 +3466,7 @@ impl<'a> RenderCtx<'a> {
         if !is_allowed_link_url(&href) {
             return None;
         }
-        let label = self.dom.normalized_plain_text(a_id);
+        let label = self.dom.normalized_plain_text_in(a_id, a_zero_font);
         let len = label.chars().count();
         if !(1..=80).contains(&len) {
             return None;
@@ -2366,12 +3488,16 @@ impl<'a> RenderCtx<'a> {
         Some(format!("{fence}{BUTTON_LANG}\n{json}\n{fence}"))
     }
 
-    fn extract_sole_hero_image(&self, container: NodeId) -> Option<MailImage> {
-        self.extract_sole_hero_image_from_slice(self.dom.children(container))
+    fn extract_sole_hero_image_in(&self, container: NodeId, zero_font: bool) -> Option<MailImage> {
+        self.extract_sole_hero_image_from_slice_in(self.dom.children(container), zero_font)
     }
 
-    fn extract_sole_hero_image_from_slice(&self, children: &[NodeId]) -> Option<MailImage> {
-        let (img_id, link) = self.find_sole_image_in_slice(children, None)?;
+    fn extract_sole_hero_image_from_slice_in(
+        &self,
+        children: &[NodeId],
+        zero_font: bool,
+    ) -> Option<MailImage> {
+        let (img_id, link) = self.find_sole_image_in_slice_in(children, zero_font, None)?;
         let style = self.dom.style(img_id);
         let (width, _) = self.dom.resolve_image_dims(img_id, &style);
         let rounded = style.has_border_radius();
@@ -2393,9 +3519,10 @@ impl<'a> RenderCtx<'a> {
         })
     }
 
-    fn find_sole_image_in_slice(
+    fn find_sole_image_in_slice_in(
         &self,
         children: &[NodeId],
+        zero_font: bool,
         inherited_link: Option<String>,
     ) -> Option<(NodeId, Option<String>)> {
         let mut found: Option<(NodeId, Option<String>)> = None;
@@ -2404,24 +3531,31 @@ impl<'a> RenderCtx<'a> {
             match &self.dom.nodes[child] {
                 DomNode::Ignored => {}
                 DomNode::Text(t) => {
-                    if !normalize_text_trimmed(t).is_empty() {
+                    if !zero_font && !normalize_text_trimmed(t).is_empty() {
                         return None;
                     }
                 }
                 DomNode::Document { children: sub } => {
-                    if let Some(hit) = self.find_sole_image_in_slice(sub, inherited_link.clone()) {
+                    if let Some(hit) =
+                        self.find_sole_image_in_slice_in(sub, zero_font, inherited_link.clone())
+                    {
                         if found.is_some() {
                             return None;
                         }
                         found = Some(hit);
-                    } else if self.slice_has_meaningful_content(sub) {
+                    } else if self.slice_has_meaningful_content_in(sub, zero_font) {
                         return None;
                     }
                 }
                 DomNode::Element { .. } => {
-                    if self.dom.is_hidden(child) {
+                    if self.dom.is_hidden_in(child, zero_font) {
                         continue;
                     }
+                    let child_style = self.dom.style(child);
+                    if self.dom.is_css_divider(child, &child_style, zero_font) {
+                        return None;
+                    }
+                    let next_zf = resolve_zero_font(zero_font, &child_style);
                     match self.dom.tag(child) {
                         Some("img") => {
                             if !self.dom.is_surviving_image(child) {
@@ -2442,27 +3576,34 @@ impl<'a> RenderCtx<'a> {
                                 .map(str::trim)
                                 .filter(|u| is_allowed_link_url(u))
                                 .map(str::to_string);
-                            if let Some(hit) =
-                                self.find_sole_image_in_slice(self.dom.children(child), href)
-                            {
+                            if let Some(hit) = self.find_sole_image_in_slice_in(
+                                self.dom.children(child),
+                                next_zf,
+                                href,
+                            ) {
                                 if found.is_some() {
                                     return None;
                                 }
                                 found = Some(hit);
-                            } else if self.slice_has_meaningful_content(self.dom.children(child)) {
+                            } else if self
+                                .slice_has_meaningful_content_in(self.dom.children(child), next_zf)
+                            {
                                 return None;
                             }
                         }
-                        Some("p" | "div" | "span" | "center" | "font") => {
-                            if let Some(hit) = self.find_sole_image_in_slice(
+                        Some("p" | "div" | "span" | "center" | "font" | "small") => {
+                            if let Some(hit) = self.find_sole_image_in_slice_in(
                                 self.dom.children(child),
+                                next_zf,
                                 inherited_link.clone(),
                             ) {
                                 if found.is_some() {
                                     return None;
                                 }
                                 found = Some(hit);
-                            } else if self.slice_has_meaningful_content(self.dom.children(child)) {
+                            } else if self
+                                .slice_has_meaningful_content_in(self.dom.children(child), next_zf)
+                            {
                                 return None;
                             }
                         }
@@ -2476,18 +3617,22 @@ impl<'a> RenderCtx<'a> {
         found
     }
 
-    fn extract_sole_small_from_slice(&self, children: &[NodeId]) -> Option<NodeId> {
+    fn extract_sole_small_from_slice_in(
+        &self,
+        children: &[NodeId],
+        zero_font: bool,
+    ) -> Option<NodeId> {
         let mut found: Option<NodeId> = None;
         for &child in children {
             match &self.dom.nodes[child] {
                 DomNode::Ignored => {}
                 DomNode::Text(t) => {
-                    if !normalize_text_trimmed(t).is_empty() {
+                    if !zero_font && !normalize_text_trimmed(t).is_empty() {
                         return None;
                     }
                 }
                 DomNode::Element { .. } => {
-                    if self.dom.is_hidden(child) {
+                    if self.dom.is_hidden_in(child, zero_font) {
                         continue;
                     }
                     if self.dom.tag(child) == Some("small") {
@@ -2509,24 +3654,29 @@ impl<'a> RenderCtx<'a> {
         found
     }
 
-    fn slice_has_meaningful_content(&self, children: &[NodeId]) -> bool {
+    fn slice_has_meaningful_content_in(&self, children: &[NodeId], zero_font: bool) -> bool {
         for &child in children {
             match &self.dom.nodes[child] {
                 DomNode::Ignored => {}
                 DomNode::Text(t) => {
-                    if !normalize_text_trimmed(t).is_empty() {
+                    if !zero_font && !normalize_text_trimmed(t).is_empty() {
                         return true;
                     }
                 }
                 DomNode::Document { children: sub } => {
-                    if self.slice_has_meaningful_content(sub) {
+                    if self.slice_has_meaningful_content_in(sub, zero_font) {
                         return true;
                     }
                 }
                 DomNode::Element { .. } => {
-                    if self.dom.is_hidden(child) {
+                    if self.dom.is_hidden_in(child, zero_font) {
                         continue;
                     }
+                    let child_style = self.dom.style(child);
+                    if self.dom.is_css_divider(child, &child_style, zero_font) {
+                        return true;
+                    }
+                    let next_zf = resolve_zero_font(zero_font, &child_style);
                     match self.dom.tag(child) {
                         Some("img") => {
                             if self.dom.is_surviving_image(child) {
@@ -2536,7 +3686,9 @@ impl<'a> RenderCtx<'a> {
                         Some("hr") => return true,
                         Some("br") => {}
                         _ => {
-                            if self.slice_has_meaningful_content(self.dom.children(child)) {
+                            if self
+                                .slice_has_meaningful_content_in(self.dom.children(child), next_zf)
+                            {
                                 return true;
                             }
                         }
@@ -2554,16 +3706,23 @@ impl<'a> RenderCtx<'a> {
     }
 
     fn render_list(&self, list_id: NodeId, ordered: bool) -> Option<String> {
+        let list_style = self.dom.style(list_id);
+        let list_zf = resolve_zero_font(self.zero_font, &list_style);
+        let list_marks = apply_css_marks(self.active_marks, &list_style);
         let mut rendered_items = Vec::new();
         let mut index = 1usize;
 
         for &child in self.dom.children(list_id) {
-            if self.dom.tag(child) != Some("li") || self.dom.is_hidden(child) {
+            if self.dom.tag(child) != Some("li") || self.dom.is_hidden_in(child, list_zf) {
                 continue;
             }
-            let (checkbox, skip_input) = self.detect_list_checkbox(child);
+            let li_style = self.dom.style(child);
+            let li_zf = resolve_zero_font(list_zf, &li_style);
+            let li_marks = apply_css_marks(list_marks, &li_style);
+            let li_ctx = self.with_state(li_zf, li_marks);
+            let (checkbox, skip_input) = li_ctx.detect_list_checkbox(child);
             let mut item_blocks = Vec::new();
-            self.emit_list_item_children(child, skip_input, &mut item_blocks);
+            li_ctx.emit_list_item_children(child, skip_input, &mut item_blocks);
             let item_blocks = normalize_list_item_blocks(item_blocks);
 
             if item_blocks.is_empty() && checkbox.is_none() {
@@ -2603,19 +3762,28 @@ impl<'a> RenderCtx<'a> {
     fn detect_list_checkbox(&self, li: NodeId) -> (Option<bool>, Option<NodeId>) {
         for &child in self.dom.children(li) {
             match &self.dom.nodes[child] {
-                DomNode::Text(t) if normalize_text_trimmed(t).is_empty() => continue,
-                DomNode::Element { .. } if self.dom.is_hidden(child) => continue,
+                DomNode::Text(t) if self.zero_font || normalize_text_trimmed(t).is_empty() => {
+                    continue;
+                }
+                DomNode::Element { .. } if self.dom.is_hidden_in(child, self.zero_font) => {
+                    continue;
+                }
                 DomNode::Element { .. } => {
                     if self.is_checkbox_input(child) {
                         return (Some(self.dom.has_attr(child, "checked")), Some(child));
                     }
                     if self.dom.tag(child) == Some("p") {
+                        let p_zf = resolve_zero_font(self.zero_font, &self.dom.style(child));
                         for &sub in self.dom.children(child) {
                             match &self.dom.nodes[sub] {
-                                DomNode::Text(t) if normalize_text_trimmed(t).is_empty() => {
+                                DomNode::Text(t)
+                                    if p_zf || normalize_text_trimmed(t).is_empty() =>
+                                {
                                     continue;
                                 }
-                                DomNode::Element { .. } if self.dom.is_hidden(sub) => continue,
+                                DomNode::Element { .. } if self.dom.is_hidden_in(sub, p_zf) => {
+                                    continue;
+                                }
                                 DomNode::Element { .. } if self.is_checkbox_input(sub) => {
                                     return (Some(self.dom.has_attr(sub, "checked")), Some(sub));
                                 }
@@ -2645,26 +3813,39 @@ impl<'a> RenderCtx<'a> {
         skip_input: Option<NodeId>,
         out: &mut Vec<Block>,
     ) {
-        let mut inline_run: Vec<NodeId> = Vec::new();
+        let mut inline_run: Vec<InlineRunEntry<'a>> = Vec::new();
         for &child in self.dom.children(li) {
             if Some(child) == skip_input {
                 continue;
             }
             match &self.dom.nodes[child] {
                 DomNode::Ignored => {}
-                DomNode::Text(_) => inline_run.push(child),
+                DomNode::Text(_) => {
+                    if !self.zero_font {
+                        inline_run.push(InlineRunEntry {
+                            node: child,
+                            marks: self.active_marks,
+                            link: self.active_link,
+                            zero_font: false,
+                        });
+                    }
+                }
                 DomNode::Document { children: sub } => {
-                    self.flush_inline_run(&mut inline_run, false, out);
-                    self.emit_children_blocks(sub, false, out);
+                    self.emit_children_into(sub, false, &mut inline_run, out);
                 }
                 DomNode::Element { .. } => {
-                    if self.dom.is_hidden(child) {
+                    if self.dom.is_hidden_in(child, self.zero_font) {
                         continue;
                     }
                     let tag = self.dom.tag(child).unwrap_or("");
                     if tag == "p" && skip_input.is_some() {
                         // Filter out the consumed checkbox inside the first <p>.
                         self.flush_inline_run(&mut inline_run, false, out);
+                        let p_style = self.dom.style(child);
+                        let p_ctx = self.with_state(
+                            resolve_zero_font(self.zero_font, &p_style),
+                            apply_css_marks(self.active_marks, &p_style),
+                        );
                         let filtered: Vec<NodeId> = self
                             .dom
                             .children(child)
@@ -2672,12 +3853,30 @@ impl<'a> RenderCtx<'a> {
                             .copied()
                             .filter(|&c| Some(c) != skip_input)
                             .collect();
-                        self.emit_children_blocks(&filtered, false, out);
+                        p_ctx.emit_children_blocks(&filtered, false, out);
                     } else if Self::is_block_tag(tag) {
                         self.flush_inline_run(&mut inline_run, false, out);
                         self.emit_block_element(child, false, out);
                     } else {
-                        inline_run.push(child);
+                        let child_style = self.dom.style(child);
+                        let child_zf = resolve_zero_font(self.zero_font, &child_style);
+                        if tag != "code"
+                            && self.dom.has_visible_block_descendant_in(child, child_zf)
+                        {
+                            self.emit_inline_wrapper_with_blocks(
+                                child,
+                                false,
+                                &mut inline_run,
+                                out,
+                            );
+                        } else {
+                            inline_run.push(InlineRunEntry {
+                                node: child,
+                                marks: self.active_marks,
+                                link: self.active_link,
+                                zero_font: self.zero_font,
+                            });
+                        }
                     }
                 }
             }
@@ -2685,24 +3884,26 @@ impl<'a> RenderCtx<'a> {
         self.flush_inline_run(&mut inline_run, false, out);
     }
 
-    fn render_pre(&self, pre_id: NodeId) -> Option<String> {
-        let raw = self.dom.collect_pre_text(pre_id);
+    fn render_pre(&self, pre_id: NodeId, eff_zf: bool) -> Option<String> {
+        let raw = self.dom.collect_pre_text_in(pre_id, eff_zf);
         let body = raw.strip_suffix('\n').unwrap_or(&raw);
         if body.is_empty() {
             return None;
         }
         let fence = fence_for_body(body);
-        let lang = self.extract_code_language(pre_id).unwrap_or_default();
+        let lang = self
+            .extract_code_language(pre_id, eff_zf)
+            .unwrap_or_default();
         Some(format!("{fence}{lang}\n{body}\n{fence}"))
     }
 
-    fn extract_code_language(&self, pre_id: NodeId) -> Option<String> {
+    fn extract_code_language(&self, pre_id: NodeId, eff_zf: bool) -> Option<String> {
         let code_class = self
             .dom
             .children(pre_id)
             .iter()
             .copied()
-            .find(|&c| self.dom.tag(c) == Some("code") && !self.dom.is_hidden(c))
+            .find(|&c| self.dom.tag(c) == Some("code") && !self.dom.is_hidden_in(c, eff_zf))
             .and_then(|c| self.dom.attr(c, "class"));
         let class_attr = code_class.or_else(|| self.dom.attr(pre_id, "class"))?;
 
@@ -2729,60 +3930,55 @@ impl<'a> RenderCtx<'a> {
         &self,
         id: NodeId,
         marks: Marks,
+        zero_font: bool,
         in_link: bool,
         out: &mut Vec<InlineItem>,
     ) {
         match &self.dom.nodes[id] {
             DomNode::Ignored => {}
             DomNode::Text(t) => {
-                let collapsed = collapse_whitespace(t);
-                if !collapsed.is_empty() {
-                    out.push(InlineItem::Text {
-                        text: collapsed,
-                        marks,
-                    });
+                if !zero_font {
+                    let collapsed = collapse_whitespace(t);
+                    if !collapsed.is_empty() {
+                        out.push(InlineItem::Text {
+                            text: collapsed,
+                            marks,
+                        });
+                    }
                 }
             }
             DomNode::Document { children } => {
                 for &c in children {
-                    self.collect_inline_node(c, marks, in_link, out);
+                    self.collect_inline_node(c, marks, zero_font, in_link, out);
                 }
             }
             DomNode::Element { .. } => {
-                if self.dom.is_hidden(id) {
+                if self.dom.is_hidden_in(id, zero_font) {
                     return;
                 }
-                match self.dom.tag(id).unwrap_or("") {
+                let style = self.dom.style(id);
+                let next_zf = resolve_zero_font(zero_font, &style);
+                let tag = self.dom.tag(id).unwrap_or("");
+                let tag_marks = match tag {
+                    "strong" | "b" => Marks {
+                        bold: true,
+                        ..marks
+                    },
+                    "em" | "i" => Marks {
+                        italic: true,
+                        ..marks
+                    },
+                    "del" | "s" => Marks {
+                        strike: true,
+                        ..marks
+                    },
+                    _ => marks,
+                };
+                let next_marks = apply_css_marks(tag_marks, &style);
+                match tag {
                     "br" => out.push(InlineItem::LineBreak),
-                    "strong" | "b" => {
-                        let next = Marks {
-                            bold: true,
-                            ..marks
-                        };
-                        for &c in self.dom.children(id) {
-                            self.collect_inline_node(c, next, in_link, out);
-                        }
-                    }
-                    "em" | "i" => {
-                        let next = Marks {
-                            italic: true,
-                            ..marks
-                        };
-                        for &c in self.dom.children(id) {
-                            self.collect_inline_node(c, next, in_link, out);
-                        }
-                    }
-                    "del" | "s" => {
-                        let next = Marks {
-                            strike: true,
-                            ..marks
-                        };
-                        for &c in self.dom.children(id) {
-                            self.collect_inline_node(c, next, in_link, out);
-                        }
-                    }
                     "code" => {
-                        let raw = self.dom.collect_code_text(id);
+                        let raw = self.dom.collect_code_text_in(id, next_zf);
                         if !raw.is_empty() {
                             out.push(InlineItem::Code(raw));
                         }
@@ -2805,7 +4001,13 @@ impl<'a> RenderCtx<'a> {
                     "a" => {
                         let mut link_children = Vec::new();
                         for &c in self.dom.children(id) {
-                            self.collect_inline_node(c, marks, true, &mut link_children);
+                            self.collect_inline_node(
+                                c,
+                                next_marks,
+                                next_zf,
+                                true,
+                                &mut link_children,
+                            );
                         }
                         if !has_visible_inline_content(&link_children) {
                             return;
@@ -2833,17 +4035,41 @@ impl<'a> RenderCtx<'a> {
                             out.push(InlineItem::LineBreak);
                         }
                         for &c in self.dom.children(id) {
-                            self.collect_inline_node(c, marks, in_link, out);
+                            self.collect_inline_node(c, next_marks, next_zf, in_link, out);
                         }
                         out.push(InlineItem::LineBreak);
                     }
                     _ => {
                         for &c in self.dom.children(id) {
-                            self.collect_inline_node(c, marks, in_link, out);
+                            self.collect_inline_node(c, next_marks, next_zf, in_link, out);
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+fn strip_trailing_colon(items: &mut Vec<InlineItem>) {
+    if let Some(last) = items.last_mut() {
+        match last {
+            InlineItem::Text { text, .. } => {
+                let trimmed = text.trim_end_matches(' ');
+                if let Some(without_colon) = trimmed.strip_suffix(':') {
+                    let cleaned = without_colon.trim_end_matches(' ');
+                    if cleaned.is_empty() {
+                        if items.len() > 1 {
+                            items.pop();
+                        }
+                    } else {
+                        *text = cleaned.to_string();
+                    }
+                }
+            }
+            InlineItem::Link { children, .. } => {
+                strip_trailing_colon(children);
+            }
+            _ => {}
         }
     }
 }
@@ -3019,6 +4245,7 @@ fn normalize_inline_inner(raw: Vec<InlineItem>) -> Vec<InlineItem> {
                         || matches!(item, InlineItem::LineBreak)
                 });
                 trim_around_breaks(&mut inner);
+                collapse_consecutive_breaks(&mut inner);
                 if has_visible_inline_content(&inner) {
                     if had_leading {
                         push_plain_space(&mut merged);
@@ -3197,69 +4424,196 @@ fn trim_around_breaks(items: &mut Vec<InlineItem>) {
     }
 }
 
-fn is_word_char(c: char) -> bool {
-    !c.is_whitespace() && !c.is_ascii_punctuation()
+fn collapse_consecutive_breaks(items: &mut Vec<InlineItem>) {
+    let mut prev_break = false;
+    items.retain(|item| {
+        let is_break = matches!(item, InlineItem::LineBreak);
+        let keep = !(is_break && prev_break);
+        prev_break = is_break;
+        keep
+    });
 }
 
-fn passes_star_flanking(inner: &str, prev_char: Option<char>, next_char: Option<char>) -> bool {
-    let Some(first) = inner.chars().next() else {
-        return false;
+fn peek_next_boundary(
+    items: &[InlineItem],
+    effective_marks: &[Marks],
+    rendered_links: &[Option<String>],
+    idx: usize,
+) -> (Option<char>, bool) {
+    for j in (idx + 1)..items.len() {
+        match &items[j] {
+            InlineItem::Text { text, .. } => {
+                if let Some(ch) = escape_md_text(text, false).chars().next() {
+                    let m = effective_marks[j];
+                    let is_star = (m.bold || m.italic) && !m.strike;
+                    return (Some(ch), is_star);
+                }
+            }
+            InlineItem::Code(raw) => {
+                if !raw.is_empty() {
+                    return (Some('`'), false);
+                }
+            }
+            InlineItem::LineBreak => return (Some('\n'), false),
+            InlineItem::Link { .. } => {
+                if rendered_links[j].is_some() {
+                    return (Some('['), false);
+                }
+            }
+            InlineItem::Image { .. } => return (Some('!'), false),
+        }
+    }
+    (None, false)
+}
+
+fn next_actual_boundary(
+    actual_first: &[Option<char>],
+    actual_is_star: &[bool],
+    idx: usize,
+) -> (Option<char>, bool) {
+    for j in (idx + 1)..actual_first.len() {
+        if let Some(ch) = actual_first[j] {
+            return (Some(ch), actual_is_star[j]);
+        }
+    }
+    (None, false)
+}
+
+fn consumer_parse_options() -> markdown::ParseOptions {
+    let mut opts = markdown::ParseOptions::gfm();
+    opts.constructs.html_flow = false;
+    opts.constructs.html_text = false;
+    opts.constructs.math_text = false;
+    opts.constructs.math_flow = false;
+    opts
+}
+
+/// Runs GPUI's `markdown` 1.0.0 parser with panic protection (wooorm/markdown-rs#275).
+fn parse_mdast(source: &str) -> Option<markdown::mdast::Node> {
+    let opts = consumer_parse_options();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        markdown::to_mdast(source, &opts)
+    }))
+    .ok()?
+    .ok()
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct MdastSummary {
+    text: String,
+    has_strong: bool,
+    has_em: bool,
+    has_strike: bool,
+    links: usize,
+    images: usize,
+    codes: usize,
+    table_cells: usize,
+}
+
+fn collect_mdast(node: &markdown::mdast::Node, out: &mut MdastSummary) {
+    use markdown::mdast::Node;
+
+    match node {
+        Node::Text(t) => out.text.push_str(&t.value),
+        Node::InlineCode(c) => {
+            out.codes += 1;
+            out.text.push_str(&c.value);
+        }
+        Node::Code(c) => out.text.push_str(&c.value),
+        Node::Break(_) => out.text.push('\n'),
+        Node::Image(img) => {
+            out.images += 1;
+            out.text.push_str(&img.alt);
+        }
+        Node::Strong(s) => {
+            out.has_strong = true;
+            for child in &s.children {
+                collect_mdast(child, out);
+            }
+        }
+        Node::Emphasis(e) => {
+            out.has_em = true;
+            for child in &e.children {
+                collect_mdast(child, out);
+            }
+        }
+        Node::Delete(d) => {
+            out.has_strike = true;
+            for child in &d.children {
+                collect_mdast(child, out);
+            }
+        }
+        Node::Link(l) => {
+            out.links += 1;
+            for child in &l.children {
+                collect_mdast(child, out);
+            }
+        }
+        Node::TableCell(tc) => {
+            out.table_cells += 1;
+            for child in &tc.children {
+                collect_mdast(child, out);
+            }
+        }
+        other => {
+            if let Some(children) = other.children() {
+                for child in children {
+                    collect_mdast(child, out);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct InlineSignature {
+    text: String,
+    links: usize,
+    images: usize,
+    codes: usize,
+    table_cells: usize,
+}
+
+fn mdast_inline_signature(rendered: &str, in_table_cell: bool) -> Option<InlineSignature> {
+    let wrapped: std::borrow::Cow<'_, str> = if in_table_cell {
+        std::borrow::Cow::Owned(format!("| {rendered} |\n| --- |\n"))
+    } else {
+        std::borrow::Cow::Borrowed(rendered)
     };
-    let Some(last) = inner.chars().last() else {
-        return false;
-    };
-    if first.is_ascii_punctuation() && prev_char.is_some_and(is_word_char) {
-        return false;
-    }
-    if last.is_ascii_punctuation() && next_char.is_some_and(is_word_char) {
-        return false;
-    }
-    true
+    let root = parse_mdast(&wrapped)?;
+    let mut summary = MdastSummary::default();
+    collect_mdast(&root, &mut summary);
+    Some(InlineSignature {
+        text: summary.text,
+        links: summary.links,
+        images: summary.images,
+        codes: summary.codes,
+        table_cells: summary.table_cells,
+    })
 }
 
-fn passes_underscore_flanking(
-    inner: &str,
-    prev_char: Option<char>,
-    next_char: Option<char>,
-) -> bool {
-    if prev_char.is_some_and(|c| is_word_char(c) || c == '_') {
-        return false;
-    }
-    if next_char.is_some_and(|c| is_word_char(c) || c == '_') {
-        return false;
-    }
-    passes_star_flanking(inner, prev_char, next_char)
-}
-
-fn peek_next_char(rest: &[InlineItem]) -> Option<char> {
-    let first = rest.first()?;
-    match first {
-        InlineItem::Text { text, .. } => escape_md_text(text, false).chars().next(),
-        InlineItem::Code(_) => Some('`'),
-        InlineItem::LineBreak => Some('\n'),
-        InlineItem::Link { .. } => Some('['),
-        InlineItem::Image { .. } => Some('!'),
+fn downgrade_mark(m: Marks) -> Marks {
+    if m.strike {
+        Marks { strike: false, ..m }
+    } else {
+        Marks::default()
     }
 }
 
-fn peek_next_is_star_delimited(rest: &[InlineItem]) -> bool {
-    matches!(
-        rest.first(),
-        Some(InlineItem::Text { marks, .. }) if (marks.bold || marks.italic) && !marks.strike
-    )
-}
-
-fn emit_inline_items(raw: Vec<InlineItem>, in_table_cell: bool) -> String {
-    let items = normalize_inline_items(raw);
+fn render_inline_pass(
+    items: &[InlineItem],
+    effective_marks: &[Marks],
+    rendered_links: &[Option<String>],
+    known_next: Option<(&[Option<char>], &[bool])>,
+    in_table_cell: bool,
+) -> (String, Vec<Option<char>>, Vec<bool>) {
     let mut out = String::new();
-    emit_inline_slice(&items, in_table_cell, &mut out);
-    out
-}
-
-fn emit_inline_slice(items: &[InlineItem], in_table_cell: bool, out: &mut String) {
-    let mut at_line_start = out.is_empty() || out.ends_with('\n');
+    let mut actual_first = vec![None; items.len()];
+    let mut actual_is_star = vec![false; items.len()];
+    let mut at_line_start = true;
 
     for (idx, item) in items.iter().enumerate() {
+        let start_len = out.len();
         match item {
             InlineItem::LineBreak => {
                 if in_table_cell {
@@ -3272,7 +4626,7 @@ fn emit_inline_slice(items: &[InlineItem], in_table_cell: bool, out: &mut String
                 }
             }
             InlineItem::Code(raw) => {
-                emit_inline_code(raw, in_table_cell, out);
+                emit_inline_code(raw, in_table_cell, &mut out);
                 at_line_start = false;
             }
             InlineItem::Image { url, alt } => {
@@ -3281,37 +4635,245 @@ fn emit_inline_slice(items: &[InlineItem], in_table_cell: bool, out: &mut String
                 let _ = write!(out, "![{alt_escaped}]({dest})");
                 at_line_start = false;
             }
-            InlineItem::Link { url, children } => {
-                let mut label = String::new();
-                emit_inline_slice(children, in_table_cell, &mut label);
-                if !label.is_empty() {
-                    let dest = encode_md_destination(url, in_table_cell);
-                    let _ = write!(out, "[{label}]({dest})");
+            InlineItem::Link { .. } => {
+                if let Some(link_md) = &rendered_links[idx] {
+                    out.push_str(link_md);
                     at_line_start = false;
                 }
             }
-            InlineItem::Text { text, marks } => {
+            InlineItem::Text { text, .. } => {
+                let marks = effective_marks[idx];
                 if marks.is_plain() {
                     out.push_str(&escape_md_text(text, at_line_start));
                     at_line_start = false;
-                    continue;
-                }
+                } else {
+                    let prev_char = out.chars().last();
+                    let (next_char, next_star) = match known_next {
+                        Some((firsts, stars)) => next_actual_boundary(firsts, stars, idx),
+                        None => peek_next_boundary(items, effective_marks, rendered_links, idx),
+                    };
+                    let inner = escape_md_text(text, false);
 
-                let prev_char = out.chars().last();
-                let rest = &items[idx + 1..];
-                let next_char = peek_next_char(rest);
-                let next_star = peek_next_is_star_delimited(rest);
-                let inner = escape_md_text(text, false);
-
-                let emitted = format_marked_text(&inner, *marks, prev_char, next_char, next_star);
-                match emitted {
-                    Some(wrapped) => out.push_str(&wrapped),
-                    None => out.push_str(&escape_md_text(text, at_line_start)),
+                    match format_marked_text(&inner, marks, prev_char, next_char, next_star) {
+                        Some(wrapped) => out.push_str(&wrapped),
+                        None => out.push_str(&escape_md_text(text, at_line_start)),
+                    }
+                    at_line_start = false;
                 }
-                at_line_start = false;
             }
         }
+        let emitted_slice = &out[start_len..];
+        let first_ch = emitted_slice.chars().next();
+        actual_first[idx] = first_ch;
+        actual_is_star[idx] = first_ch == Some('*') && !effective_marks[idx].is_plain();
     }
+
+    (out, actual_first, actual_is_star)
+}
+
+fn emit_settled_inline(
+    items: &[InlineItem],
+    effective_marks: &[Marks],
+    rendered_links: &[Option<String>],
+    in_table_cell: bool,
+) -> String {
+    let (mut out, mut firsts, mut stars) =
+        render_inline_pass(items, effective_marks, rendered_links, None, in_table_cell);
+    for _ in 0..3 {
+        let (next_out, next_firsts, next_stars) = render_inline_pass(
+            items,
+            effective_marks,
+            rendered_links,
+            Some((&firsts, &stars)),
+            in_table_cell,
+        );
+        if next_out == out {
+            return out;
+        }
+        out = next_out;
+        firsts = next_firsts;
+        stars = next_stars;
+    }
+    out
+}
+
+fn emit_inline_items(raw: Vec<InlineItem>, in_table_cell: bool) -> String {
+    let items = normalize_inline_items(raw);
+    let mut out = String::new();
+    emit_inline_slice(&items, in_table_cell, &mut out);
+    out
+}
+
+fn emit_inline_slice(items: &[InlineItem], in_table_cell: bool, out: &mut String) {
+    let rendered_links: Vec<Option<String>> = items
+        .iter()
+        .map(|item| match item {
+            InlineItem::Link { url, children } => {
+                let mut label = String::new();
+                emit_inline_slice(children, in_table_cell, &mut label);
+                if label.is_empty() {
+                    None
+                } else {
+                    let dest = encode_md_destination(url, in_table_cell);
+                    Some(format!("[{label}]({dest})"))
+                }
+            }
+            _ => None,
+        })
+        .collect();
+
+    let mut effective_marks: Vec<Marks> = items
+        .iter()
+        .map(|item| match item {
+            InlineItem::Text { marks, .. } => *marks,
+            _ => Marks::default(),
+        })
+        .collect();
+
+    // Fast path: no marked text items at this level -> zero consumer parses needed.
+    if effective_marks.iter().all(|m| m.is_plain()) {
+        let (rendered, _, _) = render_inline_pass(
+            items,
+            &effective_marks,
+            &rendered_links,
+            None,
+            in_table_cell,
+        );
+        out.push_str(&rendered);
+        return;
+    }
+
+    let plain_marks = vec![Marks::default(); items.len()];
+    let (plain_rendered, _, _) =
+        render_inline_pass(items, &plain_marks, &rendered_links, None, in_table_cell);
+    let Some(expected_sig) = mdast_inline_signature(&plain_rendered, in_table_cell) else {
+        out.push_str(&plain_rendered);
+        return;
+    };
+
+    let mut rendered = emit_settled_inline(items, &effective_marks, &rendered_links, in_table_cell);
+    if mdast_inline_signature(&rendered, in_table_cell).as_ref() == Some(&expected_sig) {
+        out.push_str(&rendered);
+        return;
+    }
+
+    // Assembled inline-run validation failed: downgrade offending marked spans
+    // until `markdown` 1.0.0 parses the assembled run with the exact same plain
+    // text and inline structure as `plain_rendered`.
+    while effective_marks.iter().any(|m| !m.is_plain()) {
+        // 1. Prefer a single-span downgrade that fixes the entire assembled run.
+        let mut fixed_by_single = None;
+        for idx in 0..effective_marks.len() {
+            if effective_marks[idx].is_plain() {
+                continue;
+            }
+            let prev = effective_marks[idx];
+            effective_marks[idx] = downgrade_mark(prev);
+            let candidate =
+                emit_settled_inline(items, &effective_marks, &rendered_links, in_table_cell);
+            if mdast_inline_signature(&candidate, in_table_cell).as_ref() == Some(&expected_sig) {
+                fixed_by_single = Some(candidate);
+                break;
+            }
+            effective_marks[idx] = prev;
+        }
+        if let Some(candidate) = fixed_by_single {
+            rendered = candidate;
+            break;
+        }
+
+        // 2. Multiple spans are broken or colliding: downgrade any span that fails
+        //    even in isolation against plain neighbors.
+        let mut downgraded_isolated = false;
+        for idx in 0..effective_marks.len() {
+            if effective_marks[idx].is_plain() {
+                continue;
+            }
+            let mut solo = plain_marks.clone();
+            solo[idx] = effective_marks[idx];
+            let solo_rendered = emit_settled_inline(items, &solo, &rendered_links, in_table_cell);
+            if mdast_inline_signature(&solo_rendered, in_table_cell).as_ref() != Some(&expected_sig)
+            {
+                effective_marks[idx] = downgrade_mark(effective_marks[idx]);
+                downgraded_isolated = true;
+            }
+        }
+        if !downgraded_isolated {
+            // 3. Remaining spans succeed alone but collide together; step down
+            //    the rightmost remaining marked span to guarantee convergence.
+            if let Some(idx) = effective_marks.iter().rposition(|m| !m.is_plain()) {
+                effective_marks[idx] = downgrade_mark(effective_marks[idx]);
+            }
+        }
+
+        rendered = emit_settled_inline(items, &effective_marks, &rendered_links, in_table_cell);
+        if mdast_inline_signature(&rendered, in_table_cell).as_ref() == Some(&expected_sig) {
+            break;
+        }
+    }
+
+    if mdast_inline_signature(&rendered, in_table_cell).as_ref() == Some(&expected_sig) {
+        out.push_str(&rendered);
+    } else {
+        out.push_str(&plain_rendered);
+    }
+}
+
+fn probe_boundary_prefix(prev: Option<char>) -> String {
+    match prev {
+        None => "x ".to_string(),
+        Some(c) if c.is_whitespace() => "x ".to_string(),
+        Some(c) if c.is_ascii_punctuation() => "x.".to_string(),
+        Some(c) => format!("x{c}"),
+    }
+}
+
+fn probe_boundary_suffix(next: Option<char>) -> String {
+    match next {
+        None => " x".to_string(),
+        Some(c) if c.is_whitespace() => " x".to_string(),
+        Some(c) if c.is_ascii_punctuation() => ".x".to_string(),
+        Some(c) => format!("{c}x"),
+    }
+}
+
+/// Verifies directly with GPUI's `markdown` 1.0.0 consumer parser that
+/// `wrapped` parses with the requested formatting tags and yields the exact
+/// same plain text as `inner` in the `(prev_char, next_char)` boundary context
+/// (matching all 9,369 Unicode punctuation/symbol entries and `attention.rs`
+/// strikethrough flanking rules).
+fn verify_marked_with_markdown(
+    wrapped: &str,
+    inner: &str,
+    marks: Marks,
+    prev_char: Option<char>,
+    next_char: Option<char>,
+) -> bool {
+    let prefix = probe_boundary_prefix(prev_char);
+    let suffix = probe_boundary_suffix(next_char);
+
+    let probe = format!("{prefix}{wrapped}{suffix}");
+    let Some(probe_root) = parse_mdast(&probe) else {
+        return false;
+    };
+    let mut probe_summary = MdastSummary::default();
+    collect_mdast(&probe_root, &mut probe_summary);
+
+    if (marks.bold && !probe_summary.has_strong)
+        || (marks.italic && !probe_summary.has_em)
+        || (marks.strike && !probe_summary.has_strike)
+    {
+        return false;
+    }
+
+    let plain_probe = format!("{prefix}{inner}{suffix}");
+    let Some(plain_root) = parse_mdast(&plain_probe) else {
+        return false;
+    };
+    let mut plain_summary = MdastSummary::default();
+    collect_mdast(&plain_root, &mut plain_summary);
+
+    probe_summary.text == plain_summary.text
 }
 
 fn format_marked_text(
@@ -3321,6 +4883,10 @@ fn format_marked_text(
     next_char: Option<char>,
     next_star: bool,
 ) -> Option<String> {
+    if inner.is_empty() {
+        return None;
+    }
+
     // If strike wraps bold/italic, inner emphasis is bordered by '~' (ASCII punct).
     let (emph_prev, emph_next, emph_next_star) = if marks.strike {
         (Some('~'), Some('~'), false)
@@ -3330,20 +4896,14 @@ fn format_marked_text(
 
     let emph_body = match (marks.bold, marks.italic) {
         (true, true) => {
-            if emph_prev != Some('*')
-                && emph_next != Some('*')
-                && passes_star_flanking(inner, emph_prev, emph_next)
-            {
+            if emph_prev != Some('*') && emph_next != Some('*') {
                 Some(format!("***{inner}***"))
             } else {
                 None
             }
         }
         (true, false) => {
-            if emph_prev != Some('*')
-                && emph_next != Some('*')
-                && passes_star_flanking(inner, emph_prev, emph_next)
-            {
+            if emph_prev != Some('*') && emph_next != Some('*') {
                 Some(format!("**{inner}**"))
             } else {
                 None
@@ -3352,27 +4912,37 @@ fn format_marked_text(
         (false, true) => {
             if emph_prev == Some('*') || emph_next_star {
                 let effective_next = if emph_next_star { Some('*') } else { emph_next };
-                if passes_underscore_flanking(inner, emph_prev, effective_next) {
+                if emph_prev != Some('_') && effective_next != Some('_') {
                     Some(format!("_{inner}_"))
                 } else {
                     None
                 }
-            } else if passes_star_flanking(inner, emph_prev, emph_next) {
-                Some(format!("*{inner}*"))
             } else {
-                None
+                Some(format!("*{inner}*"))
             }
         }
         (false, false) => None,
     };
 
     if marks.strike {
-        let candidate = emph_body.as_deref().unwrap_or(inner);
-        if prev_char != Some('~')
-            && next_char != Some('~')
-            && passes_star_flanking(candidate, prev_char, next_char)
-        {
-            return Some(format!("~~{candidate}~~"));
+        let verified_emph = emph_body.filter(|body| {
+            let inner_marks = Marks {
+                strike: false,
+                ..marks
+            };
+            verify_marked_with_markdown(body, inner, inner_marks, Some('~'), Some('~'))
+        });
+        let candidate = verified_emph.as_deref().unwrap_or(inner);
+        let strike_marks = Marks {
+            bold: marks.bold && verified_emph.is_some(),
+            italic: marks.italic && verified_emph.is_some(),
+            strike: true,
+        };
+        if prev_char != Some('~') && next_char != Some('~') {
+            let wrapped = format!("~~{candidate}~~");
+            if verify_marked_with_markdown(&wrapped, inner, strike_marks, prev_char, next_char) {
+                return Some(wrapped);
+            }
         }
         // If strike itself cannot flank, try returning bold/italic directly with real neighbours.
         if marks.bold || marks.italic {
@@ -3390,7 +4960,14 @@ fn format_marked_text(
         return None;
     }
 
-    emph_body
+    let wrapped = emph_body?;
+    let effective_next = if !marks.bold && marks.italic && next_star {
+        Some('*')
+    } else {
+        next_char
+    };
+    verify_marked_with_markdown(&wrapped, inner, marks, prev_char, effective_next)
+        .then_some(wrapped)
 }
 
 fn emit_inline_code(raw: &str, in_table_cell: bool, out: &mut String) {
@@ -4264,5 +5841,632 @@ mod tests {
                 "invalid display `{bad}` must not override none"
             );
         }
+    }
+
+    #[test]
+    fn mjml_zero_font_container_preserves_restored_descendants_and_hides_zero_text() {
+        // Nested MJML font-size:0px wrappers with restored heading and paragraph children.
+        let mjml = concat!(
+            r#"<table role="presentation" style="width:100%"><tr>"#,
+            r#"<td style="font-size:0px;padding:20px 0;text-align:center;">"#,
+            r#"<div class="mj-column-per-100" style="font-size:0px;text-align:left;display:inline-block;width:100%;">"#,
+            r#"<table role="presentation" width="100%"><tr><td style="font-size:0px;padding:10px 25px;">"#,
+            r#"<div style="font-size:28px;font-weight:bold;line-height:36px;">Sign in to Claude</div>"#,
+            r#"</td></tr><tr><td style="font-size:0px;padding:10px 25px;">"#,
+            r#"<div style="font-size:18px;line-height:26px;">Click below.</div>"#,
+            r#"</td></tr></table></div></td></tr></table>"#,
+        );
+        for rendered in [
+            html::render_mail(mjml, true),
+            html::render_reader(mjml, true),
+        ] {
+            assert_eq!(rendered.markdown, "# Sign in to Claude\n\nClick below\\.");
+        }
+
+        // Direct sibling zero-font text dropped while restored span renders.
+        let sibling = r#"<div style="font-size:0">HiddenPreheader<span style="font-size:14px">Shown</span></div>"#;
+        assert_eq!(html::render_mail(sibling, false).markdown, "Shown");
+        assert_eq!(html::render_reader(sibling, false).markdown, "Shown");
+
+        // Relative units and inherited global keywords stay hidden under font-size:0,
+        // including when overriding an earlier local size on the same element.
+        for val in [
+            "1em",
+            "100%",
+            "1ch",
+            "1ex",
+            "smaller",
+            "larger",
+            "inherit",
+            "unset",
+            "revert",
+            "revert-layer",
+        ] {
+            let html = format!(
+                r#"<div style="font-size:0"><span style="font-size:{val}">Hidden</span></div>"#
+            );
+            assert_eq!(
+                html::render_mail(&html, false).markdown,
+                "",
+                "font-size:{val} under font-size:0 must stay hidden"
+            );
+            let override_html = format!(
+                r#"<div style="font-size:0"><span style="font-size:16px;font-size:{val}">Hidden</span></div>"#
+            );
+            assert_eq!(
+                html::render_mail(&override_html, false).markdown,
+                "",
+                "font-size:16px;font-size:{val} under font-size:0 must stay hidden"
+            );
+        }
+
+        // Zero with any valid CSS unit hides text.
+        for zero_unit in [
+            "0", "0px", "0pt", "0rem", "0em", "0%", "0cm", "0mm", "0in", "0vw", "0vh", "0ch", "0ex",
+        ] {
+            let html = format!(r#"<div style="font-size:{zero_unit}">Hidden</div>"#);
+            assert_eq!(
+                html::render_mail(&html, false).markdown,
+                "",
+                "font-size:{zero_unit} must hide text"
+            );
+        }
+
+        // Absolute units, absolute keywords, and `initial` restore visibility;
+        // bare whitespace directly under font-size:0 is skipped.
+        let abs_no_inner_space = concat!(
+            r#"<div style="font-size:0">"#,
+            r#"<span style="font-size:12pt">Pt</span> "#,
+            r#"<span style="font-size:1rem">Rem</span> "#,
+            r#"<span style="font-size:medium">Med</span> "#,
+            r#"<span style="font-size:initial">Init</span>"#,
+            r#"</div>"#,
+        );
+        assert_eq!(
+            html::render_mail(abs_no_inner_space, false).markdown,
+            "PtRemMedInit"
+        );
+
+        let abs_with_inner_space = concat!(
+            r#"<div style="font-size:0">"#,
+            r#"<span style="font-size:12pt">Pt </span>"#,
+            r#"<span style="font-size:1rem">Rem </span>"#,
+            r#"<span style="font-size:medium">Med</span>"#,
+            r#"</div>"#,
+        );
+        assert_eq!(
+            html::render_mail(abs_with_inner_space, false).markdown,
+            "Pt Rem Med"
+        );
+
+        for abs_val in [
+            "0.2in",
+            "0.5cm",
+            "5mm",
+            "xx-small",
+            "x-small",
+            "small",
+            "large",
+            "x-large",
+            "xx-large",
+            "xxx-large",
+        ] {
+            let html = format!(
+                r#"<div style="font-size:0"><span style="font-size:{abs_val}">Ok</span></div>"#
+            );
+            assert_eq!(
+                html::render_mail(&html, false).markdown,
+                "Ok",
+                "font-size:{abs_val} must restore visibility"
+            );
+        }
+
+        // Zero-font + surviving image + sibling hidden text keeps posto-image and drops Ghost.
+        let img_ghost = r#"<div style="font-size:0">Ghost<img src="https://x.example/hero.png" width="650" alt="Hero"></div>"#;
+        let rendered_img = html::render_mail(img_ghost, true).markdown;
+        assert!(rendered_img.contains("```posto-image\n"), "{rendered_img}");
+        assert!(
+            rendered_img.contains("https://x.example/hero.png"),
+            "{rendered_img}"
+        );
+        assert!(!rendered_img.contains("Ghost"), "{rendered_img}");
+
+        // Duplicate declarations with !important and empty/invalid declarations.
+        assert_eq!(
+            html::render_mail(
+                r#"<div style="font-size:0px !important;font-size:16px">Hidden</div>"#,
+                false
+            )
+            .markdown,
+            ""
+        );
+        assert_eq!(
+            html::render_mail(
+                r#"<div style="font-size:16px;font-size:">Shown</div>"#,
+                false
+            )
+            .markdown,
+            "Shown"
+        );
+        assert_eq!(
+            html::render_mail(
+                r#"<div style="font-size:16px;font-size:-5px;font-size:garbage">Shown</div>"#,
+                false
+            )
+            .markdown,
+            "Shown"
+        );
+        // Verify Dom::is_hidden delegates to is_hidden_in(id, false).
+        let dom = parse_dom(r#"<div style="font-size:0">Gone</div>"#);
+        let body = dom.find_body().expect("body");
+        let div = dom.children(body)[0];
+        assert!(dom.is_hidden(div));
+    }
+
+    #[test]
+    fn mjml_css_divider_and_pseudo_headings_and_inline_css_marks() {
+        // MJML CSS horizontal-rule divider.
+        let divider_html = concat!(
+            "<p>Above</p>",
+            r#"<p style="border-top:solid 1px #DDDDDD;font-size:1px;margin:0 auto;width:100%"></p>"#,
+            "<p>Below</p>",
+        );
+        assert_eq!(
+            html::render_mail(divider_html, false).markdown,
+            "Above\n\n---\n\nBelow"
+        );
+        assert_eq!(
+            html::render_reader(divider_html, false).markdown,
+            "Above\n\n---\n\nBelow"
+        );
+
+        // 4-sided empty box must NOT emit ---.
+        let four_sided = r#"<p>Above</p><div style="border:1px solid #ddd"></div><p>Below</p>"#;
+        assert_eq!(
+            html::render_mail(four_sided, false).markdown,
+            "Above\n\nBelow"
+        );
+        assert_eq!(
+            html::render_mail(r#"<div style="border:1px solid #ddd"></div>"#, false).markdown,
+            ""
+        );
+
+        // Image + CSS divider inside font-size:0 preserves BOTH image and --- while dropping Ghost.
+        let img_and_div = concat!(
+            "<p>Before</p>",
+            r#"<div style="font-size:0">"#,
+            r#"<img src="https://x.example/b.png" width="650" alt="Promo">"#,
+            r#"<p style="border-top:1px solid #ddd;font-size:0">Ghost</p>"#,
+            "</div>",
+            "<p>After</p>",
+        );
+        let rich_img_div = html::render_mail(img_and_div, true).markdown;
+        assert!(
+            rich_img_div.contains("```posto-image\n"),
+            "missing posto-image: {rich_img_div}"
+        );
+        assert!(
+            rich_img_div.contains("\n\n---\n\nAfter"),
+            "missing divider: {rich_img_div}"
+        );
+        assert!(
+            !rich_img_div.contains("Ghost"),
+            "zero-font Ghost leaked: {rich_img_div}"
+        );
+        let reader_img_div = html::render_reader(img_and_div, true).markdown;
+        assert_eq!(
+            reader_img_div,
+            "Before\n\n![Promo](<https://x.example/b.png>)\n\n---\n\nAfter"
+        );
+
+        // CTA link + CSS divider inside one wrapper preserves BOTH CTA and ---.
+        let cta_and_div = concat!(
+            "<p>Before</p>",
+            "<div>",
+            r#"<a href="https://x.example/act" style="background:#16745e">Act</a>"#,
+            r#"<p style="border-top:1px solid #ddd"></p>"#,
+            "</div>",
+            "<p>After</p>",
+        );
+        let rich_cta_div = html::render_mail(cta_and_div, true).markdown;
+        assert!(
+            rich_cta_div.contains("```posto-button\n"),
+            "missing posto-button: {rich_cta_div}"
+        );
+        assert!(
+            rich_cta_div.contains("\n\n---\n\nAfter"),
+            "CTA swallowed divider: {rich_cta_div}"
+        );
+
+        // Standalone pseudo-headings.
+        for (src, expected) in [
+            (
+                r#"<div style="font-size:28px;font-weight:bold">Title</div>"#,
+                "# Title",
+            ),
+            (
+                r#"<div style="font-size:20px;font-weight:bold">Sub</div>"#,
+                "## Sub",
+            ),
+            (
+                r#"<div style="font-size:18px;font-weight:bold">Small</div>"#,
+                "### Small",
+            ),
+            (
+                r#"<div style="font-size:28px;font-weight:bold">   </div>"#,
+                "",
+            ),
+        ] {
+            assert_eq!(html::render_mail(src, false).markdown, expected, "{src}");
+            assert_eq!(html::render_reader(src, false).markdown, expected, "{src}");
+        }
+        // > 140 chars stays an ordinary paragraph (not promoted to heading).
+        let long_text = "A".repeat(141);
+        let long_heading =
+            format!(r#"<div style="font-size:28px;font-weight:bold">{long_text}</div>"#);
+        let long_md = html::render_mail(&long_heading, false).markdown;
+        assert!(
+            !long_md.starts_with("# "),
+            "overlong text promoted: {long_md}"
+        );
+        assert_eq!(long_md, format!("**{long_text}**"));
+
+        // Inline CSS typography marks & CSS inheritance rules.
+        assert_eq!(
+            html::render_mail(r#"<span style="font-weight:700">Bold</span>"#, false).markdown,
+            "**Bold**"
+        );
+        assert_eq!(
+            html::render_mail(
+                r#"<span style="font-weight:bold">A <span style="font-weight:normal">B</span></span>"#,
+                false
+            )
+            .markdown,
+            "**A** B"
+        );
+        assert_eq!(
+            html::render_mail(
+                r#"<div style="font-weight:bold;font-style:italic"><span style="font-weight:inherit;font-style:unset">Text</span></div>"#,
+                false
+            )
+            .markdown,
+            "***Text***"
+        );
+        assert_eq!(
+            html::render_mail(
+                r#"<div style="font-weight:bold"><span style="font-weight:normal;font-weight:inherit">Text</span></div>"#,
+                false
+            )
+            .markdown,
+            "**Text**"
+        );
+        assert_eq!(
+            html::render_mail(
+                r#"<div style="text-decoration:line-through"><span style="text-decoration:unset">Plain</span> <span style="text-decoration:inherit">Kept</span></div>"#,
+                false
+            )
+            .markdown,
+            "Plain ~~Kept~~"
+        );
+        assert_eq!(
+            html::render_mail(
+                r#"<span style="font-style:oblique 14deg">Slanted</span>"#,
+                false
+            )
+            .markdown,
+            "*Slanted*"
+        );
+
+        // Table, row-group (tbody), and row (tr) ancestry inheritance in both Rich and Reader.
+        for table_html in [
+            r#"<table role="presentation" style="font-weight:bold;font-style:italic"><tr><td>A</td><td style="font-weight:normal">B</td></tr></table>"#,
+            r#"<table role="presentation"><tbody style="font-weight:bold;font-style:italic"><tr><td>A</td><td style="font-weight:normal">B</td></tr></tbody></table>"#,
+            r#"<table role="presentation"><tbody><tr style="font-weight:bold;font-style:italic"><td>A</td><td style="font-weight:normal">B</td></tr></tbody></table>"#,
+        ] {
+            assert_eq!(
+                html::render_mail(table_html, false).markdown,
+                "***A***\n\n*B*",
+                "rich: {table_html}"
+            );
+            assert_eq!(
+                html::render_reader(table_html, false).markdown,
+                "***A***\n\n*B*",
+                "reader: {table_html}"
+            );
+        }
+
+        let tbody_zero = r#"<table role="presentation"><tbody style="font-size:0"><tr><td style="font-size:16px">Shown</td><td>Ghost</td></tr></tbody></table>"#;
+        assert_eq!(html::render_mail(tbody_zero, false).markdown, "Shown");
+        assert_eq!(html::render_reader(tbody_zero, false).markdown, "Shown");
+    }
+
+    #[test]
+    fn bordered_kv_presentation_table_renders_as_card_and_flat_reader() {
+        let kv_html = concat!(
+            r#"<table role="presentation" style="border:1px solid #e5e4df;border-radius:12px">"#,
+            "<tr><td>Computer</td><td>joshua-desktop</td></tr>",
+            "<tr><td>Location:</td><td>Lebanon, TN</td></tr>",
+            "</table>",
+        );
+        let rich = html::render_mail(kv_html, false).markdown;
+        assert!(rich.starts_with("> [!card]\n>\n"), "{rich}");
+        assert!(rich.contains("> **Computer:** joshua-desktop"), "{rich}");
+        assert!(rich.contains("> **Location:** Lebanon, TN"), "{rich}");
+        assert!(!rich.contains("::"), "must not double colon: {rich}");
+        assert!(!rich.contains("| --- |"), "must not emit GFM table: {rich}");
+
+        let reader = html::render_reader(kv_html, false).markdown;
+        assert!(!reader.contains("[!card]"), "{reader}");
+        assert_eq!(
+            reader,
+            "**Computer:** joshua-desktop  \n**Location:** Lebanon, TN"
+        );
+
+        // Row-divider-only cue (border-top on rows[1..]) also qualifies.
+        let row_divider_kv = concat!(
+            r#"<table role="presentation">"#,
+            "<tr><td>Computer</td><td>joshua-desktop</td></tr>",
+            r#"<tr><td style="border-top:1px solid #eee">When</td><td style="border-top:1px solid #eee">Today</td></tr>"#,
+            "</table>",
+        );
+        let rd_rich = html::render_mail(row_divider_kv, false).markdown;
+        assert!(rd_rich.starts_with("> [!card]\n>\n"), "{rd_rich}");
+        assert!(rd_rich.contains("> **When:** Today"), "{rd_rich}");
+
+        // Background-only presentation table does NOT trigger KV card.
+        let bg_only = r##"<table role="presentation" bgcolor="#eef3f7"><tr><td>A</td><td>B</td></tr><tr><td>C</td><td>D</td></tr></table>"##;
+        assert_eq!(
+            html::render_mail(bg_only, false).markdown,
+            "A\n\nB\n\nC\n\nD"
+        );
+
+        // 1-row bordered 2-col presentation table does NOT trigger KV card.
+        let one_row = r#"<table role="presentation" style="border:1px solid #ddd"><tr><td>A</td><td>B</td></tr></table>"#;
+        assert_eq!(html::render_mail(one_row, false).markdown, "A\n\nB");
+
+        // 3-col bordered presentation table does NOT trigger KV card.
+        let three_col = r#"<table role="presentation" style="border:1px solid #ddd"><tr><td>A</td><td>B</td><td>C</td></tr><tr><td>1</td><td>2</td><td>3</td></tr></table>"#;
+        assert_eq!(
+            html::render_mail(three_col, false).markdown,
+            "A\n\nB\n\nC\n\n1\n\n2\n\n3"
+        );
+
+        // Unbordered presentation table does NOT trigger KV card.
+        let unbordered = r#"<table role="presentation"><tr><td>A</td><td>B</td></tr><tr><td>1</td><td>2</td></tr></table>"#;
+        assert_eq!(
+            html::render_mail(unbordered, false).markdown,
+            "A\n\nB\n\n1\n\n2"
+        );
+    }
+
+    #[test]
+    fn anthropic_mjml_email_renders_heading_body_card_cta_divider_footer() {
+        let anthropic_mjml = concat!(
+            r#"<div style="display:none;max-height:0;overflow:hidden;">Sign in link for Claude</div>"#,
+            r#"<table role="presentation" width="100%"><tr><td style="font-size:0px;padding:24px 0;">"#,
+            r#"<div class="mj-column-per-100" style="font-size:0px;display:inline-block;width:100%;">"#,
+            r#"<table role="presentation" width="100%">"#,
+            r#"<tr><td style="font-size:0px;padding:10px 25px;">"#,
+            r#"<img src="https://claude.ai/images/claude-logo.png" width="112" height="33" alt="Claude">"#,
+            r#"</td></tr>"#,
+            r#"<tr><td style="font-size:0px;padding:10px 25px;">"#,
+            r#"<div style="font-size:28px;font-weight:bold;line-height:36px;">Sign in to Claude</div>"#,
+            r#"</td></tr>"#,
+            r#"<tr><td style="font-size:0px;padding:10px 25px;">"#,
+            r#"<div style="font-size:16px;line-height:24px;">We received a sign-in request from a new device.</div>"#,
+            r#"</td></tr>"#,
+            r#"<tr><td style="font-size:0px;padding:10px 25px;">"#,
+            r#"<table role="presentation" style="border:1px solid #e5e4df;border-radius:12px;width:100%">"#,
+            r#"<tr><td style="font-size:14px;padding:8px">Computer</td><td style="font-size:14px;padding:8px">joshua-desktop</td></tr>"#,
+            r#"<tr><td style="font-size:14px;padding:8px;border-top:1px solid #e5e4df">Location</td><td style="font-size:14px;padding:8px;border-top:1px solid #e5e4df">Lebanon, TN</td></tr>"#,
+            r#"<tr><td style="font-size:14px;padding:8px;border-top:1px solid #e5e4df">IP address</td><td style="font-size:14px;padding:8px;border-top:1px solid #e5e4df">198.51.100.42</td></tr>"#,
+            r#"<tr><td style="font-size:14px;padding:8px;border-top:1px solid #e5e4df">When</td><td style="font-size:14px;padding:8px;border-top:1px solid #e5e4df">Dec 9, 2026</td></tr>"#,
+            r#"</table>"#,
+            r#"</td></tr>"#,
+            r#"<tr><td style="font-size:0px;padding:16px 25px;">"#,
+            r##"<table role="presentation"><tr><td bgcolor="#141413" style="background:#141413;border-radius:8px;padding:12px 24px"><a href="https://claude.ai/magic-link?t=abc" style="display:inline-block;background:#141413;color:#ffffff;font-size:16px;font-weight:500;">Sign in to Claude</a></td></tr></table>"##,
+            r#"</td></tr>"#,
+            r#"<tr><td style="font-size:0px;padding:10px 25px;">"#,
+            r#"<p style="border-top:solid 1px #DDDDDD;font-size:1px;margin:0px auto;width:100%"></p>"#,
+            r#"</td></tr>"#,
+            r#"<tr><td style="font-size:0px;padding:10px 25px;">"#,
+            r#"<div style="font-size:12px;line-height:18px;">Anthropic PBC · <a href="https://claude.ai/help">Help Center</a> · <a href="https://claude.ai/privacy">Privacy</a></div>"#,
+            r#"</td></tr>"#,
+            r#"</table></div></td></tr></table>"#,
+        );
+
+        let (rich, rich_cleans) =
+            html::count_cleans_on_thread(|| html::render_mail(anthropic_mjml, true));
+        assert_eq!(rich_cleans, 1, "render_mail must do 1 ammonia clean pass");
+        assert!(!rich.markdown.contains("Sign in link for Claude"));
+
+        let h_pos = rich
+            .markdown
+            .find("\n\n# Sign in to Claude\n\n")
+            .expect("missing H1 heading");
+        let b_pos = rich
+            .markdown
+            .find("We received a sign-in request from a new device\\.")
+            .expect("missing body");
+        let c_pos = rich.markdown.find("> [!card]\n>\n").expect("missing card");
+        let cta_pos = rich
+            .markdown
+            .find("```posto-button\n")
+            .expect("missing CTA button");
+        let hr_pos = rich.markdown.find("\n\n---\n\n").expect("missing divider");
+        let f_pos = rich
+            .markdown
+            .find("[Help Center](<https://claude.ai/help>)")
+            .expect("missing footer link");
+
+        assert!(
+            h_pos < b_pos && b_pos < c_pos && c_pos < cta_pos && cta_pos < hr_pos && hr_pos < f_pos,
+            "sections out of order:\n{}",
+            rich.markdown
+        );
+        assert!(rich.markdown.contains("> **Computer:** joshua-desktop"));
+        assert!(rich.markdown.contains("> **Location:** Lebanon, TN"));
+        assert!(
+            rich.markdown
+                .contains("> **IP address:** 198\\.51\\.100\\.42")
+        );
+        assert!(rich.markdown.contains("> **When:** Dec 9, 2026"));
+        assert!(rich.markdown.contains(r##""bg":"#141413""##));
+        assert!(
+            rich.markdown
+                .contains("[Privacy](<https://claude.ai/privacy>)")
+        );
+
+        let (reader, reader_cleans) =
+            html::count_cleans_on_thread(|| html::render_reader(anthropic_mjml, true));
+        assert_eq!(
+            reader_cleans, 1,
+            "render_reader must do 1 ammonia clean pass"
+        );
+        assert!(!reader.markdown.contains("[!card]"));
+        assert!(!reader.markdown.contains("posto-button"));
+        let rh = reader
+            .markdown
+            .find("\n\n# Sign in to Claude\n\n")
+            .expect("reader H1 heading");
+        let rb = reader
+            .markdown
+            .find("We received a sign-in request from a new device\\.")
+            .expect("reader body");
+        let rc = reader
+            .markdown
+            .find("**Computer:** joshua-desktop")
+            .expect("reader kv");
+        let rcta = reader
+            .markdown
+            .find("[Sign in to Claude](<https://claude.ai/magic-link?t=abc>)")
+            .expect("reader cta link");
+        let rhr = reader.markdown.find("\n\n---\n\n").expect("reader divider");
+        let rf = reader
+            .markdown
+            .find("[Help Center](<https://claude.ai/help>)")
+            .expect("reader footer");
+        assert!(
+            rh < rb && rb < rc && rc < rcta && rcta < rhr && rhr < rf,
+            "reader sections out of order:\n{}",
+            reader.markdown
+        );
+    }
+
+    #[test]
+    fn markdown_1_inline_validation_and_plain_text_fence() {
+        // 1. plain_text_code_fence edge cases.
+        assert_eq!(plain_text_code_fence(""), "");
+        assert_eq!(plain_text_code_fence("\n"), "");
+        assert_eq!(plain_text_code_fence("   "), "```\n   \n```");
+        assert_eq!(plain_text_code_fence("line\n"), "```\nline\n```");
+        assert_eq!(plain_text_code_fence("line\n\n"), "```\nline\n\n```");
+        assert_eq!(plain_text_code_fence("a\n```\nb"), "````\na\n```\nb\n````");
+
+        // 2. markdown 1.0 strikethrough/emphasis flanking and adjacent-span fallback.
+        for (source, expected_md) in [
+            ("<p>a<del><strong>a</strong></del></p>", "a**a**"),
+            ("<p>a<del><em>a</em></del></p>", "a*a*"),
+            ("<p>a<del><strong><em>a</em></strong></del></p>", "a***a***"),
+            ("<p><del><strong>a</strong></del>b</p>", "**a**b"),
+            ("<p>a<del>!</del>b</p>", r"a\!b"),
+            ("<p><del><strong>a</strong></del></p>", "~~**a**~~"),
+            ("<p>a<del>b</del>c</p>", "a~~b~~c"),
+        ] {
+            for rendered in [
+                html::render_mail(source, true),
+                html::render_reader(source, true),
+            ] {
+                assert_eq!(rendered.markdown, expected_md, "source={source:?}");
+            }
+        }
+
+        // Unicode symbols recognized as punctuation by markdown 1.0 + adjacent span fallback.
+        for (source, expected_text) in [
+            ("<p>a<del>&#x2427;</del>b</p>", "a\u{2427}b"),
+            ("<p>a<strong>&#x1B4E;</strong>b</p>", "a\u{1B4E}b"),
+            ("<p>a<em>&#x1FABE;</em>b</p>", "a\u{1FABE}b"),
+            ("<p><del><em>a</em></del><strong>a!</strong>a</p>", "aa!a"),
+            ("<p><del><em>a</em></del><strong>!a</strong>b</p>", "a!ab"),
+        ] {
+            let md = html::render_mail(source, true).markdown;
+            let sig = mdast_inline_signature(&md, false)
+                .expect("markdown 1.0 must parse generated output");
+            assert_eq!(sig.text, expected_text, "source={source:?}, md={md:?}");
+        }
+
+        // 3. Inline wrapper containing block descendant preserves active link and marks.
+        let anchor_block =
+            r#"<div>Hello <a href="https://x">world<h2>Heading</h2>end</a> tail</div>"#;
+        assert_eq!(
+            html::render_mail(anchor_block, true).markdown,
+            "Hello [world](<https://x>)\n\n## [Heading](<https://x>)\n\n[end](<https://x>) tail"
+        );
+        let strong_blocks = "<strong><p>Bold one</p><p>Bold two</p></strong>";
+        assert_eq!(
+            html::render_mail(strong_blocks, true).markdown,
+            "**Bold one**\n\n**Bold two**"
+        );
+        let double_br_link = r#"<a href="https://x">A<br><br>B</a>"#;
+        let md_br = html::render_mail(double_br_link, true).markdown;
+        let sig_br = mdast_inline_signature(&md_br, false).expect("parse link");
+        assert_eq!(sig_br.links, 1, "{md_br:?}");
+
+        // 4. 4-corner border-radius shorthand and per-corner cascade with !important.
+        assert!(
+            parse_inline_style("border-radius:0;border-bottom-right-radius:8px")
+                .has_border_radius()
+        );
+        assert!(
+            parse_inline_style("border-top-left-radius:8px !important;border-radius:0")
+                .has_border_radius()
+        );
+        assert!(
+            !parse_inline_style("border-radius:8px 0 0 0;border-top-left-radius:0")
+                .has_border_radius()
+        );
+        assert!(
+            parse_inline_style("border-radius:8px 0 0 0;border-top-right-radius:0")
+                .has_border_radius()
+        );
+        assert!(!parse_inline_style("border-radius:8px / 0").has_border_radius());
+
+        // 5. transparent / rgba(..., 0) / #rrggbb00 background reset vs invalid color.
+        assert_eq!(
+            parse_inline_style("background:#16745e;background:rgba(22,116,94,0)")
+                .bg_color
+                .value,
+            Some(None)
+        );
+        assert_eq!(
+            parse_inline_style("background-color:#16745e;background-color:#16745e00")
+                .bg_color
+                .value,
+            Some(None)
+        );
+        assert_eq!(
+            parse_inline_style("background:#16745e;background:bogus")
+                .bg_color
+                .value,
+            Some(Some("#16745e".to_string()))
+        );
+
+        // 6. Property-specific length keyword cascade.
+        assert_eq!(
+            html::render_mail(
+                r#"<div style="font-size:0;font-size:auto">Secret</div><p>Body</p>"#,
+                false
+            )
+            .markdown,
+            "Body"
+        );
+        assert_eq!(
+            html::render_mail(
+                r#"<div style="height:0;height:auto;overflow:hidden">Shown</div>"#,
+                false
+            )
+            .markdown,
+            "Shown"
+        );
     }
 }

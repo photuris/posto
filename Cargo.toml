@@ -20,6 +20,7 @@ html2text = "0.17"
 html5ever = "0.40"
 mail-builder = { version = "0.4", default-features = false }
 mail-parser = "0.11"
+markdown = "1.0.0"
 notify = "8"
 percent-encoding = "2"
 proton-mail-api = { git = "https://github.com/photuris/proton-mail-api", tag = "v0.4.1" }
