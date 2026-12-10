@@ -100,8 +100,43 @@ pub fn plain_text_code_fence(text: &str) -> String {
 
 type NodeId = usize;
 
+struct DomCache {
+    hidden: Vec<Option<bool>>,
+    visible_under_zero_font: Vec<Option<bool>>,
+    css_divider: Vec<Option<bool>>,
+    divider_disqualifier: Vec<Option<bool>>,
+    visible_text: Vec<Option<bool>>,
+    surviving_image: Vec<Option<bool>>,
+    surviving_hr: Vec<Option<bool>>,
+    visible_block: Vec<Option<bool>>,
+    meaningful_content: Vec<Option<bool>>,
+    #[cfg(test)]
+    evals: usize,
+}
+
+impl DomCache {
+    fn new(len: usize) -> Self {
+        let pair_len = len * 2;
+        Self {
+            hidden: vec![None; pair_len],
+            visible_under_zero_font: vec![None; pair_len],
+            css_divider: vec![None; pair_len],
+            divider_disqualifier: vec![None; pair_len],
+            visible_text: vec![None; pair_len],
+            surviving_image: vec![None; len],
+            surviving_hr: vec![None; pair_len],
+            visible_block: vec![None; pair_len],
+            meaningful_content: vec![None; pair_len],
+            #[cfg(test)]
+            evals: 0,
+        }
+    }
+}
+
 struct Dom {
     nodes: Vec<DomNode>,
+    styles: Vec<InlineStyle>,
+    cache: RefCell<DomCache>,
 }
 
 enum DomNode {
@@ -251,8 +286,23 @@ impl TreeSink for ArenaSink {
     type ElemName<'a> = OwnedElemName;
 
     fn finish(self) -> Dom {
+        let nodes = self.state.into_inner().nodes;
+        let styles: Vec<InlineStyle> = nodes
+            .iter()
+            .map(|node| match node {
+                DomNode::Element { attrs, .. } => attrs
+                    .iter()
+                    .find(|(k, _)| k == "style")
+                    .map(|(_, v)| parse_inline_style(v))
+                    .unwrap_or_default(),
+                _ => InlineStyle::default(),
+            })
+            .collect();
+        let cache = RefCell::new(DomCache::new(nodes.len()));
         Dom {
-            nodes: self.state.into_inner().nodes,
+            nodes,
+            styles,
+            cache,
         }
     }
 
@@ -428,11 +478,8 @@ impl Dom {
         None
     }
 
-    fn style(&self, id: NodeId) -> InlineStyle {
-        match self.attr(id, "style") {
-            Some(s) => parse_inline_style(s),
-            None => InlineStyle::default(),
-        }
+    fn style(&self, id: NodeId) -> &InlineStyle {
+        &self.styles[id]
     }
 
     fn bg_color(&self, id: NodeId, style: &InlineStyle) -> Option<String> {
@@ -465,7 +512,7 @@ impl Dom {
             return false;
         }
         let style = self.style(id);
-        if self.is_hidden_direct(id, &style) {
+        if self.is_hidden_direct(id, style) {
             return false;
         }
         let Some(src) = self.attr(id, "src") else {
@@ -474,7 +521,7 @@ impl Dom {
         if !is_allowed_image_url(src) {
             return false;
         }
-        let (w, h) = self.resolve_image_dims(id, &style);
+        let (w, h) = self.resolve_image_dims(id, style);
         if w == Some(0.0) || h == Some(0.0) {
             return false;
         }
@@ -534,15 +581,27 @@ impl Dom {
         let Some(_) = self.tag(id) else {
             return false;
         };
+        let slot = id * 2 + usize::from(parent_zero_font);
+        if let Some(cached) = self.cache.borrow().hidden[slot] {
+            return cached;
+        }
+        #[cfg(test)]
+        {
+            self.cache.borrow_mut().evals += 1;
+        }
         let style = self.style(id);
-        if self.is_hidden_direct(id, &style) {
-            return true;
-        }
-        let eff = resolve_zero_font(parent_zero_font, &style);
-        if !eff {
-            return false;
-        }
-        !self.subtree_has_visible_content_under_zero_font(id, &style, parent_zero_font)
+        let hidden = if self.is_hidden_direct(id, style) {
+            true
+        } else {
+            let eff = resolve_zero_font(parent_zero_font, style);
+            if !eff {
+                false
+            } else {
+                !self.subtree_has_visible_content_under_zero_font(id, style, parent_zero_font)
+            }
+        };
+        self.cache.borrow_mut().hidden[slot] = Some(hidden);
+        hidden
     }
 
     fn subtree_has_visible_content_under_zero_font(
@@ -551,13 +610,20 @@ impl Dom {
         style: &InlineStyle,
         parent_zero_font: bool,
     ) -> bool {
-        if (self.tag(id) == Some("img") && self.is_surviving_image(id))
+        let slot = id * 2 + usize::from(parent_zero_font);
+        if let Some(cached) = self.cache.borrow().visible_under_zero_font[slot] {
+            return cached;
+        }
+        let visible = if (self.tag(id) == Some("img") && self.is_surviving_image(id))
             || self.tag(id) == Some("hr")
             || self.is_css_divider(id, style, parent_zero_font)
         {
-            return true;
-        }
-        self.children_have_visible_content_under_zero_font(self.children(id))
+            true
+        } else {
+            self.children_have_visible_content_under_zero_font(self.children(id))
+        };
+        self.cache.borrow_mut().visible_under_zero_font[slot] = Some(visible);
+        visible
     }
 
     fn children_have_visible_content_under_zero_font(&self, children: &[NodeId]) -> bool {
@@ -565,17 +631,17 @@ impl Dom {
             match &self.nodes[child] {
                 DomNode::Element { .. } => {
                     let child_style = self.style(child);
-                    if self.is_hidden_direct(child, &child_style) {
+                    if self.is_hidden_direct(child, child_style) {
                         continue;
                     }
                     let tag = self.tag(child);
                     if (tag == Some("img") && self.is_surviving_image(child))
                         || tag == Some("hr")
-                        || self.is_css_divider(child, &child_style, true)
+                        || self.is_css_divider(child, child_style, true)
                     {
                         return true;
                     }
-                    if !resolve_zero_font(true, &child_style) {
+                    if !resolve_zero_font(true, child_style) {
                         let has_content = match tag {
                             Some("pre") => {
                                 let raw = self.collect_pre_text_in(child, false);
@@ -591,14 +657,20 @@ impl Dom {
                         if has_content {
                             return true;
                         }
-                    } else if self
-                        .children_have_visible_content_under_zero_font(self.children(child))
-                    {
+                    } else if self.subtree_has_visible_content_under_zero_font(
+                        child,
+                        child_style,
+                        true,
+                    ) {
                         return true;
                     }
                 }
-                DomNode::Document { children: sub } => {
-                    if self.children_have_visible_content_under_zero_font(sub) {
+                DomNode::Document { .. } => {
+                    if self.subtree_has_visible_content_under_zero_font(
+                        child,
+                        self.style(child),
+                        true,
+                    ) {
                         return true;
                     }
                 }
@@ -609,6 +681,25 @@ impl Dom {
     }
 
     fn is_css_divider(&self, id: NodeId, style: &InlineStyle, parent_zero_font: bool) -> bool {
+        let slot = id * 2 + usize::from(parent_zero_font);
+        if let Some(cached) = self.cache.borrow().css_divider[slot] {
+            return cached;
+        }
+        #[cfg(test)]
+        {
+            self.cache.borrow_mut().evals += 1;
+        }
+        let result = self.compute_is_css_divider(id, style, parent_zero_font);
+        self.cache.borrow_mut().css_divider[slot] = Some(result);
+        result
+    }
+
+    fn compute_is_css_divider(
+        &self,
+        id: NodeId,
+        style: &InlineStyle,
+        parent_zero_font: bool,
+    ) -> bool {
         if !matches!(self.tag(id), Some("p" | "div" | "td")) {
             return false;
         }
@@ -627,16 +718,23 @@ impl Dom {
         if self.subtree_has_surviving_image(id) {
             return false;
         }
-        let mut stack: Vec<(NodeId, bool)> = self
-            .children(id)
-            .iter()
-            .copied()
-            .map(|c| (c, eff_zero_font))
-            .collect();
-        while let Some((cur, cur_zf)) = stack.pop() {
+        !self.has_disqualifying_divider_descendant_in(id, eff_zero_font)
+    }
+
+    fn has_disqualifying_divider_descendant_in(&self, id: NodeId, zero_font: bool) -> bool {
+        let slot = id * 2 + usize::from(zero_font);
+        if let Some(cached) = self.cache.borrow().divider_disqualifier[slot] {
+            return cached;
+        }
+        #[cfg(test)]
+        {
+            self.cache.borrow_mut().evals += 1;
+        }
+        let mut found = false;
+        for &cur in self.children(id) {
             match &self.nodes[cur] {
                 DomNode::Element { .. } => {
-                    if self.is_hidden_in(cur, cur_zf) {
+                    if self.is_hidden_in(cur, zero_font) {
                         continue;
                     }
                     if matches!(
@@ -654,89 +752,108 @@ impl Dom {
                                 | "h6"
                         )
                     ) {
-                        return false;
+                        found = true;
+                        break;
                     }
-                    let cur_style = self.style(cur);
-                    let next_zf = resolve_zero_font(cur_zf, &cur_style);
-                    for &c in self.children(cur) {
-                        stack.push((c, next_zf));
+                    let next_zf = resolve_zero_font(zero_font, self.style(cur));
+                    if self.has_disqualifying_divider_descendant_in(cur, next_zf) {
+                        found = true;
+                        break;
                     }
                 }
-                DomNode::Document { children } => {
-                    for &c in children {
-                        stack.push((c, cur_zf));
+                DomNode::Document { .. } => {
+                    if self.has_disqualifying_divider_descendant_in(cur, zero_font) {
+                        found = true;
+                        break;
                     }
                 }
                 DomNode::Text(_) | DomNode::Ignored => {}
             }
         }
-        true
+        self.cache.borrow_mut().divider_disqualifier[slot] = Some(found);
+        found
     }
 
     fn subtree_has_surviving_image(&self, id: NodeId) -> bool {
-        if self.tag(id) == Some("img") {
-            return self.is_surviving_image(id);
+        if let Some(cached) = self.cache.borrow().surviving_image[id] {
+            return cached;
         }
-        for &child in self.children(id) {
-            if self.tag(child).is_some() {
-                let child_style = self.style(child);
-                if self.is_hidden_direct(child, &child_style) {
-                    continue;
-                }
-                if self.subtree_has_surviving_image(child) {
-                    return true;
+        let result = if self.tag(id) == Some("img") {
+            self.is_surviving_image(id)
+        } else {
+            let mut found = false;
+            for &child in self.children(id) {
+                if self.tag(child).is_some() {
+                    let child_style = self.style(child);
+                    if self.is_hidden_direct(child, child_style) {
+                        continue;
+                    }
+                    if self.subtree_has_surviving_image(child) {
+                        found = true;
+                        break;
+                    }
                 }
             }
-        }
-        false
+            found
+        };
+        self.cache.borrow_mut().surviving_image[id] = Some(result);
+        result
     }
 
     fn has_visible_text_in(&self, id: NodeId, zero_font: bool) -> bool {
-        let mut stack: Vec<(NodeId, bool)> = self
-            .children(id)
-            .iter()
-            .copied()
-            .map(|c| (c, zero_font))
-            .collect();
-        while let Some((cur, cur_zf)) = stack.pop() {
+        let slot = id * 2 + usize::from(zero_font);
+        if let Some(cached) = self.cache.borrow().visible_text[slot] {
+            return cached;
+        }
+        #[cfg(test)]
+        {
+            self.cache.borrow_mut().evals += 1;
+        }
+        let mut found = false;
+        for &cur in self.children(id) {
             match &self.nodes[cur] {
                 DomNode::Text(t) => {
-                    if !cur_zf && !normalize_text_trimmed(t).is_empty() {
-                        return true;
+                    if !zero_font && !normalize_text_trimmed(t).is_empty() {
+                        found = true;
+                        break;
                     }
                 }
                 DomNode::Element { .. } => {
-                    if self.is_hidden_in(cur, cur_zf) {
+                    if self.is_hidden_in(cur, zero_font) {
                         continue;
                     }
-                    let cur_style = self.style(cur);
-                    let next_zf = resolve_zero_font(cur_zf, &cur_style);
+                    let next_zf = resolve_zero_font(zero_font, self.style(cur));
                     if self.tag(cur) == Some("pre") {
                         let raw = self.collect_pre_text_in(cur, next_zf);
                         if !raw.strip_suffix('\n').unwrap_or(&raw).is_empty() {
-                            return true;
+                            found = true;
+                            break;
                         }
                         continue;
                     }
                     if self.tag(cur) == Some("code") {
                         if !self.collect_code_text_in(cur, next_zf).is_empty() {
-                            return true;
+                            found = true;
+                            break;
                         }
                         continue;
                     }
-                    for &c in self.children(cur) {
-                        stack.push((c, next_zf));
+                    if self.has_visible_text_in(cur, next_zf) {
+                        found = true;
+                        break;
                     }
                 }
-                DomNode::Document { children } => {
-                    for &c in children {
-                        stack.push((c, cur_zf));
+                DomNode::Document { .. } => {
+                    if self.has_visible_text_in(cur, zero_font) {
+                        found = true;
+                        break;
                     }
                 }
                 DomNode::Ignored => {}
             }
         }
-        false
+        self.cache.borrow_mut().visible_text[slot] = Some(found);
+        found
     }
 
     fn normalized_plain_text_in(&self, id: NodeId, zero_font: bool) -> String {
@@ -758,7 +875,7 @@ impl Dom {
                         continue;
                     }
                     let child_style = self.style(child);
-                    let next_zf = resolve_zero_font(zero_font, &child_style);
+                    let next_zf = resolve_zero_font(zero_font, child_style);
                     match self.tag(child) {
                         Some("br") => {
                             if !next_zf {
@@ -802,7 +919,7 @@ impl Dom {
                         continue;
                     }
                     let child_style = self.style(child);
-                    let next_zf = resolve_zero_font(zero_font, &child_style);
+                    let next_zf = resolve_zero_font(zero_font, child_style);
                     if self.tag(child) == Some("br") {
                         if !next_zf {
                             out.push('\n');
@@ -849,7 +966,7 @@ impl Dom {
                         continue;
                     }
                     let child_style = self.style(child);
-                    let next_zf = resolve_zero_font(zero_font, &child_style);
+                    let next_zf = resolve_zero_font(zero_font, child_style);
                     if self.tag(child) == Some("br") {
                         if !next_zf {
                             out.push(' ');
@@ -865,6 +982,11 @@ impl Dom {
     }
 
     fn has_surviving_hr_descendant_in(&self, id: NodeId, zero_font: bool) -> bool {
+        let slot = id * 2 + usize::from(zero_font);
+        if let Some(cached) = self.cache.borrow().surviving_hr[slot] {
+            return cached;
+        }
+        let mut found = false;
         for &child in self.children(id) {
             match &self.nodes[child] {
                 DomNode::Element { .. } => {
@@ -873,27 +995,36 @@ impl Dom {
                     }
                     let child_style = self.style(child);
                     if self.tag(child) == Some("hr")
-                        || self.is_css_divider(child, &child_style, zero_font)
+                        || self.is_css_divider(child, child_style, zero_font)
                     {
-                        return true;
+                        found = true;
+                        break;
                     }
-                    let next_zf = resolve_zero_font(zero_font, &child_style);
+                    let next_zf = resolve_zero_font(zero_font, child_style);
                     if self.has_surviving_hr_descendant_in(child, next_zf) {
-                        return true;
+                        found = true;
+                        break;
                     }
                 }
                 DomNode::Document { .. } => {
                     if self.has_surviving_hr_descendant_in(child, zero_font) {
-                        return true;
+                        found = true;
+                        break;
                     }
                 }
                 DomNode::Text(_) | DomNode::Ignored => {}
             }
         }
-        false
+        self.cache.borrow_mut().surviving_hr[slot] = Some(found);
+        found
     }
 
     fn has_visible_block_descendant_in(&self, id: NodeId, zero_font: bool) -> bool {
+        let slot = id * 2 + usize::from(zero_font);
+        if let Some(cached) = self.cache.borrow().visible_block[slot] {
+            return cached;
+        }
+        let mut found = false;
         for &child in self.children(id) {
             match &self.nodes[child] {
                 DomNode::Element { .. } => {
@@ -902,20 +1033,76 @@ impl Dom {
                     }
                     let tag = self.tag(child).unwrap_or("");
                     if RenderCtx::is_block_tag(tag) {
-                        return true;
+                        found = true;
+                        break;
                     }
-                    let child_style = self.style(child);
-                    let next_zf = resolve_zero_font(zero_font, &child_style);
+                    let next_zf = resolve_zero_font(zero_font, self.style(child));
                     if tag != "code" && self.has_visible_block_descendant_in(child, next_zf) {
-                        return true;
+                        found = true;
+                        break;
                     }
                 }
                 DomNode::Document { .. } => {
                     if self.has_visible_block_descendant_in(child, zero_font) {
-                        return true;
+                        found = true;
+                        break;
                     }
                 }
                 DomNode::Text(_) | DomNode::Ignored => {}
+            }
+        }
+        self.cache.borrow_mut().visible_block[slot] = Some(found);
+        found
+    }
+
+    fn has_meaningful_content_in(&self, id: NodeId, zero_font: bool) -> bool {
+        let slot = id * 2 + usize::from(zero_font);
+        if let Some(cached) = self.cache.borrow().meaningful_content[slot] {
+            return cached;
+        }
+        let found = self.slice_has_meaningful_content_in(self.children(id), zero_font);
+        self.cache.borrow_mut().meaningful_content[slot] = Some(found);
+        found
+    }
+
+    fn slice_has_meaningful_content_in(&self, children: &[NodeId], zero_font: bool) -> bool {
+        for &child in children {
+            match &self.nodes[child] {
+                DomNode::Ignored => {}
+                DomNode::Text(t) => {
+                    if !zero_font && !normalize_text_trimmed(t).is_empty() {
+                        return true;
+                    }
+                }
+                DomNode::Document { .. } => {
+                    if self.has_meaningful_content_in(child, zero_font) {
+                        return true;
+                    }
+                }
+                DomNode::Element { .. } => {
+                    if self.is_hidden_in(child, zero_font) {
+                        continue;
+                    }
+                    let child_style = self.style(child);
+                    if self.is_css_divider(child, child_style, zero_font) {
+                        return true;
+                    }
+                    let next_zf = resolve_zero_font(zero_font, child_style);
+                    match self.tag(child) {
+                        Some("img") => {
+                            if self.is_surviving_image(child) {
+                                return true;
+                            }
+                        }
+                        Some("hr") => return true,
+                        Some("br") => {}
+                        _ => {
+                            if self.has_meaningful_content_in(child, next_zf) {
+                                return true;
+                            }
+                        }
+                    }
+                }
             }
         }
         false
@@ -928,8 +1115,8 @@ impl Dom {
         parent_marks: Marks,
     ) -> Vec<Vec<TableCell>> {
         let table_style = self.style(table);
-        let table_zf = resolve_zero_font(parent_zero_font, &table_style);
-        let table_marks = apply_css_marks(parent_marks, &table_style);
+        let table_zf = resolve_zero_font(parent_zero_font, table_style);
+        let table_marks = apply_css_marks(parent_marks, table_style);
         let mut rows = Vec::new();
         self.collect_table_rows_in(table, table_zf, table_marks, &mut rows);
         rows
@@ -950,8 +1137,8 @@ impl Dom {
                 continue;
             }
             let child_style = self.style(child);
-            let next_zf = resolve_zero_font(cur_zf, &child_style);
-            let next_marks = apply_css_marks(cur_marks, &child_style);
+            let next_zf = resolve_zero_font(cur_zf, child_style);
+            let next_marks = apply_css_marks(cur_marks, child_style);
             match tag {
                 "thead" | "tbody" | "tfoot" => {
                     self.collect_table_rows_in(child, next_zf, next_marks, rows);
@@ -969,8 +1156,8 @@ impl Dom {
                             let c_style = self.style(c);
                             TableCell {
                                 id: c,
-                                zero_font: resolve_zero_font(next_zf, &c_style),
-                                marks: apply_css_marks(next_marks, &c_style),
+                                zero_font: resolve_zero_font(next_zf, c_style),
+                                marks: apply_css_marks(next_marks, c_style),
                             }
                         })
                         .collect();
@@ -2455,7 +2642,7 @@ impl<'a> RenderCtx<'a> {
                         self.emit_block_element(child, at_top_level, out);
                     } else {
                         let child_style = self.dom.style(child);
-                        let child_zf = resolve_zero_font(self.zero_font, &child_style);
+                        let child_zf = resolve_zero_font(self.zero_font, child_style);
                         if tag != "code"
                             && self.dom.has_visible_block_descendant_in(child, child_zf)
                         {
@@ -2505,7 +2692,7 @@ impl<'a> RenderCtx<'a> {
         }
 
         let style = self.dom.style(id);
-        let eff_zf = resolve_zero_font(self.zero_font, &style);
+        let eff_zf = resolve_zero_font(self.zero_font, style);
         let tag_marks = match tag {
             "strong" | "b" => Marks {
                 bold: true,
@@ -2521,7 +2708,7 @@ impl<'a> RenderCtx<'a> {
             },
             _ => self.active_marks,
         };
-        let eff_marks = apply_css_marks(tag_marks, &style);
+        let eff_marks = apply_css_marks(tag_marks, style);
         let mut child_ctx = RenderCtx {
             dom: self.dom,
             mode: self.mode,
@@ -2639,8 +2826,8 @@ impl<'a> RenderCtx<'a> {
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 let level = tag.as_bytes()[1].saturating_sub(b'0') as usize;
                 let style = self.dom.style(id);
-                let eff_zf = resolve_zero_font(self.zero_font, &style);
-                let mut h_marks = apply_css_marks(self.active_marks, &style);
+                let eff_zf = resolve_zero_font(self.zero_font, style);
+                let mut h_marks = apply_css_marks(self.active_marks, style);
                 if !self.active_marks.bold && style.font_weight.value.flatten() == Some(true) {
                     h_marks.bold = false;
                 }
@@ -2674,8 +2861,8 @@ impl<'a> RenderCtx<'a> {
             }
             "blockquote" => {
                 let style = self.dom.style(id);
-                let eff_zf = resolve_zero_font(self.zero_font, &style);
-                let eff_marks = apply_css_marks(self.active_marks, &style);
+                let eff_zf = resolve_zero_font(self.zero_font, style);
+                let eff_marks = apply_css_marks(self.active_marks, style);
                 let child_ctx = self.with_state(eff_zf, eff_marks);
                 let mut inner_blocks = Vec::new();
                 child_ctx.emit_children_blocks(self.dom.children(id), false, &mut inner_blocks);
@@ -2689,7 +2876,7 @@ impl<'a> RenderCtx<'a> {
             }
             "pre" => {
                 let style = self.dom.style(id);
-                let eff_zf = resolve_zero_font(self.zero_font, &style);
+                let eff_zf = resolve_zero_font(self.zero_font, style);
                 if let Some(rendered) = self.render_pre(id, eff_zf) {
                     out.push(Block::Rendered(rendered));
                 }
@@ -2701,8 +2888,8 @@ impl<'a> RenderCtx<'a> {
             }
             _ => {
                 let style = self.dom.style(id);
-                let eff_zf = resolve_zero_font(self.zero_font, &style);
-                let eff_marks = apply_css_marks(self.active_marks, &style);
+                let eff_zf = resolve_zero_font(self.zero_font, style);
+                let eff_marks = apply_css_marks(self.active_marks, style);
                 let child_ctx = self.with_state(eff_zf, eff_marks);
                 child_ctx.emit_children_blocks(self.dom.children(id), at_top_level, out);
             }
@@ -2764,11 +2951,11 @@ impl<'a> RenderCtx<'a> {
         out: &mut Vec<Block>,
     ) {
         let style = self.dom.style(id);
-        let eff_zf = resolve_zero_font(self.zero_font, &style);
-        let eff_marks = apply_css_marks(self.active_marks, &style);
+        let eff_zf = resolve_zero_font(self.zero_font, style);
+        let eff_marks = apply_css_marks(self.active_marks, style);
 
         // CSS horizontal-rule divider (both Rich and Reader modes, not inside data table).
-        if !self.in_data_table && self.dom.is_css_divider(id, &style, self.zero_font) {
+        if !self.in_data_table && self.dom.is_css_divider(id, style, self.zero_font) {
             out.push(Block::Hr);
             return;
         }
@@ -2798,7 +2985,7 @@ impl<'a> RenderCtx<'a> {
 
         // Standalone pseudo-heading promotion (both Rich and Reader modes, not inside data table).
         if !self.in_data_table
-            && let Some(level) = self.detect_pseudo_heading_level(id, tag, &style, eff_zf)
+            && let Some(level) = self.detect_pseudo_heading_level(id, tag, style, eff_zf)
         {
             let heading_marks = Marks {
                 bold: false,
@@ -2829,7 +3016,7 @@ impl<'a> RenderCtx<'a> {
         if self.mode == MailRenderMode::Rich
             && at_top_level
             && matches!(tag, "div" | "section" | "article")
-            && self.has_card_visual_cue(id, &style)
+            && self.has_card_visual_cue(id, style)
             && self.dom.has_visible_text_in(id, eff_zf)
             && !self.dom.has_surviving_hr_descendant_in(id, eff_zf)
             && !self.has_disqualifying_nested_table_in(id, eff_zf)
@@ -2846,7 +3033,7 @@ impl<'a> RenderCtx<'a> {
         // Priority 4: Footnote / fine print (Rich mode only, at_top_level).
         if self.mode == MailRenderMode::Rich
             && at_top_level
-            && self.is_footnote_trigger(tag, &style)
+            && self.is_footnote_trigger(tag, style)
             && self.is_footnote_eligible_subtree_in(id, eff_zf)
         {
             let mut inner_blocks = Vec::new();
@@ -3020,9 +3207,13 @@ impl<'a> RenderCtx<'a> {
             flatten_line_breaks(&mut key_items);
             let mut key_items = normalize_inline_items(key_items);
             strip_trailing_colon(&mut key_items);
+            let key_items = normalize_inline_items(key_items);
             let key_items = self.wrap_active_link(key_items);
 
-            let key_md = if let [InlineItem::Text { text, marks }] = key_items.as_slice()
+            let key_md = if key_items.is_empty() {
+                format_marked_text(":", key_marks, None, Some(' '), false)
+                    .unwrap_or_else(|| r"\:".to_string())
+            } else if let [InlineItem::Text { text, marks }] = key_items.as_slice()
                 && marks.bold
                 && !marks.strike
             {
@@ -3078,9 +3269,9 @@ impl<'a> RenderCtx<'a> {
         let td_style = self.dom.style(td.id);
         let a_style = self.dom.style(a_id);
 
-        let a_bg = self.dom.non_neutral_bg(a_id, &a_style);
-        let td_bg = self.dom.non_neutral_bg(td.id, &td_style);
-        let table_bg = self.dom.non_neutral_bg(table, &table_style);
+        let a_bg = self.dom.non_neutral_bg(a_id, a_style);
+        let td_bg = self.dom.non_neutral_bg(td.id, td_style);
+        let table_bg = self.dom.non_neutral_bg(table, table_style);
 
         let has_cue = a_bg.is_some()
             || td_bg.is_some()
@@ -3105,8 +3296,7 @@ impl<'a> RenderCtx<'a> {
     fn table_cell_has_card_cue(&self, table: NodeId, td: NodeId) -> bool {
         let table_style = self.dom.style(table);
         let td_style = self.dom.style(td);
-        if self.has_card_visual_cue(table, &table_style) || self.has_card_visual_cue(td, &td_style)
-        {
+        if self.has_card_visual_cue(table, table_style) || self.has_card_visual_cue(td, td_style) {
             return true;
         }
         // Also allow border on <table> combined with padding/radius on <td> (or vice versa).
@@ -3132,7 +3322,7 @@ impl<'a> RenderCtx<'a> {
                 return true;
             }
             let child_style = self.dom.style(child);
-            let next_zf = resolve_zero_font(zero_font, &child_style);
+            let next_zf = resolve_zero_font(zero_font, child_style);
             if self.has_disqualifying_nested_table_in(child, next_zf) {
                 return true;
             }
@@ -3170,7 +3360,7 @@ impl<'a> RenderCtx<'a> {
                 continue;
             }
             let st = self.dom.style(cur);
-            if self.dom.is_css_divider(cur, &st, cur_zf) {
+            if self.dom.is_css_divider(cur, st, cur_zf) {
                 return false;
             }
             match tag {
@@ -3197,12 +3387,12 @@ impl<'a> RenderCtx<'a> {
                         return false;
                     }
                 }
-                "div" | "section" | "article" if self.has_card_visual_cue(cur, &st) => {
+                "div" | "section" | "article" if self.has_card_visual_cue(cur, st) => {
                     return false;
                 }
                 _ => {}
             }
-            let next_zf = resolve_zero_font(cur_zf, &st);
+            let next_zf = resolve_zero_font(cur_zf, st);
             for &c in self.dom.children(cur) {
                 stack.push((c, next_zf));
             }
@@ -3267,7 +3457,7 @@ impl<'a> RenderCtx<'a> {
                 continue;
             }
             let st = self.dom.style(cur);
-            if self.dom.is_css_divider(cur, &st, cur_zf) {
+            if self.dom.is_css_divider(cur, st, cur_zf) {
                 return false;
             }
             match tag {
@@ -3281,7 +3471,7 @@ impl<'a> RenderCtx<'a> {
                 }
                 "img" => {
                     if self.dom.is_surviving_image(cur) {
-                        let (w, _) = self.dom.resolve_image_dims(cur, &st);
+                        let (w, _) = self.dom.resolve_image_dims(cur, st);
                         if w.is_some_and(|w| w >= 100.0) {
                             return false;
                         }
@@ -3290,7 +3480,7 @@ impl<'a> RenderCtx<'a> {
                 }
                 _ => {}
             }
-            let next_zf = resolve_zero_font(cur_zf, &st);
+            let next_zf = resolve_zero_font(cur_zf, st);
             for &c in self.dom.children(cur) {
                 stack.push((c, next_zf));
             }
@@ -3386,10 +3576,10 @@ impl<'a> RenderCtx<'a> {
                         continue;
                     }
                     let child_style = self.dom.style(child);
-                    if self.dom.is_css_divider(child, &child_style, zero_font) {
+                    if self.dom.is_css_divider(child, child_style, zero_font) {
                         return None;
                     }
-                    let next_zf = resolve_zero_font(zero_font, &child_style);
+                    let next_zf = resolve_zero_font(zero_font, child_style);
                     match self.dom.tag(child) {
                         Some("a") => {
                             let href = self.dom.attr(child, "href")?;
@@ -3444,7 +3634,7 @@ impl<'a> RenderCtx<'a> {
 
     fn is_standalone_styled_cta_link(&self, a_id: NodeId) -> bool {
         let style = self.dom.style(a_id);
-        if self.dom.non_neutral_bg(a_id, &style).is_some() {
+        if self.dom.non_neutral_bg(a_id, style).is_some() {
             return true;
         }
         matches!(
@@ -3474,9 +3664,9 @@ impl<'a> RenderCtx<'a> {
         let a_style = self.dom.style(a_id);
         let bg = self
             .dom
-            .non_neutral_bg(a_id, &a_style)
-            .or_else(|| td.and_then(|id| self.dom.non_neutral_bg(id, &self.dom.style(id))))
-            .or_else(|| table.and_then(|id| self.dom.non_neutral_bg(id, &self.dom.style(id))));
+            .non_neutral_bg(a_id, a_style)
+            .or_else(|| td.and_then(|id| self.dom.non_neutral_bg(id, self.dom.style(id))))
+            .or_else(|| table.and_then(|id| self.dom.non_neutral_bg(id, self.dom.style(id))));
 
         let button = MailButton {
             label,
@@ -3499,7 +3689,7 @@ impl<'a> RenderCtx<'a> {
     ) -> Option<MailImage> {
         let (img_id, link) = self.find_sole_image_in_slice_in(children, zero_font, None)?;
         let style = self.dom.style(img_id);
-        let (width, _) = self.dom.resolve_image_dims(img_id, &style);
+        let (width, _) = self.dom.resolve_image_dims(img_id, style);
         let rounded = style.has_border_radius();
         if !rounded && !width.is_some_and(|w| w >= 300.0) {
             return None;
@@ -3552,10 +3742,10 @@ impl<'a> RenderCtx<'a> {
                         continue;
                     }
                     let child_style = self.dom.style(child);
-                    if self.dom.is_css_divider(child, &child_style, zero_font) {
+                    if self.dom.is_css_divider(child, child_style, zero_font) {
                         return None;
                     }
-                    let next_zf = resolve_zero_font(zero_font, &child_style);
+                    let next_zf = resolve_zero_font(zero_font, child_style);
                     match self.dom.tag(child) {
                         Some("img") => {
                             if !self.dom.is_surviving_image(child) {
@@ -3655,48 +3845,8 @@ impl<'a> RenderCtx<'a> {
     }
 
     fn slice_has_meaningful_content_in(&self, children: &[NodeId], zero_font: bool) -> bool {
-        for &child in children {
-            match &self.dom.nodes[child] {
-                DomNode::Ignored => {}
-                DomNode::Text(t) => {
-                    if !zero_font && !normalize_text_trimmed(t).is_empty() {
-                        return true;
-                    }
-                }
-                DomNode::Document { children: sub } => {
-                    if self.slice_has_meaningful_content_in(sub, zero_font) {
-                        return true;
-                    }
-                }
-                DomNode::Element { .. } => {
-                    if self.dom.is_hidden_in(child, zero_font) {
-                        continue;
-                    }
-                    let child_style = self.dom.style(child);
-                    if self.dom.is_css_divider(child, &child_style, zero_font) {
-                        return true;
-                    }
-                    let next_zf = resolve_zero_font(zero_font, &child_style);
-                    match self.dom.tag(child) {
-                        Some("img") => {
-                            if self.dom.is_surviving_image(child) {
-                                return true;
-                            }
-                        }
-                        Some("hr") => return true,
-                        Some("br") => {}
-                        _ => {
-                            if self
-                                .slice_has_meaningful_content_in(self.dom.children(child), next_zf)
-                            {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        false
+        self.dom
+            .slice_has_meaningful_content_in(children, zero_font)
     }
 
     fn render_hero_image(&self, hero: &MailImage) -> String {
@@ -3707,8 +3857,8 @@ impl<'a> RenderCtx<'a> {
 
     fn render_list(&self, list_id: NodeId, ordered: bool) -> Option<String> {
         let list_style = self.dom.style(list_id);
-        let list_zf = resolve_zero_font(self.zero_font, &list_style);
-        let list_marks = apply_css_marks(self.active_marks, &list_style);
+        let list_zf = resolve_zero_font(self.zero_font, list_style);
+        let list_marks = apply_css_marks(self.active_marks, list_style);
         let mut rendered_items = Vec::new();
         let mut index = 1usize;
 
@@ -3717,8 +3867,8 @@ impl<'a> RenderCtx<'a> {
                 continue;
             }
             let li_style = self.dom.style(child);
-            let li_zf = resolve_zero_font(list_zf, &li_style);
-            let li_marks = apply_css_marks(list_marks, &li_style);
+            let li_zf = resolve_zero_font(list_zf, li_style);
+            let li_marks = apply_css_marks(list_marks, li_style);
             let li_ctx = self.with_state(li_zf, li_marks);
             let (checkbox, skip_input) = li_ctx.detect_list_checkbox(child);
             let mut item_blocks = Vec::new();
@@ -3773,7 +3923,7 @@ impl<'a> RenderCtx<'a> {
                         return (Some(self.dom.has_attr(child, "checked")), Some(child));
                     }
                     if self.dom.tag(child) == Some("p") {
-                        let p_zf = resolve_zero_font(self.zero_font, &self.dom.style(child));
+                        let p_zf = resolve_zero_font(self.zero_font, self.dom.style(child));
                         for &sub in self.dom.children(child) {
                             match &self.dom.nodes[sub] {
                                 DomNode::Text(t)
@@ -3843,8 +3993,8 @@ impl<'a> RenderCtx<'a> {
                         self.flush_inline_run(&mut inline_run, false, out);
                         let p_style = self.dom.style(child);
                         let p_ctx = self.with_state(
-                            resolve_zero_font(self.zero_font, &p_style),
-                            apply_css_marks(self.active_marks, &p_style),
+                            resolve_zero_font(self.zero_font, p_style),
+                            apply_css_marks(self.active_marks, p_style),
                         );
                         let filtered: Vec<NodeId> = self
                             .dom
@@ -3859,7 +4009,7 @@ impl<'a> RenderCtx<'a> {
                         self.emit_block_element(child, false, out);
                     } else {
                         let child_style = self.dom.style(child);
-                        let child_zf = resolve_zero_font(self.zero_font, &child_style);
+                        let child_zf = resolve_zero_font(self.zero_font, child_style);
                         if tag != "code"
                             && self.dom.has_visible_block_descendant_in(child, child_zf)
                         {
@@ -3957,7 +4107,7 @@ impl<'a> RenderCtx<'a> {
                     return;
                 }
                 let style = self.dom.style(id);
-                let next_zf = resolve_zero_font(zero_font, &style);
+                let next_zf = resolve_zero_font(zero_font, style);
                 let tag = self.dom.tag(id).unwrap_or("");
                 let tag_marks = match tag {
                     "strong" | "b" => Marks {
@@ -3974,7 +4124,7 @@ impl<'a> RenderCtx<'a> {
                     },
                     _ => marks,
                 };
-                let next_marks = apply_css_marks(tag_marks, &style);
+                let next_marks = apply_css_marks(tag_marks, style);
                 match tag {
                     "br" => out.push(InlineItem::LineBreak),
                     "code" => {
@@ -4051,26 +4201,43 @@ impl<'a> RenderCtx<'a> {
 }
 
 fn strip_trailing_colon(items: &mut Vec<InlineItem>) {
-    if let Some(last) = items.last_mut() {
-        match last {
-            InlineItem::Text { text, .. } => {
-                let trimmed = text.trim_end_matches(' ');
-                if let Some(without_colon) = trimmed.strip_suffix(':') {
-                    let cleaned = without_colon.trim_end_matches(' ');
-                    if cleaned.is_empty() {
-                        if items.len() > 1 {
-                            items.pop();
-                        }
-                    } else {
-                        *text = cleaned.to_string();
-                    }
+    let pop_last = match items.last_mut() {
+        Some(InlineItem::Text { text, .. }) => {
+            let trimmed = text.trim_end_matches(' ');
+            if let Some(without_colon) = trimmed.strip_suffix(':') {
+                let cleaned = without_colon.trim_end_matches(' ');
+                if cleaned.is_empty() {
+                    true
+                } else {
+                    *text = cleaned.to_string();
+                    false
                 }
+            } else {
+                false
             }
-            InlineItem::Link { children, .. } => {
-                strip_trailing_colon(children);
-            }
-            _ => {}
         }
+        Some(InlineItem::Code(code)) => {
+            let trimmed = code.trim_end_matches(' ');
+            if let Some(without_colon) = trimmed.strip_suffix(':') {
+                let cleaned = without_colon.trim_end_matches(' ');
+                if cleaned.is_empty() {
+                    true
+                } else {
+                    *code = cleaned.to_string();
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        Some(InlineItem::Link { children, .. }) => {
+            strip_trailing_colon(children);
+            !has_visible_inline_content(children)
+        }
+        _ => false,
+    };
+    if pop_last {
+        items.pop();
     }
 }
 
@@ -6468,5 +6635,104 @@ mod tests {
             .markdown,
             "Shown"
         );
+    }
+
+    #[test]
+    fn nested_zero_font_bordered_wrappers_linear_time_depth_30() {
+        for (inner, expected) in [
+            ("<hr>", "Before\n\n---\n\nAfter"),
+            (
+                r#"<span style="font-size:16px">Shown</span>"#,
+                "Before\n\nShown\n\nAfter",
+            ),
+        ] {
+            // Verify linear evaluation bound at modest depth first (so any cache bypass
+            // fails immediately on the bound rather than timing out), then at depth 30.
+            for depth in [8usize, 30usize] {
+                let source = format!(
+                    "<p>Before</p>{}{inner}{}<p>After</p>",
+                    r#"<div style="font-size:0;border-top:1px solid #ddd">"#.repeat(depth),
+                    "</div>".repeat(depth),
+                );
+                let dom = parse_dom(&source);
+                let root = dom.find_body().unwrap_or(0);
+                let _ = dom.is_hidden_in(root, false);
+                for &child in dom.children(root) {
+                    let _ = dom.is_hidden_in(child, false);
+                }
+                let evals = dom.cache.borrow().evals;
+                assert!(
+                    evals <= dom.nodes.len() * 6,
+                    "non-linear DOM query work at depth={depth}: evals={evals}, nodes={}",
+                    dom.nodes.len()
+                );
+
+                let started = std::time::Instant::now();
+                let rich = html::render_mail(&source, true);
+                let reader = html::render_reader(&source, true);
+                let elapsed = started.elapsed();
+                assert_eq!(rich.markdown, expected, "rich depth={depth}");
+                assert_eq!(reader.markdown, expected, "reader depth={depth}");
+                assert!(
+                    elapsed < std::time::Duration::from_secs(2),
+                    "depth={depth} took {elapsed:?} for inner={inner}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn kv_card_strips_trailing_colon_from_code_links_and_lone_colon() {
+        // Inline <code> key ending with ':' preserves code formatting with a single colon.
+        let code_kv = concat!(
+            r#"<table role="presentation" style="border:1px solid #ddd">"#,
+            "<tr><td><code>Computer:</code></td><td>A</td></tr>",
+            "<tr><td>When</td><td>B</td></tr>",
+            "</table>",
+        );
+        let rich_code = html::render_mail(code_kv, false).markdown;
+        assert!(rich_code.starts_with("> [!card]\n>\n"), "{rich_code}");
+        assert!(rich_code.contains("> `Computer`: A"), "{rich_code}");
+        assert!(!rich_code.contains("::"), "{rich_code}");
+        let reader_code = html::render_reader(code_kv, false).markdown;
+        assert_eq!(reader_code, "`Computer`: A  \n**When:** B");
+        assert_eq!(md_plain_text(&reader_code), "Computer: A\nWhen: B");
+
+        // Code inside a link ending with ':' preserves link + code with a single colon.
+        let link_code_kv = concat!(
+            r#"<table role="presentation" style="border:1px solid #ddd">"#,
+            r#"<tr><td><a href="https://x.example"><code>Computer:</code></a></td><td>A</td></tr>"#,
+            "<tr><td>When</td><td>B</td></tr>",
+            "</table>",
+        );
+        let rich_link_code = html::render_mail(link_code_kv, false).markdown;
+        assert!(
+            rich_link_code.contains("> [`Computer`](<https://x.example>): A"),
+            "{rich_link_code}"
+        );
+        assert!(!rich_link_code.contains("::"), "{rich_link_code}");
+        let reader_link_code = html::render_reader(link_code_kv, false).markdown;
+        assert_eq!(
+            reader_link_code,
+            "[`Computer`](<https://x.example>): A  \n**When:** B"
+        );
+        assert_eq!(md_plain_text(&reader_link_code), "Computer: A\nWhen: B");
+
+        // Lone ':' text key and lone '<code>:</code>' key must not duplicate the colon.
+        for lone_key in ["<td>:</td>", "<td><code>:</code></td>"] {
+            let lone_kv = format!(
+                r#"<table role="presentation" style="border:1px solid #ddd"><tr>{lone_key}<td>A</td></tr><tr><td>When</td><td>B</td></tr></table>"#
+            );
+            let rich_lone = html::render_mail(&lone_kv, false).markdown;
+            assert!(rich_lone.starts_with("> [!card]\n>\n"), "{rich_lone}");
+            assert!(!rich_lone.contains("::"), "{rich_lone}");
+            let reader_lone = html::render_reader(&lone_kv, false).markdown;
+            assert!(!reader_lone.contains("::"), "{reader_lone}");
+            assert_eq!(
+                md_plain_text(&reader_lone),
+                ": A\nWhen: B",
+                "lone_key={lone_key}, md={reader_lone:?}"
+            );
+        }
     }
 }
