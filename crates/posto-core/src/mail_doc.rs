@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MailRenderMode {
     /// Rich mail view with Posto surfaces (`card`, `footnote`) and custom blocks
-    /// (`posto-button`, `posto-image`).
+    /// (`posto-button`, `posto-image`, `posto-icon-row`).
     Rich,
     /// Flat Reader Mode without Posto surfaces or custom fenced blocks.
     Reader,
@@ -42,7 +42,40 @@ pub struct MailImage {
     pub link: Option<String>,
     /// Resolved CSS/HTML width in pixels, if known.
     pub width: Option<u32>,
+    /// Resolved CSS/HTML height in pixels, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
     /// True when the image carries a positive CSS `border-radius`.
+    pub rounded: bool,
+    /// Optional non-neutral hex background colour (`#rrggbb`) for brand banner plates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg: Option<String>,
+}
+
+/// JSON payload for a `posto-icon-row` fenced code block.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailIconRow {
+    /// Ordered list of tiny icons to render horizontally.
+    pub icons: Vec<MailIcon>,
+}
+
+/// Single icon entry inside a [`MailIconRow`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailIcon {
+    /// Allowed image URL (`http:`, `https:`, or non-SVG `data:image/`).
+    pub url: String,
+    /// Icon alt text.
+    pub alt: String,
+    /// Optional wrapping link URL (`http:`, `https:`, or `mailto:`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    /// Resolved CSS/HTML width in pixels, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    /// Resolved CSS/HTML height in pixels, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    /// True when the icon carries a positive CSS `border-radius`.
     pub rounded: bool,
 }
 
@@ -51,6 +84,9 @@ pub const BUTTON_LANG: &str = "posto-button";
 
 /// Fenced code language for rendered hero/banner images.
 pub const IMAGE_LANG: &str = "posto-image";
+
+/// Fenced code language for rendered horizontal icon rows.
+pub const ICON_ROW_LANG: &str = "posto-icon-row";
 
 /// Block-surface name for callout cards (`> [!card]`).
 pub const CARD_SURFACE: &str = "card";
@@ -2506,6 +2542,12 @@ enum Block {
     Rendered(String),
 }
 
+enum TinyIconSearch {
+    Empty,
+    Found(NodeId, Option<String>),
+    Disqualified,
+}
+
 fn join_blocks(blocks: Vec<Block>, trim_edges: bool) -> String {
     let mut collapsed: Vec<Block> = Vec::with_capacity(blocks.len());
     for block in blocks {
@@ -2616,7 +2658,9 @@ impl<'a> RenderCtx<'a> {
         inline_run: &mut Vec<InlineRunEntry<'a>>,
         out: &mut Vec<Block>,
     ) {
-        for &child in children {
+        let mut idx = 0usize;
+        while idx < children.len() {
+            let child = children[idx];
             match &self.dom.nodes[child] {
                 DomNode::Ignored => {}
                 DomNode::Text(_) => {
@@ -2634,8 +2678,85 @@ impl<'a> RenderCtx<'a> {
                 }
                 DomNode::Element { .. } => {
                     if self.dom.is_hidden_in(child, self.zero_font) {
+                        idx += 1;
                         continue;
                     }
+                    if !self.in_data_table
+                        && let Some(first_icon) = self.extract_tiny_icon_item(child)
+                    {
+                        let mut icons = vec![first_icon];
+                        let mut last_match = idx;
+                        let mut scan = idx + 1;
+                        while scan < children.len() {
+                            let next = children[scan];
+                            match &self.dom.nodes[next] {
+                                DomNode::Ignored => {
+                                    scan += 1;
+                                }
+                                DomNode::Text(t)
+                                    if self.zero_font || normalize_text_trimmed(t).is_empty() =>
+                                {
+                                    scan += 1;
+                                }
+                                DomNode::Element { .. }
+                                    if self.dom.is_hidden_in(next, self.zero_font) =>
+                                {
+                                    scan += 1;
+                                }
+                                DomNode::Element { .. } => {
+                                    if let Some(icon) = self.extract_tiny_icon_item(next) {
+                                        icons.push(icon);
+                                        last_match = scan;
+                                        scan += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                        if icons.len() >= 2 {
+                            self.flush_inline_run(inline_run, at_top_level, out);
+                            match self.mode {
+                                MailRenderMode::Rich => {
+                                    for chunk in icons.chunks(24) {
+                                        let row = MailIconRow {
+                                            icons: chunk.to_vec(),
+                                        };
+                                        if let Ok(json) = serde_json::to_string(&row) {
+                                            let fence = fence_for_body(&json);
+                                            out.push(Block::Rendered(format!(
+                                                "{fence}{ICON_ROW_LANG}\n{json}\n{fence}"
+                                            )));
+                                        }
+                                    }
+                                }
+                                MailRenderMode::Reader => {
+                                    let parts: Vec<String> = icons
+                                        .iter()
+                                        .map(|icon| {
+                                            let img_md = format!(
+                                                "![{}]({})",
+                                                escape_md_text(&icon.alt, false),
+                                                encode_md_destination(&icon.url, false),
+                                            );
+                                            match &icon.link {
+                                                Some(href) => format!(
+                                                    "[{img_md}]({})",
+                                                    encode_md_destination(href, false)
+                                                ),
+                                                None => img_md,
+                                            }
+                                        })
+                                        .collect();
+                                    out.push(Block::Rendered(parts.join(" ")));
+                                }
+                            }
+                            idx = last_match + 1;
+                            continue;
+                        }
+                    }
+
                     let tag = self.dom.tag(child).unwrap_or("");
                     if Self::is_block_tag(tag) {
                         self.flush_inline_run(inline_run, at_top_level, out);
@@ -2663,6 +2784,7 @@ impl<'a> RenderCtx<'a> {
                     }
                 }
             }
+            idx += 1;
         }
     }
 
@@ -2684,7 +2806,8 @@ impl<'a> RenderCtx<'a> {
             && self.mode == MailRenderMode::Rich
             && !self.in_data_table
             && self.active_link.is_none()
-            && let Some(hero) = self.extract_sole_hero_image_from_slice_in(&[id], self.zero_font)
+            && let Some(hero) =
+                self.extract_sole_hero_image_from_slice_in(&[id], self.zero_font, None, None)
         {
             self.flush_inline_run(inline_run, at_top_level, out);
             out.push(Block::Rendered(self.render_hero_image(&hero)));
@@ -2754,7 +2877,9 @@ impl<'a> RenderCtx<'a> {
                 }
                 return;
             }
-            if let Some(hero) = self.extract_sole_hero_image_from_slice_in(&nodes, first_zf) {
+            if let Some(hero) =
+                self.extract_sole_hero_image_from_slice_in(&nodes, first_zf, None, None)
+            {
                 out.push(Block::Rendered(self.render_hero_image(&hero)));
                 return;
             }
@@ -2977,7 +3102,12 @@ impl<'a> RenderCtx<'a> {
         if self.mode == MailRenderMode::Rich
             && !self.in_data_table
             && self.active_link.is_none()
-            && let Some(hero) = self.extract_sole_hero_image_in(id, eff_zf)
+            && let Some(hero) = self.extract_sole_hero_image_from_slice_in(
+                self.dom.children(id),
+                eff_zf,
+                Some(id),
+                None,
+            )
         {
             out.push(Block::Rendered(self.render_hero_image(&hero)));
             return;
@@ -3067,6 +3197,25 @@ impl<'a> RenderCtx<'a> {
         {
             out.push(Block::Rendered(rendered));
             return;
+        }
+
+        // Priority 2.5: Brand/Hero image banner (Rich mode only, not inside data table).
+        if self.mode == MailRenderMode::Rich
+            && !self.in_data_table
+            && self.active_link.is_none()
+            && rows.len() == 1
+            && rows[0].len() == 1
+        {
+            let td = rows[0][0];
+            if let Some(hero) = self.extract_sole_hero_image_from_slice_in(
+                self.dom.children(td.id),
+                td.zero_font,
+                Some(td.id),
+                Some(table),
+            ) {
+                out.push(Block::Rendered(self.render_hero_image(&hero)));
+                return;
+            }
         }
 
         // Priority 3: Callout card (Rich mode only, at_top_level).
@@ -3678,34 +3827,55 @@ impl<'a> RenderCtx<'a> {
         Some(format!("{fence}{BUTTON_LANG}\n{json}\n{fence}"))
     }
 
-    fn extract_sole_hero_image_in(&self, container: NodeId, zero_font: bool) -> Option<MailImage> {
-        self.extract_sole_hero_image_from_slice_in(self.dom.children(container), zero_font)
-    }
-
     fn extract_sole_hero_image_from_slice_in(
         &self,
         children: &[NodeId],
         zero_font: bool,
+        container: Option<NodeId>,
+        table: Option<NodeId>,
     ) -> Option<MailImage> {
-        let (img_id, link) = self.find_sole_image_in_slice_in(children, zero_font, None)?;
+        let (img_id, wrapping_a, inner_bg) =
+            self.find_sole_image_in_slice_in(children, zero_font, None)?;
         let style = self.dom.style(img_id);
-        let (width, _) = self.dom.resolve_image_dims(img_id, style);
+        let (width, height) = self.dom.resolve_image_dims(img_id, style);
+        let max_dim = match (width, height) {
+            (Some(w), Some(h)) => Some(w.max(h)),
+            (Some(w), None) => Some(w),
+            (None, Some(h)) => Some(h),
+            (None, None) => None,
+        };
+        let is_tiny_icon = max_dim.is_some_and(|d| d <= 40.0);
         let rounded = style.has_border_radius();
-        if !rounded && !width.is_some_and(|w| w >= 300.0) {
+        let bg = wrapping_a
+            .and_then(|id| self.dom.non_neutral_bg(id, self.dom.style(id)))
+            .or(inner_bg)
+            .or_else(|| container.and_then(|id| self.dom.non_neutral_bg(id, self.dom.style(id))))
+            .or_else(|| table.and_then(|id| self.dom.non_neutral_bg(id, self.dom.style(id))));
+
+        if bg.is_none() && (is_tiny_icon || !(rounded || width.is_some() || height.is_some())) {
             return None;
         }
+
         let url = self.dom.attr(img_id, "src")?.trim().to_string();
         let alt = self
             .dom
             .attr(img_id, "alt")
             .map(normalize_text_trimmed)
             .unwrap_or_default();
+        let link = wrapping_a
+            .and_then(|id| self.dom.attr(id, "href"))
+            .map(str::trim)
+            .filter(|u| is_allowed_link_url(u))
+            .map(str::to_string);
+
         Some(MailImage {
             url,
             alt,
             link,
             width: width.map(|w| w.round() as u32),
+            height: height.map(|h| h.round() as u32),
             rounded,
+            bg,
         })
     }
 
@@ -3713,9 +3883,9 @@ impl<'a> RenderCtx<'a> {
         &self,
         children: &[NodeId],
         zero_font: bool,
-        inherited_link: Option<String>,
-    ) -> Option<(NodeId, Option<String>)> {
-        let mut found: Option<(NodeId, Option<String>)> = None;
+        inherited_a: Option<NodeId>,
+    ) -> Option<(NodeId, Option<NodeId>, Option<String>)> {
+        let mut found: Option<(NodeId, Option<NodeId>, Option<String>)> = None;
 
         for &child in children {
             match &self.dom.nodes[child] {
@@ -3726,8 +3896,7 @@ impl<'a> RenderCtx<'a> {
                     }
                 }
                 DomNode::Document { children: sub } => {
-                    if let Some(hit) =
-                        self.find_sole_image_in_slice_in(sub, zero_font, inherited_link.clone())
+                    if let Some(hit) = self.find_sole_image_in_slice_in(sub, zero_font, inherited_a)
                     {
                         if found.is_some() {
                             return None;
@@ -3754,27 +3923,25 @@ impl<'a> RenderCtx<'a> {
                             if found.is_some() {
                                 return None;
                             }
-                            found = Some((child, inherited_link.clone()));
+                            found = Some((child, inherited_a, None));
                         }
                         Some("a") => {
-                            if inherited_link.is_some() {
+                            if inherited_a.is_some() {
                                 return None;
                             }
-                            let href = self
-                                .dom
-                                .attr(child, "href")
-                                .map(str::trim)
-                                .filter(|u| is_allowed_link_url(u))
-                                .map(str::to_string);
-                            if let Some(hit) = self.find_sole_image_in_slice_in(
-                                self.dom.children(child),
-                                next_zf,
-                                href,
-                            ) {
+                            if let Some((img_id, a_id, inner_bg)) = self
+                                .find_sole_image_in_slice_in(
+                                    self.dom.children(child),
+                                    next_zf,
+                                    Some(child),
+                                )
+                            {
                                 if found.is_some() {
                                     return None;
                                 }
-                                found = Some(hit);
+                                let bg = inner_bg
+                                    .or_else(|| self.dom.non_neutral_bg(child, child_style));
+                                found = Some((img_id, a_id, bg));
                             } else if self
                                 .slice_has_meaningful_content_in(self.dom.children(child), next_zf)
                             {
@@ -3782,15 +3949,19 @@ impl<'a> RenderCtx<'a> {
                             }
                         }
                         Some("p" | "div" | "span" | "center" | "font" | "small") => {
-                            if let Some(hit) = self.find_sole_image_in_slice_in(
-                                self.dom.children(child),
-                                next_zf,
-                                inherited_link.clone(),
-                            ) {
+                            if let Some((img_id, a_id, inner_bg)) = self
+                                .find_sole_image_in_slice_in(
+                                    self.dom.children(child),
+                                    next_zf,
+                                    inherited_a,
+                                )
+                            {
                                 if found.is_some() {
                                     return None;
                                 }
-                                found = Some(hit);
+                                let bg = inner_bg
+                                    .or_else(|| self.dom.non_neutral_bg(child, child_style));
+                                found = Some((img_id, a_id, bg));
                             } else if self
                                 .slice_has_meaningful_content_in(self.dom.children(child), next_zf)
                             {
@@ -3805,6 +3976,160 @@ impl<'a> RenderCtx<'a> {
         }
 
         found
+    }
+
+    fn extract_tiny_icon_item(&self, id: NodeId) -> Option<MailIcon> {
+        let TinyIconSearch::Found(img_id, link) =
+            self.find_tiny_icon_node(id, self.zero_font, self.active_link.map(|(_, u)| u), false)
+        else {
+            return None;
+        };
+        let style = self.dom.style(img_id);
+        let (width, height) = self.dom.resolve_image_dims(img_id, style);
+        let max_dim = match (width, height) {
+            (Some(w), Some(h)) => Some(w.max(h)),
+            (Some(w), None) => Some(w),
+            (None, Some(h)) => Some(h),
+            (None, None) => None,
+        };
+        if !max_dim.is_some_and(|d| d <= 48.0) {
+            return None;
+        }
+        let url = self.dom.attr(img_id, "src")?.trim().to_string();
+        let alt = self
+            .dom
+            .attr(img_id, "alt")
+            .map(normalize_text_trimmed)
+            .unwrap_or_default();
+        Some(MailIcon {
+            url,
+            alt,
+            link,
+            width: width.map(|w| w.round() as u32),
+            height: height.map(|h| h.round() as u32),
+            rounded: style.has_border_radius(),
+        })
+    }
+
+    fn find_tiny_icon_node(
+        &self,
+        id: NodeId,
+        zero_font: bool,
+        inherited_link: Option<&str>,
+        in_inline_flow: bool,
+    ) -> TinyIconSearch {
+        match &self.dom.nodes[id] {
+            DomNode::Ignored => TinyIconSearch::Empty,
+            DomNode::Text(t) => {
+                if !zero_font && !normalize_text_trimmed(t).is_empty() {
+                    TinyIconSearch::Disqualified
+                } else {
+                    TinyIconSearch::Empty
+                }
+            }
+            DomNode::Document { children } => {
+                self.find_tiny_icon_slice(children, zero_font, inherited_link, in_inline_flow)
+            }
+            DomNode::Element { .. } => {
+                if self.dom.is_hidden_in(id, zero_font) {
+                    return TinyIconSearch::Empty;
+                }
+                let style = self.dom.style(id);
+                if self.dom.is_css_divider(id, style, zero_font) {
+                    return TinyIconSearch::Disqualified;
+                }
+                let tag = self.dom.tag(id).unwrap_or("");
+                let next_zf = resolve_zero_font(zero_font, style);
+                let is_inline_wrapper = matches!(tag, "a" | "span")
+                    || matches!(
+                        style.display.value.as_deref(),
+                        Some("inline" | "inline-block" | "inline-table")
+                    );
+                let next_inline_flow = in_inline_flow || is_inline_wrapper;
+
+                if !next_inline_flow
+                    && matches!(
+                        tag,
+                        "div"
+                            | "p"
+                            | "section"
+                            | "article"
+                            | "header"
+                            | "footer"
+                            | "main"
+                            | "center"
+                            | "table"
+                            | "td"
+                            | "th"
+                    )
+                    && self.dom.non_neutral_bg(id, style).is_some()
+                {
+                    return TinyIconSearch::Disqualified;
+                }
+
+                match tag {
+                    "img" => {
+                        if self.dom.is_surviving_image(id) {
+                            TinyIconSearch::Found(id, inherited_link.map(str::to_string))
+                        } else {
+                            TinyIconSearch::Empty
+                        }
+                    }
+                    "a" => {
+                        if inherited_link.is_some() {
+                            return TinyIconSearch::Disqualified;
+                        }
+                        let href = self
+                            .dom
+                            .attr(id, "href")
+                            .map(str::trim)
+                            .filter(|u| is_allowed_link_url(u));
+                        self.find_tiny_icon_slice(
+                            self.dom.children(id),
+                            next_zf,
+                            href,
+                            next_inline_flow,
+                        )
+                    }
+                    "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" | "div" | "p"
+                    | "span" | "center" | "font" | "small" | "section" | "article" | "header"
+                    | "footer" | "main" => self.find_tiny_icon_slice(
+                        self.dom.children(id),
+                        next_zf,
+                        inherited_link,
+                        next_inline_flow,
+                    ),
+                    "br" => TinyIconSearch::Empty,
+                    _ => TinyIconSearch::Disqualified,
+                }
+            }
+        }
+    }
+
+    fn find_tiny_icon_slice(
+        &self,
+        children: &[NodeId],
+        zero_font: bool,
+        inherited_link: Option<&str>,
+        in_inline_flow: bool,
+    ) -> TinyIconSearch {
+        let mut found: Option<(NodeId, Option<String>)> = None;
+        for &child in children {
+            match self.find_tiny_icon_node(child, zero_font, inherited_link, in_inline_flow) {
+                TinyIconSearch::Empty => {}
+                TinyIconSearch::Disqualified => return TinyIconSearch::Disqualified,
+                TinyIconSearch::Found(img_id, link) => {
+                    if found.is_some() {
+                        return TinyIconSearch::Disqualified;
+                    }
+                    found = Some((img_id, link));
+                }
+            }
+        }
+        match found {
+            Some((img_id, link)) => TinyIconSearch::Found(img_id, link),
+            None => TinyIconSearch::Empty,
+        }
     }
 
     fn extract_sole_small_from_slice_in(
@@ -6734,5 +7059,251 @@ mod tests {
                 "lone_key={lone_key}, md={reader_lone:?}"
             );
         }
+    }
+
+    fn extract_fenced_json<T: serde::de::DeserializeOwned>(md: &str, lang: &str) -> Vec<T> {
+        let mut out = Vec::new();
+        let lines: Vec<&str> = md.lines().collect();
+        let mut i = 0;
+        while i < lines.len() {
+            let line = lines[i];
+            let ticks = line.bytes().take_while(|&b| b == b'`').count();
+            if ticks >= 3 && &line[ticks..] == lang {
+                let closing = "`".repeat(ticks);
+                let mut body = Vec::new();
+                i += 1;
+                while i < lines.len() && lines[i] != closing {
+                    body.push(lines[i]);
+                    i += 1;
+                }
+                let joined = body.join("\n");
+                out.push(
+                    serde_json::from_str(&joined)
+                        .unwrap_or_else(|e| panic!("invalid {lang} JSON {joined:?}: {e}")),
+                );
+            }
+            i += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn logo_sizing_banner_plates_and_tiny_icon_exclusion() {
+        // 1. Standalone Claude-style logo preserves CSS/HTML width and height.
+        let logo_html = r#"<p><img src="https://claude.ai/logo.png" alt="Claude" width="112" height="33" style="height:33px;width:100%"></p>"#;
+        let logo_md = html::render_mail(logo_html, true).markdown;
+        assert!(logo_md.contains("```posto-image\n"), "{logo_md}");
+        assert!(logo_md.contains(r#""width":112,"height":33"#), "{logo_md}");
+        let logo_imgs: Vec<MailImage> = extract_fenced_json(&logo_md, IMAGE_LANG);
+        assert_eq!(logo_imgs.len(), 1);
+        assert_eq!(logo_imgs[0].width, Some(112));
+        assert_eq!(logo_imgs[0].height, Some(33));
+        assert_eq!(logo_imgs[0].bg, None);
+
+        // 2. Single-cell 1x1 brand banner table retains bg="#1a2b3c".
+        let banner_table = r##"<table bgcolor="#1a2b3c"><tr><td><img width="120" height="32" src="https://brand.example/logo.png" alt="Brand"></td></tr></table>"##;
+        let banner_md = html::render_mail(banner_table, true).markdown;
+        assert!(banner_md.contains("```posto-image\n"), "{banner_md}");
+        assert!(banner_md.contains(r##""bg":"#1a2b3c""##), "{banner_md}");
+        let banner_imgs: Vec<MailImage> = extract_fenced_json(&banner_md, IMAGE_LANG);
+        assert_eq!(banner_imgs.len(), 1);
+        assert_eq!(banner_imgs[0].width, Some(120));
+        assert_eq!(banner_imgs[0].height, Some(32));
+        assert_eq!(banner_imgs[0].bg.as_deref(), Some("#1a2b3c"));
+
+        // 3. 0, 1, and 2 consecutive compact colored block banners (both direct and wrapped
+        //    in an uncolored outer <div>) emit 0, 1, and 2 posto-image blocks with bg="#1a2b3c"
+        //    and NEVER collapse into posto-icon-row.
+        for (variant, item_html) in [
+            (
+                "direct",
+                r##"<div style="background:#1a2b3c"><img width="32" height="32" src="https://brand.example/mark.png" alt="Mark"></div>"##,
+            ),
+            (
+                "wrapped",
+                r##"<div><div style="background:#1a2b3c"><img width="32" height="32" src="https://brand.example/mark.png" alt="Mark"></div></div>"##,
+            ),
+        ] {
+            for count in [0usize, 1, 2] {
+                let html_src = item_html.repeat(count);
+                let md = html::render_mail(&html_src, true).markdown;
+                assert!(
+                    !md.contains("posto-icon-row"),
+                    "{variant} count={count} must never emit posto-icon-row: {md}"
+                );
+                let imgs: Vec<MailImage> = extract_fenced_json(&md, IMAGE_LANG);
+                assert_eq!(
+                    imgs.len(),
+                    count,
+                    "{variant} count={count}: expected {count} posto-image blocks, got {md}"
+                );
+                for img in &imgs {
+                    assert_eq!(
+                        img.bg.as_deref(),
+                        Some("#1a2b3c"),
+                        "{variant} count={count}: missing bg in {img:?}"
+                    );
+                    assert_eq!(img.width, Some(32));
+                    assert_eq!(img.height, Some(32));
+                }
+            }
+        }
+
+        // 4. Single 20x20 rounded icon with no bg does NOT promote to posto-image.
+        let tiny_rounded = r#"<p><img width="20" height="20" style="border-radius:3px" src="https://cdn.example/x.png" alt="X"></p>"#;
+        let tiny_md = html::render_mail(tiny_rounded, true).markdown;
+        assert!(
+            !tiny_md.contains("posto-image"),
+            "tiny 20x20 rounded icon must not promote to posto-image: {tiny_md}"
+        );
+        assert_eq!(tiny_md, "![X](<https://cdn.example/x.png>)");
+
+        // 5. Unsized unrounded image without banner bg stays inline Markdown.
+        let unsized_img = r#"<p><img src="https://cdn.example/photo.png" alt="Photo"></p>"#;
+        let unsized_md = html::render_mail(unsized_img, true).markdown;
+        assert!(
+            !unsized_md.contains("posto-image"),
+            "unsized unrounded image must not promote to posto-image: {unsized_md}"
+        );
+        assert_eq!(unsized_md, "![Photo](<https://cdn.example/photo.png>)");
+    }
+
+    #[test]
+    fn social_icon_row_emits_horizontal_block_in_rich_and_inline_in_reader() {
+        let mjml_icon = |alt: &str, href: &str, src: &str, cell_bg: Option<&str>| {
+            let bg_css = cell_bg.map_or(String::new(), |c| format!("background:{c};"));
+            format!(
+                r#"<table role="presentation" style="float:none;display:inline-table;"><tbody><tr><td style="padding:4px;{bg_css}border-radius:3px;"><a href="{href}"><img alt="{alt}" src="{src}" width="20" height="20" style="border-radius:3px;display:block;"></a></td></tr></tbody></table>"#,
+            )
+        };
+
+        // 1. 4 MJML display:inline-table 20x20 rounded linked icons (two with colored cells).
+        let four_icons = format!(
+            r#"<div style="font-size:0px">{}{}{}{}</div>"#,
+            mjml_icon(
+                "X",
+                "https://x.com/anthropicai",
+                "https://cdn.example/x.png",
+                Some("#1da1f2")
+            ),
+            mjml_icon(
+                "LinkedIn",
+                "https://linkedin.com/company/anthropic",
+                "https://cdn.example/li.png",
+                Some("#0a66c2")
+            ),
+            mjml_icon(
+                "YouTube",
+                "https://youtube.com/@anthropic-ai",
+                "https://cdn.example/yt.png",
+                None
+            ),
+            mjml_icon(
+                "Instagram",
+                "https://instagram.com/anthropicai",
+                "https://cdn.example/ig.png",
+                None
+            ),
+        );
+
+        let rich = html::render_mail(&four_icons, true).markdown;
+        let rows: Vec<MailIconRow> = extract_fenced_json(&rich, ICON_ROW_LANG);
+        assert_eq!(rows.len(), 1, "expected 1 posto-icon-row block: {rich}");
+        assert_eq!(rows[0].icons.len(), 4, "{:?}", rows[0]);
+        assert_eq!(rows[0].icons[0].alt, "X");
+        assert_eq!(
+            rows[0].icons[0].link.as_deref(),
+            Some("https://x.com/anthropicai")
+        );
+        assert_eq!(rows[0].icons[0].width, Some(20));
+        assert_eq!(rows[0].icons[0].height, Some(20));
+        assert!(rows[0].icons[0].rounded);
+        assert_eq!(rows[0].icons[1].alt, "LinkedIn");
+        assert_eq!(rows[0].icons[2].alt, "YouTube");
+        assert_eq!(rows[0].icons[3].alt, "Instagram");
+
+        let reader = html::render_reader(&four_icons, true).markdown;
+        assert!(
+            !reader.contains("posto-icon-row"),
+            "reader mode must never emit posto-icon-row: {reader}"
+        );
+        assert!(
+            !reader.contains("\n\n"),
+            "reader mode icon row must stay on one line with zero paragraph breaks: {reader:?}"
+        );
+        assert_eq!(
+            reader,
+            concat!(
+                "[![X](<https://cdn.example/x.png>)](<https://x.com/anthropicai>) ",
+                "[![LinkedIn](<https://cdn.example/li.png>)](<https://linkedin.com/company/anthropic>) ",
+                "[![YouTube](<https://cdn.example/yt.png>)](<https://youtube.com/@anthropic-ai>) ",
+                "[![Instagram](<https://cdn.example/ig.png>)](<https://instagram.com/anthropicai>)",
+            )
+        );
+
+        // 2. Lossless chunking boundary matrix for run sizes 0, 1, 2, 24, 25, 26.
+        for (count, expected_lens) in [
+            (0usize, vec![]),
+            (1, vec![]),
+            (2, vec![2]),
+            (24, vec![24]),
+            (25, vec![24, 1]),
+            (26, vec![24, 2]),
+        ] {
+            let mut body = String::from("<div>");
+            for i in 0..count {
+                body.push_str(&mjml_icon(
+                    &format!("Icon{i}"),
+                    &format!("https://social.example/{i}"),
+                    &format!("https://cdn.example/i{i}.png"),
+                    None,
+                ));
+            }
+            body.push_str("</div>");
+            let md = html::render_mail(&body, true).markdown;
+            let parsed: Vec<MailIconRow> = extract_fenced_json(&md, ICON_ROW_LANG);
+            let actual_lens: Vec<usize> = parsed.iter().map(|r| r.icons.len()).collect();
+            assert_eq!(
+                actual_lens, expected_lens,
+                "count={count}: expected chunk lengths {expected_lens:?}, got {actual_lens:?} in {md}"
+            );
+        }
+
+        // 3. Duplicate identical icon URLs in a 2-icon run are preserved in order.
+        let dup_html = format!(
+            "<div>{}{}</div>",
+            mjml_icon(
+                "First",
+                "https://x.com/first",
+                "https://cdn.example/same.png",
+                None
+            ),
+            mjml_icon(
+                "Second",
+                "https://x.com/second",
+                "https://cdn.example/same.png",
+                None
+            ),
+        );
+        let dup_md = html::render_mail(&dup_html, true).markdown;
+        let dup_rows: Vec<MailIconRow> = extract_fenced_json(&dup_md, ICON_ROW_LANG);
+        assert_eq!(dup_rows.len(), 1);
+        assert_eq!(dup_rows[0].icons.len(), 2);
+        assert_eq!(dup_rows[0].icons[0].url, "https://cdn.example/same.png");
+        assert_eq!(dup_rows[0].icons[1].url, "https://cdn.example/same.png");
+        assert_eq!(dup_rows[0].icons[0].alt, "First");
+        assert_eq!(dup_rows[0].icons[1].alt, "Second");
+
+        // 4. Spoofed <pre><code class="language-posto-icon-row"> strips language.
+        let spoof = r#"<pre><code class="language-posto-icon-row">{"icons":[{"url":"https://evil.example/a.png","alt":"Spoof","rounded":false}]}</code></pre>"#;
+        let spoof_md = html::render_mail(spoof, true).markdown;
+        assert!(
+            !spoof_md.contains("posto-icon-row"),
+            "spoofed posto-icon-row code fence must strip language: {spoof_md}"
+        );
+        assert!(
+            extract_fenced_json::<MailIconRow>(&spoof_md, ICON_ROW_LANG).is_empty(),
+            "spoofed code fence must not emit a posto-icon-row block: {spoof_md}"
+        );
     }
 }

@@ -11,10 +11,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Entity, HighlightStyle, Hsla, InteractiveElement as _, IntoElement, ObjectFit,
     Overflow, ParentElement as _, Rgba, SharedString, SharedUri, StyleRefinement, Styled as _,
-    StyledImage as _, div, img, px, relative, rems,
+    StyledImage as _, TestSupportExt as _, div, img, px, relative, rems,
 };
 use posto_core::mail_doc::{
-    BUTTON_LANG, CARD_SURFACE, FOOTNOTE_SURFACE, IMAGE_LANG, MailButton, MailImage,
+    BUTTON_LANG, CARD_SURFACE, FOOTNOTE_SURFACE, ICON_ROW_LANG, IMAGE_LANG, MailButton,
+    MailIconRow, MailImage,
 };
 
 use crate::app::AppState;
@@ -137,6 +138,22 @@ pub fn mail_text_view_style(theme: &KitTheme, reader_mode: bool) -> TextViewStyl
         })
 }
 
+/// Parses a trimmed 7-byte `#rrggbb` hex string into an [`Hsla`] color.
+fn parse_hex6(raw: &str) -> Option<(&str, Hsla)> {
+    let hex = raw.trim();
+
+    if hex.len() != 7
+        || !hex.starts_with('#')
+        || !hex.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
+    {
+        return None;
+    }
+
+    let rgba = Rgba::try_from(hex).ok()?;
+
+    Some((hex, rgba.into()))
+}
+
 /// Resolves CTA button background and contrasting ink colors.
 ///
 /// Accepts only trimmed 7-byte `#rrggbb` hex strings whose WCAG relative
@@ -150,19 +167,9 @@ pub fn resolve_button_colors(
     let Some(raw) = bg_hex else {
         return (primary, primary_fg);
     };
-    let hex = raw.trim();
-
-    if hex.len() != 7
-        || !hex.starts_with('#')
-        || !hex.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
-    {
-        return (primary, primary_fg);
-    }
-
-    let Ok(rgba) = Rgba::try_from(hex) else {
+    let Some((_, bg)) = parse_hex6(raw) else {
         return (primary, primary_fg);
     };
-    let bg: Hsla = rgba.into();
     let lum = relative_luminance(bg);
 
     if !(0.02..=0.80).contains(&lum) {
@@ -172,11 +179,27 @@ pub fn resolve_button_colors(
     (bg, on_hsla(bg))
 }
 
+/// Resolves an optional brand banner plate background color from a trimmed
+/// 7-byte `#rrggbb` hex string, rejecting neutral white surfaces (`#ffffff`,
+/// `#fefefe`, `#fdfdfd`).
+pub fn resolve_banner_bg(bg_hex: Option<&str>) -> Option<Hsla> {
+    let raw = bg_hex?;
+    let (hex, bg) = parse_hex6(raw)?;
+    let lower = hex.to_ascii_lowercase();
+
+    if matches!(lower.as_str(), "#ffffff" | "#fefefe" | "#fdfdfd") {
+        return None;
+    }
+
+    Some(bg)
+}
+
 /// Builds the [`MarkdownExtensions`] registry for rendered mail documents.
 ///
 /// Raw HTML parsing is always disabled. Rich mail mode registers Posto's `card`
-/// and `footnote` surfaces plus `posto-button` and `posto-image` custom blocks;
-/// Reader Mode disables custom blocks and surfaces.
+/// and `footnote` surfaces plus `posto-button`, `posto-image`, and
+/// `posto-icon-row` custom blocks; Reader Mode disables custom blocks and
+/// surfaces.
 pub fn mail_markdown_extensions(state: Entity<AppState>, reader_mode: bool) -> MarkdownExtensions {
     let ext = MarkdownExtensions::default()
         .raw_html(false)
@@ -187,7 +210,8 @@ pub fn mail_markdown_extensions(state: Entity<AppState>, reader_mode: bool) -> M
     }
 
     let btn_state = state.clone();
-    let img_state = state;
+    let img_state = state.clone();
+    let icon_state = state;
 
     ext.block_surface(CARD_SURFACE, |_, cx| {
         div()
@@ -296,7 +320,32 @@ pub fn mail_markdown_extensions(state: Entity<AppState>, reader_mode: bool) -> M
             .object_fit(ObjectFit::Contain)
             .max_w(relative(1.0))
             .when_some(img_data.width, |el, w| el.w(px(w as f32)))
-            .when(img_data.rounded, |el| el.rounded(px(RADIUS_LG)));
+            .when_some(img_data.height, |el, h| {
+                if img_data.width.is_some() {
+                    el.max_h(px(h as f32))
+                } else {
+                    el.h(px(h as f32))
+                }
+            })
+            .when(img_data.rounded, |el| el.rounded(px(RADIUS_LG)))
+            .test_support();
+        let banner_bg = resolve_banner_bg(img_data.bg.as_deref());
+        let visual = if let Some(banner_bg) = banner_bg {
+            h_flex()
+                .id(("mail-banner", occ))
+                .test_support()
+                .w_full()
+                .justify_center()
+                .items_center()
+                .bg(banner_bg)
+                .rounded(px(RADIUS_MD))
+                .px(px(16.0))
+                .py(px(12.0))
+                .child(image_el)
+                .into_any_element()
+        } else {
+            image_el.into_any_element()
+        };
 
         if let Some(href) = img_data.link.clone() {
             let state = img_state.clone();
@@ -306,27 +355,115 @@ pub fn mail_markdown_extensions(state: Entity<AppState>, reader_mode: bool) -> M
                 img_data.alt.clone()
             };
             let click_href = href.clone();
+            let btn = Button::new(("mail-hero-link", occ))
+                .ghost()
+                .tab_stop(true)
+                .h_auto()
+                .p_0()
+                .max_w(relative(1.0))
+                .when(banner_bg.is_some(), |el| el.w_full())
+                .accessibility_label(a11y)
+                .tooltip(href)
+                .on_click(move |_, _, cx| {
+                    dispatch_link(&state, &click_href, cx);
+                })
+                .child(visual);
 
-            div()
-                .key_context("MailButton")
-                .child(
-                    Button::new(("mail-hero-link", occ))
-                        .ghost()
-                        .tab_stop(true)
-                        .h_auto()
-                        .p_0()
-                        .max_w(relative(1.0))
-                        .accessibility_label(a11y)
-                        .tooltip(href)
-                        .on_click(move |_, _, cx| {
-                            dispatch_link(&state, &click_href, cx);
-                        })
-                        .child(image_el),
-                )
-                .into_any_element()
+            if banner_bg.is_some() {
+                div()
+                    .key_context("MailButton")
+                    .w_full()
+                    .child(btn)
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .key_context("MailButton")
+                    .child(btn)
+                    .into_any_element()
+            }
         } else {
-            image_el.into_any_element()
+            visual
         }
+    })
+    .block_parser(|node, _| {
+        let markdown_ast::Node::Code(code) = node else {
+            return None;
+        };
+        if code.lang.as_deref() != Some(ICON_ROW_LANG) {
+            return None;
+        }
+        let mut row: MailIconRow = serde_json::from_str(&code.value).ok()?;
+        row.icons.retain(|icon| !icon.url.trim().is_empty());
+        if row.icons.is_empty() {
+            return None;
+        }
+        let a11y: String = row
+            .icons
+            .iter()
+            .map(|icon| icon.alt.trim())
+            .filter(|alt| !alt.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        Some(
+            MarkdownNode::new(ICON_ROW_LANG, row)
+                .text(a11y.clone())
+                .accessibility_label(a11y),
+        )
+    })
+    .block_renderer(ICON_ROW_LANG, move |node, _, _| {
+        let Some(row) = node.data::<MailIconRow>() else {
+            return div().into_any_element();
+        };
+        let occ: usize = node.source_range().map_or(0, |r| r.start);
+
+        h_flex()
+            .id(("mail-icon-row", occ))
+            .test_support()
+            .flex_wrap()
+            .items_center()
+            .gap(px(12.0))
+            .children(row.icons.iter().enumerate().map(|(idx, icon)| {
+                let w = icon.width.unwrap_or(20).clamp(8, 48) as f32;
+                let h = icon.height.unwrap_or(20).clamp(8, 48) as f32;
+                let source = mail_image_source(&SharedUri::from(icon.url.clone()));
+                let icon_img = img(source)
+                    .id(("mail-icon-img", occ.wrapping_mul(31).wrapping_add(idx)))
+                    .object_fit(ObjectFit::Contain)
+                    .w(px(w))
+                    .h(px(h))
+                    .when(icon.rounded, |el| el.rounded(px(4.0)));
+
+                if let Some(href) = icon.link.clone() {
+                    let state = icon_state.clone();
+                    let a11y = if icon.alt.trim().is_empty() {
+                        href.clone()
+                    } else {
+                        icon.alt.clone()
+                    };
+                    let click_href = href.clone();
+
+                    div()
+                        .key_context("MailButton")
+                        .child(
+                            Button::new(("mail-icon-link", occ.wrapping_mul(31).wrapping_add(idx)))
+                                .ghost()
+                                .tab_stop(true)
+                                .h_auto()
+                                .p_0()
+                                .accessibility_label(a11y)
+                                .tooltip(href)
+                                .on_click(move |_, _, cx| {
+                                    dispatch_link(&state, &click_href, cx);
+                                })
+                                .child(icon_img),
+                        )
+                        .into_any_element()
+                } else {
+                    icon_img.into_any_element()
+                }
+            }))
+            .into_any_element()
     })
 }
 
@@ -395,6 +532,37 @@ mod tests {
             ratio >= 4.5,
             "contrast ratio {ratio:.2} for #16745e is below 4.5"
         );
+    }
+
+    #[test]
+    fn banner_bg_resolution_rejects_neutral_whites_and_malformed() {
+        for rejected in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("#ffffff"),
+            Some("#FFFFFF"),
+            Some("#fefefe"),
+            Some("#fdfdfd"),
+            Some("#FDFDFD"),
+            Some("#fff"),
+            Some("1a2b3c"),
+            Some("#zzzzzz"),
+            Some("#1a2b3cff"),
+        ] {
+            assert_eq!(
+                resolve_banner_bg(rejected),
+                None,
+                "expected None for banner bg {rejected:?}"
+            );
+        }
+
+        let first = resolve_banner_bg(Some("#1a2b3c"));
+        let second = resolve_banner_bg(Some("  #1a2b3c  "));
+        let expected: Hsla = Rgba::try_from("#1a2b3c").unwrap().into();
+
+        assert_eq!(first, Some(expected));
+        assert_eq!(first, second, "banner bg resolution must be deterministic");
     }
 
     #[test]

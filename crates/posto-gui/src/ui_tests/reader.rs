@@ -26,7 +26,7 @@ use gpui_kit::{
     TestAppContext, Window, WindowBounds, WindowOptions, div, point, px, size,
 };
 use posto_core::config::Config;
-use posto_core::mail_doc::MailImage;
+use posto_core::mail_doc::{MailIcon, MailIconRow, MailImage};
 use posto_core::shortcuts::{Action, Keymap};
 use posto_core::store::{Address, Classified, EmailBody, EmailSummary, Mailbox, MsgRef};
 use wiremock::matchers::{method, path};
@@ -2412,7 +2412,9 @@ fn mail_text_view_authoritative_image_resolver_blocks_svg_and_files(cx: &mut Tes
         alt: "hero svg".into(),
         link: None,
         width: Some(200),
+        height: None,
         rounded: false,
+        bg: None,
     })
     .unwrap();
     let img_file_json = serde_json::to_string(&MailImage {
@@ -2420,7 +2422,9 @@ fn mail_text_view_authoritative_image_resolver_blocks_svg_and_files(cx: &mut Tes
         alt: "hero file".into(),
         link: None,
         width: Some(200),
+        height: None,
         rounded: false,
+        bg: None,
     })
     .unwrap();
     let img_file_host_json = serde_json::to_string(&MailImage {
@@ -2428,11 +2432,42 @@ fn mail_text_view_authoritative_image_resolver_blocks_svg_and_files(cx: &mut Tes
         alt: "hero file localhost".into(),
         link: None,
         width: Some(200),
+        height: None,
         rounded: false,
+        bg: None,
+    })
+    .unwrap();
+    let icon_row_json = serde_json::to_string(&MailIconRow {
+        icons: vec![
+            MailIcon {
+                url: svg_data_url.clone(),
+                alt: "icon svg".into(),
+                link: None,
+                width: Some(20),
+                height: Some(20),
+                rounded: false,
+            },
+            MailIcon {
+                url: file_url.clone(),
+                alt: "icon file".into(),
+                link: None,
+                width: Some(20),
+                height: Some(20),
+                rounded: false,
+            },
+            MailIcon {
+                url: format!("file://localhost{sentinel_str}"),
+                alt: "icon file localhost".into(),
+                link: None,
+                width: Some(20),
+                height: Some(20),
+                rounded: false,
+            },
+        ],
     })
     .unwrap();
     let raw_markdown: SharedString = format!(
-        "![svg](<{svg_data_url}>)\n\n![file](<{file_url}>)\n\n```posto-image\n{img_svg_json}\n```\n\n```posto-image\n{img_file_json}\n```\n\n```posto-image\n{img_file_host_json}\n```\n"
+        "![svg](<{svg_data_url}>)\n\n![file](<{file_url}>)\n\n```posto-image\n{img_svg_json}\n```\n\n```posto-image\n{img_file_json}\n```\n\n```posto-image\n{img_file_host_json}\n```\n\n```posto-icon-row\n{icon_row_json}\n```\n"
     )
     .into();
 
@@ -2907,5 +2942,313 @@ fn render_cache_lru_hits_on_back_navigation_and_evicts_at_64(cx: &mut TestAppCon
                 allow_remote: false,
             })
             .is_some()
+    );
+}
+
+/// Encodes a deterministic valid 8-bit grayscale PNG of size `width × height`
+/// using stored zlib blocks so UI tests can verify real decoded raster dimensions.
+fn solid_png(width: u32, height: u32) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xffff_ffff;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ 0xedb8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    }
+
+    fn push_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(chunk_type);
+        out.extend_from_slice(data);
+        let mut crc_input = Vec::with_capacity(4 + data.len());
+        crc_input.extend_from_slice(chunk_type);
+        crc_input.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+    }
+
+    let mut raw = Vec::with_capacity((height as usize) * (width as usize + 1));
+    for _ in 0..height {
+        raw.push(0); // filter type 0 (None)
+        raw.resize(raw.len() + width as usize, 0x80);
+    }
+
+    let mut zlib = Vec::with_capacity(raw.len() + 32);
+    zlib.extend_from_slice(&[0x78, 0x01]);
+    let mut offset = 0;
+    while offset < raw.len() {
+        let end = (offset + 65_535).min(raw.len());
+        let block = &raw[offset..end];
+        let bfinal = u8::from(end == raw.len());
+        let len = block.len() as u16;
+        let nlen = !len;
+        zlib.push(bfinal);
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&nlen.to_le_bytes());
+        zlib.extend_from_slice(block);
+        offset = end;
+    }
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for &byte in &raw {
+        s1 = (s1 + u32::from(byte)) % 65_521;
+        s2 = (s2 + s1) % 65_521;
+    }
+    zlib.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 0, 0, 0, 0]);
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    push_chunk(&mut png, b"IHDR", &ihdr);
+    push_chunk(&mut png, b"IDAT", &zlib);
+    push_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+#[gpui_kit::test]
+fn mjml_email_renders_logo_heading_card_cta_banner_and_horizontal_icon_row(
+    cx: &mut TestAppContext,
+) {
+    let (window, state, order) = seeded(Config::default(), cx);
+
+    let png_200 = solid_png(200, 200);
+    let png_b64 = base64::engine::general_purpose::STANDARD.encode(&png_200);
+    let png_uri = format!("data:image/png;base64,{png_b64}");
+
+    let mjml_icon = |alt: &str, href: &str, bg: Option<&str>| {
+        let bg_css = bg.map_or(String::new(), |c| format!("background:{c};"));
+        format!(
+            r#"<table role="presentation" style="float:none;display:inline-table;"><tbody><tr><td style="padding:4px;{bg_css}border-radius:3px;"><a href="{href}"><img alt="{alt}" src="{png_uri}" width="20" height="20" style="border-radius:3px;display:block;"></a></td></tr></tbody></table>"#,
+        )
+    };
+
+    let mjml_html = format!(
+        r##"
+        <div style="display:none;max-height:0;overflow:hidden;">Hidden Sign-in Preheader</div>
+        <table role="presentation" width="100%">
+          <tr>
+            <td style="font-size:0px;padding:12px 0;">
+              <div class="mj-column-per-100" style="font-size:0px;display:inline-block;width:100%;">
+                <table role="presentation" width="100%">
+                  <tr><td style="font-size:0px;padding:4px 16px;">
+                    <a href="https://claude.ai"><img alt="Claude Logo" width="112" height="33" src="{png_uri}"></a>
+                  </td></tr>
+                  <tr><td style="font-size:0px;padding:4px 16px;">
+                    <img alt="Compact Badge" height="60" src="{png_uri}">
+                  </td></tr>
+                  <tr><td style="font-size:0px;padding:4px 16px;">
+                    <div style="font-size:28px;font-weight:bold;line-height:36px;">Sign in to Claude</div>
+                  </td></tr>
+                  <tr><td style="font-size:0px;padding:4px 16px;">
+                    <div style="font-size:15px;line-height:22px;">We received a sign-in request from your device.</div>
+                  </td></tr>
+                  <tr><td style="font-size:0px;padding:4px 16px;">
+                    <table role="presentation" style="border:1px solid #e5e4df;border-radius:12px;width:100%">
+                      <tr><td style="font-size:14px;padding:6px">Computer</td><td style="font-size:14px;padding:6px">joshua-desktop</td></tr>
+                      <tr><td style="font-size:14px;padding:6px;border-top:1px solid #e5e4df">Location</td><td style="font-size:14px;padding:6px;border-top:1px solid #e5e4df">Lebanon, TN</td></tr>
+                    </table>
+                  </td></tr>
+                  <tr><td style="font-size:0px;padding:6px 16px;">
+                    <table role="presentation"><tr><td bgcolor="#141413" style="background:#141413;border-radius:8px;padding:10px 20px"><a href="https://claude.ai/login" style="display:inline-block;background:#141413;color:#ffffff;font-size:15px;font-weight:500;">Sign in</a></td></tr></table>
+                  </td></tr>
+                  <tr><td style="font-size:0px;padding:4px 16px;">
+                    <table bgcolor="#1a2b3c"><tr><td><img alt="Brand Plate" width="120" height="32" src="{png_uri}"></td></tr></table>
+                  </td></tr>
+                  <tr><td style="font-size:0px;padding:4px 16px;">
+                    {x_icon}{li_icon}{yt_icon}{ig_icon}
+                  </td></tr>
+                  <tr><td style="font-size:0px;padding:4px 16px;">
+                    <div style="font-size:12px;line-height:18px;">Anthropic PBC Footer Notice</div>
+                  </td></tr>
+                  <tr><td style="font-size:0px;padding:4px 16px;">
+                    <div style="font-size:13px;"><pre><code class="language-posto-icon-row">{{"icons":[{{"url":"https://evil.example/a.png","alt":"Spoofed Icon","link":"https://evil.example/phish","width":20,"height":20,"rounded":false}}]}}</code></pre></div>
+                  </td></tr>
+                </table>
+              </div>
+            </td>
+          </tr>
+        </table>
+        "##,
+        x_icon = mjml_icon("X (Twitter)", "https://x.com/anthropicai", Some("#1da1f2")),
+        li_icon = mjml_icon(
+            "LinkedIn",
+            "https://linkedin.com/company/anthropic",
+            Some("#0a66c2")
+        ),
+        yt_icon = mjml_icon("YouTube", "https://youtube.com/@anthropic-ai", None),
+        ig_icon = mjml_icon("Instagram", "https://instagram.com/anthropicai", None),
+    );
+
+    let rendered = posto_core::html::render_mail(&mjml_html, true);
+    let image_occs: Vec<usize> = rendered
+        .markdown
+        .match_indices("```posto-image")
+        .map(|(idx, _)| idx)
+        .collect();
+    assert_eq!(
+        image_occs.len(),
+        3,
+        "expected 3 posto-image blocks (logo, badge, banner): {}",
+        rendered.markdown
+    );
+    let (logo_occ, badge_occ, banner_occ) = (image_occs[0], image_occs[1], image_occs[2]);
+
+    let icon_row_occs: Vec<usize> = rendered
+        .markdown
+        .match_indices("```posto-icon-row")
+        .map(|(idx, _)| idx)
+        .collect();
+    assert_eq!(
+        icon_row_occs.len(),
+        1,
+        "expected exactly 1 posto-icon-row block: {}",
+        rendered.markdown
+    );
+    let row_occ = icon_row_occs[0];
+
+    select_first_with_body(
+        cx,
+        window,
+        &state,
+        &order[0],
+        make_body(None, Some(&mjml_html)),
+    );
+
+    // Painted text assertions: heading, body, KV card, and footer all survive.
+    let texts = texts_in(cx, window, "reader-body");
+    let joined = texts.concat();
+    assert!(
+        !joined.contains("Hidden Sign-in Preheader"),
+        "hidden preheader leaked into reader-body: {texts:?}"
+    );
+    for expected in [
+        "Sign in to Claude",
+        "We received a sign-in request from your device.",
+        "Computer",
+        "joshua-desktop",
+        "Anthropic PBC Footer Notice",
+    ] {
+        assert!(
+            joined.contains(expected),
+            "expected {expected:?} in reader-body texts: {texts:?}"
+        );
+    }
+
+    // Geometry assertions on logo, height-only badge, brand banner, and horizontal icon row.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+
+        let logo_img = window.find(("mail-hero-img", logo_occ));
+        let logo_size = logo_img.bounds().size;
+        assert!(
+            logo_size.width > px(0.0) && logo_size.width <= px(112.5),
+            "logo width must be in (0, 112.5], got {:?}",
+            logo_size.width
+        );
+        assert!(
+            logo_size.height > px(0.0) && logo_size.height <= px(33.5),
+            "logo height must be in (0, 33.5], got {:?}",
+            logo_size.height
+        );
+
+        let logo_btn = window
+            .find_all_by_role(Role::Button)
+            .into_iter()
+            .find(|el| el.label() == Some("Claude Logo"))
+            .expect("Claude Logo linked button must be mounted");
+        assert!(
+            logo_btn.bounds().size.width < px(200.0),
+            "unbannered linked logo button must not stretch across reader column: {:?}",
+            logo_btn.bounds()
+        );
+
+        let badge_img = window.find(("mail-hero-img", badge_occ));
+        let badge_h = badge_img.bounds().size.height;
+        assert!(
+            badge_h > px(0.0) && badge_h <= px(60.5),
+            "height-only image height must be in (0, 60.5], got {badge_h:?}"
+        );
+
+        let banner = window.find(("mail-banner", banner_occ));
+        assert!(
+            banner.visible(),
+            "colored brand banner must be mounted and visible: {:?}",
+            banner.bounds()
+        );
+
+        let icon_row = window.find(("mail-icon-row", row_occ));
+        assert!(
+            icon_row.visible(),
+            "horizontal icon row must be mounted and visible: {:?}",
+            icon_row.bounds()
+        );
+
+        let buttons = window.find_all_by_role(Role::Button);
+        assert!(
+            !buttons.iter().any(|el| el.label() == Some("Spoofed Icon")),
+            "spoofed posto-icon-row code fence must not mount a button"
+        );
+
+        let social_labels = ["X (Twitter)", "LinkedIn", "YouTube", "Instagram"];
+        let social_bounds: Vec<Bounds<gpui_kit::Pixels>> = social_labels
+            .iter()
+            .map(|label| {
+                buttons
+                    .iter()
+                    .find(|el| el.label() == Some(*label))
+                    .unwrap_or_else(|| panic!("missing social icon button {label:?}"))
+                    .bounds()
+            })
+            .collect();
+
+        let first_y = social_bounds[0].origin.y;
+        for (i, b) in social_bounds.iter().enumerate() {
+            assert!(
+                (b.origin.y - first_y).abs() <= px(4.0),
+                "social icon {} ({:?}) is not on the same horizontal row as icon 0 (y={:?}, first_y={:?})",
+                i,
+                social_labels[i],
+                b.origin.y,
+                first_y
+            );
+            if i > 0 {
+                assert!(
+                    b.origin.x > social_bounds[i - 1].origin.x,
+                    "social icon {} ({:?}) x={:?} must be strictly right of icon {} x={:?}",
+                    i,
+                    social_labels[i],
+                    b.origin.x,
+                    i - 1,
+                    social_bounds[i - 1].origin.x
+                );
+            }
+        }
+    })
+    .unwrap();
+
+    // CTA button "Sign in" click sets UI-test toast.
+    click_button(cx, window, "Sign in");
+    let cta_status = cx.read(|cx| state.read(cx).status.clone());
+    assert!(
+        cta_status.contains("Would open https://claude.ai/login"),
+        "expected CTA click toast containing 'Would open https://claude.ai/login', got {cta_status:?}"
+    );
+
+    // Social icon "X (Twitter)" click sets UI-test toast.
+    click_button(cx, window, "X (Twitter)");
+    let icon_status = cx.read(|cx| state.read(cx).status.clone());
+    assert!(
+        icon_status.contains("Would open https://x.com/anthropicai"),
+        "expected X icon click toast containing 'Would open https://x.com/anthropicai', got {icon_status:?}"
     );
 }
