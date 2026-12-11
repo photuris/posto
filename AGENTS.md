@@ -368,9 +368,7 @@ Read `README.md` first. This file holds what the code does not say.
 ## Checks before claiming done
 
 ```sh
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all -- --check
+scripts/check.sh
 POSTO_UI_TEST=1 POSTO_EXIT_AFTER_MS=4000 cargo run -p posto-gui   # exit 0, no panic
 ```
 
