@@ -1,27 +1,18 @@
-//! Mail Markdown rendering helpers for [`super::reader::ReaderView`]: themed
-//! [`TextViewStyle`], custom Posto surfaces (`card`, `footnote`), keyboard-accessible
-//! CTA button and hero image blocks, and authoritative image/link handling.
+//! Mail Markdown rendering adapter for [`super::reader::ReaderView`],
+//! delegating styling, custom surfaces (`card`, `footnote`), keyboard-accessible
+//! interactive blocks, and raster-only image handling to the shared
+//! [`mail_view`] crate while routing links through Posto's [`link_action`].
 
-use gpui_kit::base::text::{
-    MarkdownExtensions, MarkdownNode, TextView, TextViewStyle, markdown_ast,
-};
-use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, StyledExt as _, Theme as KitTheme, h_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{
-    App, ElementId, Entity, HighlightStyle, Hsla, InteractiveElement as _, IntoElement, ObjectFit,
-    Overflow, ParentElement as _, Rgba, SharedString, SharedUri, StyleRefinement, Styled as _,
-    StyledImage as _, TestSupportExt as _, div, img, px, relative, rems,
-};
-use posto_core::mail_doc::{
-    BUTTON_LANG, CARD_SURFACE, FOOTNOTE_SURFACE, ICON_ROW_LANG, IMAGE_LANG, MailButton,
-    MailIconRow, MailImage,
-};
+use std::sync::Arc;
+
+use gpui_kit::base::text::{MarkdownExtensions, TextView, TextViewStyle};
+use gpui_kit::component::Theme as KitTheme;
+use gpui_kit::{App, ElementId, Entity, SharedString};
+use mail_view::{MailViewOptions, MailViewStyleVariant};
+pub use mail_view::{resolve_banner_bg, resolve_button_colors};
 
 use crate::app::AppState;
-use crate::theme::{mix_hsla, on_hsla};
-use crate::views::reader::{LinkAction, link_action, mail_image_source};
-use crate::views::{RADIUS_LG, RADIUS_MD, text};
+use crate::views::reader::{LinkAction, link_action};
 
 /// Dispatches a clicked mail link through [`link_action`].
 fn dispatch_link(state: &Entity<AppState>, url: &str, cx: &mut App) {
@@ -35,436 +26,31 @@ fn dispatch_link(state: &Entity<AppState>, url: &str, cx: &mut App) {
     }
 }
 
-/// WCAG relative luminance of `color`, computed from rounded 8-bit sRGB channels.
-fn relative_luminance(color: Hsla) -> f64 {
-    let rgb = color.to_rgb();
-    let linear = |channel: f32| -> f64 {
-        let c = (f64::from(channel) * 255.0).round().clamp(0.0, 255.0) / 255.0;
+fn variant_for(reader_mode: bool) -> MailViewStyleVariant {
+    if reader_mode {
+        MailViewStyleVariant::Reader
+    } else {
+        MailViewStyleVariant::Normal
+    }
+}
 
-        if c <= 0.039_28 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
-    };
-
-    0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
+fn options_for(state: Entity<AppState>, reader_mode: bool) -> MailViewOptions {
+    MailViewOptions::new(
+        variant_for(reader_mode),
+        Arc::new(move |url, cx| dispatch_link(&state, url, cx)),
+    )
 }
 
 /// Builds a themed [`TextViewStyle`] for normal mail view or Reader Mode
-/// explicitly from [`TextViewStyle::default`] and GPUI Kit's component theme.
+/// explicitly from [`TextViewStyle::default`] and GPUI Kit's component theme
+/// (preserving Posto's `theme.table_head` / `theme.table_head_foreground` slots).
 pub fn mail_text_view_style(theme: &KitTheme, reader_mode: bool) -> TextViewStyle {
-    let muted = theme.muted_foreground;
-    let mut table = StyleRefinement::default().rounded(px(RADIUS_MD));
-    table.overflow.x = Some(Overflow::Scroll);
-
-    TextViewStyle::default()
-        .with_foreground(theme.foreground)
-        .with_muted_foreground(theme.muted_foreground)
-        .with_link(theme.link)
-        .with_selection(theme.selection)
-        .with_code_background(theme.muted)
-        .with_border(theme.border)
-        .with_inline_code(HighlightStyle {
-            background_color: Some(theme.muted),
-            ..Default::default()
-        })
-        .with_blockquote_style(
-            StyleRefinement::default()
-                .border_l(px(3.0))
-                .border_color(mix_hsla(theme.primary, 0.35, theme.border)),
-        )
-        .with_dark(theme.is_dark())
-        .with_paragraph_gap(rems(if reader_mode { 0.95 } else { 0.85 }))
-        .with_table(table)
-        .with_table_head(
-            StyleRefinement::default()
-                .bg(theme.table_head)
-                .text_color(theme.table_head_foreground),
-        )
-        .with_table_row_hover(theme.table_hover)
-        .with_heading(move |level| match (reader_mode, level) {
-            (false, 1) => StyleRefinement::default()
-                .text_size(px(24.0))
-                .font_bold()
-                .line_height(relative(1.2)),
-            (false, 2) => StyleRefinement::default()
-                .text_size(px(20.0))
-                .font_bold()
-                .line_height(relative(1.3)),
-            (false, 3) => StyleRefinement::default()
-                .text_size(px(17.0))
-                .font_semibold()
-                .line_height(relative(1.35)),
-            (false, 4) => StyleRefinement::default()
-                .text_size(px(15.0))
-                .font_semibold()
-                .line_height(relative(1.4)),
-            (false, 5) => StyleRefinement::default()
-                .text_size(px(14.0))
-                .font_semibold()
-                .line_height(relative(1.4)),
-            (false, 6) => StyleRefinement::default()
-                .text_size(px(13.0))
-                .font_semibold()
-                .line_height(relative(1.4))
-                .text_color(muted),
-            (true, 1) => StyleRefinement::default()
-                .text_size(px(26.0))
-                .font_bold()
-                .line_height(relative(1.25)),
-            (true, 2) => StyleRefinement::default()
-                .text_size(px(22.0))
-                .font_bold()
-                .line_height(relative(1.3)),
-            (true, 3) => StyleRefinement::default()
-                .text_size(px(18.0))
-                .font_semibold()
-                .line_height(relative(1.35)),
-            (true, 4) => StyleRefinement::default()
-                .text_size(px(16.0))
-                .font_semibold()
-                .line_height(relative(1.4)),
-            (true, 5) => StyleRefinement::default()
-                .text_size(px(15.0))
-                .font_semibold()
-                .line_height(relative(1.4)),
-            (true, 6) => StyleRefinement::default()
-                .text_size(px(14.0))
-                .font_semibold()
-                .line_height(relative(1.4))
-                .text_color(muted),
-            _ => StyleRefinement::default(),
-        })
-}
-
-/// Parses a trimmed 7-byte `#rrggbb` hex string into an [`Hsla`] color.
-fn parse_hex6(raw: &str) -> Option<(&str, Hsla)> {
-    let hex = raw.trim();
-
-    if hex.len() != 7
-        || !hex.starts_with('#')
-        || !hex.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
-    {
-        return None;
-    }
-
-    let rgba = Rgba::try_from(hex).ok()?;
-
-    Some((hex, rgba.into()))
-}
-
-/// Resolves CTA button background and contrasting ink colors.
-///
-/// Accepts only trimmed 7-byte `#rrggbb` hex strings whose WCAG relative
-/// luminance lies within `0.02..=0.80`; all other inputs fall back to
-/// `(primary, primary_fg)`.
-pub fn resolve_button_colors(
-    bg_hex: Option<&str>,
-    primary: Hsla,
-    primary_fg: Hsla,
-) -> (Hsla, Hsla) {
-    let Some(raw) = bg_hex else {
-        return (primary, primary_fg);
-    };
-    let Some((_, bg)) = parse_hex6(raw) else {
-        return (primary, primary_fg);
-    };
-    let lum = relative_luminance(bg);
-
-    if !(0.02..=0.80).contains(&lum) {
-        return (primary, primary_fg);
-    }
-
-    (bg, on_hsla(bg))
-}
-
-/// Resolves an optional brand banner plate background color from a trimmed
-/// 7-byte `#rrggbb` hex string, rejecting neutral white surfaces (`#ffffff`,
-/// `#fefefe`, `#fdfdfd`).
-pub fn resolve_banner_bg(bg_hex: Option<&str>) -> Option<Hsla> {
-    let raw = bg_hex?;
-    let (hex, bg) = parse_hex6(raw)?;
-    let lower = hex.to_ascii_lowercase();
-
-    if matches!(lower.as_str(), "#ffffff" | "#fefefe" | "#fdfdfd") {
-        return None;
-    }
-
-    Some(bg)
+    mail_view::mail_text_view_style(theme, variant_for(reader_mode))
 }
 
 /// Builds the [`MarkdownExtensions`] registry for rendered mail documents.
-///
-/// Raw HTML parsing is always disabled. Rich mail mode registers Posto's `card`
-/// and `footnote` surfaces plus `posto-button`, `posto-image`, and
-/// `posto-icon-row` custom blocks; Reader Mode disables custom blocks and
-/// surfaces.
 pub fn mail_markdown_extensions(state: Entity<AppState>, reader_mode: bool) -> MarkdownExtensions {
-    let ext = MarkdownExtensions::default()
-        .raw_html(false)
-        .parser_revision(if reader_mode { 2 } else { 1 });
-
-    if reader_mode {
-        return ext;
-    }
-
-    let btn_state = state.clone();
-    let img_state = state.clone();
-    let icon_state = state;
-
-    ext.block_surface(CARD_SURFACE, |_, cx| {
-        div()
-            .bg(cx.theme().secondary)
-            .border_1()
-            .border_color(cx.theme().border)
-            .rounded(px(RADIUS_LG))
-            .px(px(20.0))
-            .py(px(16.0))
-    })
-    .block_surface(FOOTNOTE_SURFACE, |_, cx| {
-        div()
-            .text_size(px(12.5))
-            .line_height(relative(1.45))
-            .text_color(cx.theme().muted_foreground)
-    })
-    .block_parser(|node, _| {
-        let markdown_ast::Node::Code(code) = node else {
-            return None;
-        };
-        if code.lang.as_deref() != Some(BUTTON_LANG) {
-            return None;
-        }
-        let btn: MailButton = serde_json::from_str(&code.value).ok()?;
-        if btn.label.trim().is_empty() {
-            return None;
-        }
-        let label = btn.label.clone();
-
-        Some(
-            MarkdownNode::new(BUTTON_LANG, btn)
-                .text(label.clone())
-                .accessibility_label(label),
-        )
-    })
-    .block_renderer(BUTTON_LANG, move |node, _, cx| {
-        let Some(btn) = node.data::<MailButton>() else {
-            return div().into_any_element();
-        };
-        let occ: usize = node.source_range().map_or(0, |r| r.start);
-        let (bg, fg) = resolve_button_colors(
-            btn.bg.as_deref(),
-            cx.theme().primary,
-            cx.theme().primary_foreground,
-        );
-        let url = btn.url.clone();
-        let state = btn_state.clone();
-        let label = btn.label.clone();
-
-        let variant = ButtonCustomVariant::new(cx)
-            .color(bg)
-            .foreground(fg)
-            .hover(bg.opacity(0.9))
-            .active(bg.opacity(0.85));
-
-        h_flex()
-            .key_context("MailButton")
-            .child(text::labelled(
-                Button::new(("mail-cta-btn", occ))
-                    .custom(variant)
-                    .tab_stop(true)
-                    .h_auto()
-                    .px(px(18.0))
-                    .py(px(10.0))
-                    .rounded(px(RADIUS_MD))
-                    .bg(bg)
-                    .text_color(fg)
-                    .text_size(px(14.0))
-                    .font_semibold()
-                    .label(label.clone())
-                    .tooltip(url.clone())
-                    .on_click(move |_, _, cx| {
-                        dispatch_link(&state, &url, cx);
-                    }),
-                label,
-            ))
-            .into_any_element()
-    })
-    .block_parser(|node, _| {
-        let markdown_ast::Node::Code(code) = node else {
-            return None;
-        };
-        if code.lang.as_deref() != Some(IMAGE_LANG) {
-            return None;
-        }
-        let img_data: MailImage = serde_json::from_str(&code.value).ok()?;
-        if img_data.url.trim().is_empty() {
-            return None;
-        }
-        let alt = img_data.alt.clone();
-
-        Some(
-            MarkdownNode::new(IMAGE_LANG, img_data)
-                .text(alt.clone())
-                .accessibility_label(alt),
-        )
-    })
-    .block_renderer(IMAGE_LANG, move |node, _, _| {
-        let Some(img_data) = node.data::<MailImage>() else {
-            return div().into_any_element();
-        };
-        let occ: usize = node.source_range().map_or(0, |r| r.start);
-        let source = mail_image_source(&SharedUri::from(img_data.url.clone()));
-        let image_el = img(source)
-            .id(("mail-hero-img", occ))
-            .object_fit(ObjectFit::Contain)
-            .max_w(relative(1.0))
-            .when_some(img_data.width, |el, w| el.w(px(w as f32)))
-            .when_some(img_data.height, |el, h| {
-                if img_data.width.is_some() {
-                    el.max_h(px(h as f32))
-                } else {
-                    el.h(px(h as f32))
-                }
-            })
-            .when(img_data.rounded, |el| el.rounded(px(RADIUS_LG)))
-            .test_support();
-        let banner_bg = resolve_banner_bg(img_data.bg.as_deref());
-        let visual = if let Some(banner_bg) = banner_bg {
-            h_flex()
-                .id(("mail-banner", occ))
-                .test_support()
-                .w_full()
-                .justify_center()
-                .items_center()
-                .bg(banner_bg)
-                .rounded(px(RADIUS_MD))
-                .px(px(16.0))
-                .py(px(12.0))
-                .child(image_el)
-                .into_any_element()
-        } else {
-            image_el.into_any_element()
-        };
-
-        if let Some(href) = img_data.link.clone() {
-            let state = img_state.clone();
-            let a11y = if img_data.alt.trim().is_empty() {
-                href.clone()
-            } else {
-                img_data.alt.clone()
-            };
-            let click_href = href.clone();
-            let btn = Button::new(("mail-hero-link", occ))
-                .ghost()
-                .tab_stop(true)
-                .h_auto()
-                .p_0()
-                .max_w(relative(1.0))
-                .when(banner_bg.is_some(), |el| el.w_full())
-                .accessibility_label(a11y)
-                .tooltip(href)
-                .on_click(move |_, _, cx| {
-                    dispatch_link(&state, &click_href, cx);
-                })
-                .child(visual);
-
-            if banner_bg.is_some() {
-                div()
-                    .key_context("MailButton")
-                    .w_full()
-                    .child(btn)
-                    .into_any_element()
-            } else {
-                h_flex()
-                    .key_context("MailButton")
-                    .child(btn)
-                    .into_any_element()
-            }
-        } else {
-            visual
-        }
-    })
-    .block_parser(|node, _| {
-        let markdown_ast::Node::Code(code) = node else {
-            return None;
-        };
-        if code.lang.as_deref() != Some(ICON_ROW_LANG) {
-            return None;
-        }
-        let mut row: MailIconRow = serde_json::from_str(&code.value).ok()?;
-        row.icons.retain(|icon| !icon.url.trim().is_empty());
-        if row.icons.is_empty() {
-            return None;
-        }
-        let a11y: String = row
-            .icons
-            .iter()
-            .map(|icon| icon.alt.trim())
-            .filter(|alt| !alt.is_empty())
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        Some(
-            MarkdownNode::new(ICON_ROW_LANG, row)
-                .text(a11y.clone())
-                .accessibility_label(a11y),
-        )
-    })
-    .block_renderer(ICON_ROW_LANG, move |node, _, _| {
-        let Some(row) = node.data::<MailIconRow>() else {
-            return div().into_any_element();
-        };
-        let occ: usize = node.source_range().map_or(0, |r| r.start);
-
-        h_flex()
-            .id(("mail-icon-row", occ))
-            .test_support()
-            .flex_wrap()
-            .items_center()
-            .gap(px(12.0))
-            .children(row.icons.iter().enumerate().map(|(idx, icon)| {
-                let w = icon.width.unwrap_or(20).clamp(8, 48) as f32;
-                let h = icon.height.unwrap_or(20).clamp(8, 48) as f32;
-                let source = mail_image_source(&SharedUri::from(icon.url.clone()));
-                let icon_img = img(source)
-                    .id(("mail-icon-img", occ.wrapping_mul(31).wrapping_add(idx)))
-                    .object_fit(ObjectFit::Contain)
-                    .w(px(w))
-                    .h(px(h))
-                    .when(icon.rounded, |el| el.rounded(px(4.0)));
-
-                if let Some(href) = icon.link.clone() {
-                    let state = icon_state.clone();
-                    let a11y = if icon.alt.trim().is_empty() {
-                        href.clone()
-                    } else {
-                        icon.alt.clone()
-                    };
-                    let click_href = href.clone();
-
-                    div()
-                        .key_context("MailButton")
-                        .child(
-                            Button::new(("mail-icon-link", occ.wrapping_mul(31).wrapping_add(idx)))
-                                .ghost()
-                                .tab_stop(true)
-                                .h_auto()
-                                .p_0()
-                                .accessibility_label(a11y)
-                                .tooltip(href)
-                                .on_click(move |_, _, cx| {
-                                    dispatch_link(&state, &click_href, cx);
-                                })
-                                .child(icon_img),
-                        )
-                        .into_any_element()
-                } else {
-                    icon_img.into_any_element()
-                }
-            }))
-            .into_any_element()
-    })
+    mail_view::mail_markdown_extensions(&options_for(state, reader_mode))
 }
 
 /// Authoritative [`TextView`] constructor for rendered mail Markdown in both
@@ -476,25 +62,17 @@ pub fn build_mail_text_view(
     reader_mode: bool,
     cx: &App,
 ) -> TextView {
-    let click_state = state.clone();
-
-    TextView::markdown(id, markdown)
-        .selectable(true)
-        .style(mail_text_view_style(cx.theme(), reader_mode))
-        .markdown_extensions(mail_markdown_extensions(state, reader_mode))
-        .markdown_raw_html(false)
-        .image_source(mail_image_source)
-        .on_link_click(move |url, _, _, cx| {
-            dispatch_link(&click_state, url.as_ref(), cx);
-        })
+    mail_view::build_mail_text_view(id, markdown, options_for(state, reader_mode), cx)
 }
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{AbsoluteLength, DefiniteLength, hsla};
+    use gpui_kit::component::ActiveTheme as _;
+    use gpui_kit::{AbsoluteLength, DefiniteLength, Hsla, Overflow, Rgba, hsla, px, rems};
 
     use super::*;
     use crate::theme::contrast_ratio;
+    use crate::views::RADIUS_MD;
 
     #[test]
     fn button_color_resolution_enforces_contrast() {
@@ -566,8 +144,13 @@ mod tests {
     }
 
     #[test]
-    fn mail_text_view_style_scales_headings_and_scrolls_tables() {
-        let theme = KitTheme::default();
+    fn mail_text_view_style_scales_headings_and_preserves_table_head_slots() {
+        let mut theme = KitTheme::default();
+        theme.table_head = hsla(0.55, 0.45, 0.25, 1.0);
+        theme.table_head_foreground = hsla(0.15, 0.75, 0.85, 1.0);
+        theme.secondary = hsla(0.85, 0.35, 0.35, 1.0);
+        theme.foreground = hsla(0.35, 0.55, 0.90, 1.0);
+
         let normal = mail_text_view_style(&theme, false);
         let reader = mail_text_view_style(&theme, true);
 
@@ -581,6 +164,18 @@ mod tests {
             normal.table().corner_radii.top_left,
             Some(AbsoluteLength::Pixels(px(RADIUS_MD)))
         );
+        for (label, style) in [("normal", &normal), ("reader", &reader)] {
+            assert_eq!(
+                style.table_head().background,
+                Some(theme.table_head.into()),
+                "{label}: Posto must use theme.table_head"
+            );
+            assert_eq!(
+                style.table_head().text.color,
+                Some(theme.table_head_foreground),
+                "{label}: Posto must use theme.table_head_foreground"
+            );
+        }
 
         let expect_px = |style: &TextViewStyle, level: u8, expected: f32| {
             let h = style.heading(level);

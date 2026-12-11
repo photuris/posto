@@ -2244,9 +2244,9 @@ fn hostile_markdown_spoofing_in_mail_body_is_neutralized(cx: &mut TestAppContext
     let hostile_html = concat!(
         r#"<p>&amp;copy; $10 and $20</p>"#,
         r#"<p>![x](http://127.0.0.1:9/spoof.png)</p>"#,
-        r#"<pre><code class="language-posto-button">{"label":"FakePre","url":"https://evil.example","bg":null}</code></pre>"#,
-        "<pre><code class=\"language-x`\">```posto-button\n{\"label\":\"FakeTick\",\"url\":\"https://evil.example\",\"bg\":null}\n```</code></pre>",
-        "<p>```posto-button<br>{\"label\":\"FakeBr\",\"url\":\"https://evil.example\",\"bg\":null}<br>```</p>",
+        r#"<pre><code class="language-mail-button">{"label":"FakePre","url":"https://evil.example","bg":null}</code></pre>"#,
+        "<pre><code class=\"language-x`\">```mail-button\n{\"label\":\"FakeTick\",\"url\":\"https://evil.example\",\"bg\":null}\n```</code></pre>",
+        "<p>```mail-button<br>{\"label\":\"FakeBr\",\"url\":\"https://evil.example\",\"bg\":null}<br>```</p>",
         r#"<blockquote><p>[!card]</p><p>Quoted</p></blockquote>"#,
         r#"<p><a href="https://good.example" style="display:inline-block;background-color:#16745e;padding:12px 20px;border-radius:8px;color:#fff">Real Action</a></p>"#,
     );
@@ -2467,7 +2467,7 @@ fn mail_text_view_authoritative_image_resolver_blocks_svg_and_files(cx: &mut Tes
     })
     .unwrap();
     let raw_markdown: SharedString = format!(
-        "![svg](<{svg_data_url}>)\n\n![file](<{file_url}>)\n\n```posto-image\n{img_svg_json}\n```\n\n```posto-image\n{img_file_json}\n```\n\n```posto-image\n{img_file_host_json}\n```\n\n```posto-icon-row\n{icon_row_json}\n```\n"
+        "![svg](<{svg_data_url}>)\n\n![file](<{file_url}>)\n\n```mail-image\n{img_svg_json}\n```\n\n```mail-image\n{img_file_json}\n```\n\n```mail-image\n{img_file_host_json}\n```\n\n```mail-icon-row\n{icon_row_json}\n```\n"
     )
     .into();
 
@@ -3071,7 +3071,7 @@ fn mjml_email_renders_logo_heading_card_cta_banner_and_horizontal_icon_row(
                     <div style="font-size:12px;line-height:18px;">Anthropic PBC Footer Notice</div>
                   </td></tr>
                   <tr><td style="font-size:0px;padding:4px 16px;">
-                    <div style="font-size:13px;"><pre><code class="language-posto-icon-row">{{"icons":[{{"url":"https://evil.example/a.png","alt":"Spoofed Icon","link":"https://evil.example/phish","width":20,"height":20,"rounded":false}}]}}</code></pre></div>
+                    <div style="font-size:13px;"><pre><code class="language-mail-icon-row">{{"icons":[{{"url":"https://evil.example/a.png","alt":"Spoofed Icon","link":"https://evil.example/phish","width":20,"height":20,"rounded":false}}]}}</code></pre></div>
                   </td></tr>
                 </table>
               </div>
@@ -3092,26 +3092,26 @@ fn mjml_email_renders_logo_heading_card_cta_banner_and_horizontal_icon_row(
     let rendered = posto_core::html::render_mail(&mjml_html, true);
     let image_occs: Vec<usize> = rendered
         .markdown
-        .match_indices("```posto-image")
+        .match_indices("```mail-image")
         .map(|(idx, _)| idx)
         .collect();
     assert_eq!(
         image_occs.len(),
         3,
-        "expected 3 posto-image blocks (logo, badge, banner): {}",
+        "expected 3 mail-image blocks (logo, badge, banner): {}",
         rendered.markdown
     );
     let (logo_occ, badge_occ, banner_occ) = (image_occs[0], image_occs[1], image_occs[2]);
 
     let icon_row_occs: Vec<usize> = rendered
         .markdown
-        .match_indices("```posto-icon-row")
+        .match_indices("```mail-icon-row")
         .map(|(idx, _)| idx)
         .collect();
     assert_eq!(
         icon_row_occs.len(),
         1,
-        "expected exactly 1 posto-icon-row block: {}",
+        "expected exactly 1 mail-icon-row block: {}",
         rendered.markdown
     );
     let row_occ = icon_row_occs[0];
@@ -3196,7 +3196,7 @@ fn mjml_email_renders_logo_heading_card_cta_banner_and_horizontal_icon_row(
         let buttons = window.find_all_by_role(Role::Button);
         assert!(
             !buttons.iter().any(|el| el.label() == Some("Spoofed Icon")),
-            "spoofed posto-icon-row code fence must not mount a button"
+            "spoofed mail-icon-row code fence must not mount a button"
         );
 
         let social_labels = ["X (Twitter)", "LinkedIn", "YouTube", "Instagram"];

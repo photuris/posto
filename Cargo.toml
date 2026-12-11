@@ -9,7 +9,6 @@ license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1"
-ammonia = "4"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 dirs = "7"
@@ -17,10 +16,10 @@ fd-lock = "4"
 futures-util = "0.3"
 gpui-kit = "0.11"
 html2text = "0.17"
-html5ever = "0.40"
 mail-builder = { version = "0.4", default-features = false }
+mail-doc = { path = "../mail-render/crates/mail-doc" }
 mail-parser = "0.11"
-markdown = "1.0.0"
+mail-view = { path = "../mail-render/crates/mail-view" }
 notify = "8"
 percent-encoding = "2"
 proton-mail-api = { git = "https://github.com/photuris/proton-mail-api", tag = "v0.4.1" }

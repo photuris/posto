@@ -261,34 +261,39 @@ Read `README.md` first. This file holds what the code does not say.
 - Never put the bearer token in an error, log, or debug output. The client
   redacts it from server-controlled text; keep it that way and never format
   deserialisation errors that can embed response bodies.
-- Mail HTML reaches the GUI through a single `ammonia` pass (`html::sanitize`,
-  reusing `OnceLock<ammonia::Builder<'static>>` builders with a `thread_local!`
-  remote-drop flag reset on every call),
-  is normalised and converted to anti-spoofing CommonMark/GFM Markdown by
-  `posto_core::mail_doc` (`html::render_mail` for normal mail view,
-  `html::render_reader` for Reader Mode) — with CSS-inherited `font-size:0`
-  hiding/restoration (so MJML containers never drop restored inner text),
-  CSS horizontal-rule dividers, inline CSS typography (`font-weight`,
-  `font-style`, `text-decoration`) propagated across blocks and table ancestry,
-  standalone pseudo-headings, bordered 2-column key-value cards, and direct
-  `markdown` 1.0 inline run validation (`catch_unwind` guarded) — and is
-  rendered by `views::reader` + `views::mail_view` (`build_mail_text_view`) via
-  `TextView::markdown` with `markdown_raw_html(false)`, custom `card`/`footnote`
-  block surfaces, and keyboard-accessible `Button`-backed `posto-button`,
-  `posto-image` (`width`/`height` sizing, shrink-to-fit linked images, and
-  `resolve_banner_bg` brand banner plates), and `posto-icon-row` (horizontal
-  social icon strips) custom blocks (`MailButton` key context excluded from
-  `ReaderBody` Space paging).
-  With `allow_remote == false`, `html::sanitize` drops every resource that is
-  not `cid:` or `data:image/` and sets `had_remote`. `TextView::markdown`,
-  `posto-image`, and `posto-icon-row` resolve images exclusively through
-  `views::reader::mail_image_source`, and both it and the remote image client
-  (`bridge::MailImages`, which also holds a 32 MiB bounded LRU cache of
-  validated responses) pass only bytes that `image::guess_format` recognises
-  as png, jpeg, gif, webp, bmp or ico: GPUI decodes anything else as SVG, and
-  usvg, which also accepts gzip-compressed SVG, reads local files named in an
-  SVG `<image>`. Every link, CTA button, linked hero image, and linked icon
-  routes through `views::reader::link_action`.
+- Mail HTML rendering is shared via the sibling `mail-render` workspace
+  (`../mail-render/crates/{mail-doc,mail-view}`): `posto_core::html` and
+  `posto_core::mail_doc` re-export `mail_doc`, `views::mail_view` adapts
+  `mail_view` to `AppState`/`link_action`, `views::reader::mail_image_source`
+  re-exports `mail_view::raster_image_source`, and
+  `bridge::is_allowed_raster_image` re-exports
+  `mail_view::is_allowed_raster_image`. Mail HTML reaches the GUI through a
+  single `ammonia` pass (`html::sanitize`, reusing `OnceLock` builders with a
+  `thread_local!` remote-drop flag reset on every call), is normalised with an
+  iterative DOM depth bound (`MAX_DOM_DEPTH = 64`) and converted to
+  anti-spoofing CommonMark/GFM Markdown (`html::render_mail` for normal mail
+  view, `html::render_reader` for Reader Mode) — with CSS-inherited
+  `font-size:0` hiding/restoration (so MJML containers never drop restored
+  inner text), CSS horizontal-rule dividers, inline CSS typography
+  (`font-weight`, `font-style`, `text-decoration`) propagated across blocks and
+  table ancestry, standalone pseudo-headings, bordered 2-column key-value
+  cards, and direct `markdown` 1.0 inline run validation (`catch_unwind`
+  guarded) — and is rendered via `TextView::markdown` with
+  `markdown_raw_html(false)`, custom `card`/`footnote` block surfaces, and
+  keyboard-accessible `Button`-backed `mail-button`, `mail-image`
+  (`width`/`height` sizing, shrink-to-fit linked images, and `resolve_banner_bg`
+  brand banner plates), and `mail-icon-row` (horizontal social icon strips)
+  custom blocks (`MailButton` key context excluded from `ReaderBody` Space
+  paging). With `allow_remote == false`, `html::sanitize` drops every resource
+  that is not `cid:` or `data:image/` and sets `had_remote`.
+  `TextView::markdown`, `mail-image`, and `mail-icon-row` resolve images
+  exclusively through `mail_view::raster_image_source`, and both it and the
+  remote image client (`bridge::MailImages`, which also holds a 32 MiB bounded
+  LRU cache of validated responses) pass only bytes that `image::guess_format`
+  recognises as png, jpeg, gif, webp, bmp or ico: GPUI decodes anything else as
+  SVG, and usvg, which also accepts gzip-compressed SVG, reads local files
+  named in an SVG `<image>`. Every link, CTA button, linked hero image, and
+  linked icon routes through `views::reader::link_action`.
 - Tests never reach the network. A Proton test builds a `Session` against
   wiremock (`Session::for_tests`, resumed blob) and generates its own PGP
   keys; CLI tests validate `account login` inputs with an account that is

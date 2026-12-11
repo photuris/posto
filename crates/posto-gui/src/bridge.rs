@@ -318,17 +318,7 @@ fn is_svg_content_type(value: &str) -> bool {
 
 /// True when `bytes` starts with the signature of an allowed raster image
 /// format (PNG, JPEG, GIF, WebP, BMP, or ICO).
-pub fn is_allowed_raster_image(bytes: &[u8]) -> bool {
-    matches!(
-        image::guess_format(bytes),
-        Ok(image::ImageFormat::Png
-            | image::ImageFormat::Jpeg
-            | image::ImageFormat::Gif
-            | image::ImageFormat::WebP
-            | image::ImageFormat::Bmp
-            | image::ImageFormat::Ico)
-    )
-}
+pub use mail_view::is_allowed_raster_image;
 
 /// GPUI [`HttpClient`] for remote mail images, executing `reqwest` on [`Tokio`].
 ///

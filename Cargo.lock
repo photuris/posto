@@ -5006,12 +5006,36 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "900998f307338c4013a28ab14d760b784067324b164448c6d98a89e44810473b"
 
 [[package]]
+name = "mail-doc"
+version = "0.1.0"
+dependencies = [
+ "ammonia",
+ "html2text",
+ "html5ever 0.40.1",
+ "markdown",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "mail-parser"
 version = "0.11.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4ec00bda90c6e645a54506c630c2820cd6b1890cfd2b0a169b50f74b2b8c7c86"
 dependencies = [
  "hashify",
+]
+
+[[package]]
+name = "mail-view"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "gpui-kit",
+ "image",
+ "mail-doc",
+ "percent-encoding",
+ "serde_json",
 ]
 
 [[package]]
@@ -6556,17 +6580,15 @@ dependencies = [
 name = "posto-core"
 version = "0.1.0"
 dependencies = [
- "ammonia",
  "base64 0.22.1",
  "chrono",
  "dirs 7.0.0",
  "fd-lock",
  "futures-util",
  "html2text",
- "html5ever 0.40.1",
  "mail-builder",
+ "mail-doc",
  "mail-parser",
- "markdown",
  "notify",
  "percent-encoding",
  "pgp",
@@ -6596,8 +6618,8 @@ dependencies = [
  "dirs 7.0.0",
  "futures-util",
  "gpui-kit",
- "image",
  "libc",
+ "mail-view",
  "percent-encoding",
  "posto-core",
  "reqwest",
