@@ -5008,6 +5008,7 @@ checksum = "900998f307338c4013a28ab14d760b784067324b164448c6d98a89e44810473b"
 [[package]]
 name = "mail-doc"
 version = "0.1.0"
+source = "git+https://github.com/photuris/mail-render?tag=v0.1.0#fc5fa51771b787d74acf90ad0bfab4acae30d8b0"
 dependencies = [
  "ammonia",
  "html2text",
@@ -5029,6 +5030,7 @@ dependencies = [
 [[package]]
 name = "mail-view"
 version = "0.1.0"
+source = "git+https://github.com/photuris/mail-render?tag=v0.1.0#fc5fa51771b787d74acf90ad0bfab4acae30d8b0"
 dependencies = [
  "base64 0.22.1",
  "gpui-kit",

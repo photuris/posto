@@ -261,8 +261,8 @@ Read `README.md` first. This file holds what the code does not say.
 - Never put the bearer token in an error, log, or debug output. The client
   redacts it from server-controlled text; keep it that way and never format
   deserialisation errors that can embed response bodies.
-- Mail HTML rendering is shared via the sibling `mail-render` workspace
-  (`../mail-render/crates/{mail-doc,mail-view}`): `posto_core::html` and
+- Mail HTML rendering is shared via the `mail-render` workspace
+  (`https://github.com/photuris/mail-render`, pinned by git tag): `posto_core::html` and
   `posto_core::mail_doc` re-export `mail_doc`, `views::mail_view` adapts
   `mail_view` to `AppState`/`link_action`, `views::reader::mail_image_source`
   re-exports `mail_view::raster_image_source`, and

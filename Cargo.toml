@@ -17,9 +17,9 @@ futures-util = "0.3"
 gpui-kit = "0.11"
 html2text = "0.17"
 mail-builder = { version = "0.4", default-features = false }
-mail-doc = { path = "../mail-render/crates/mail-doc" }
+mail-doc = { git = "https://github.com/photuris/mail-render", tag = "v0.1.0" }
 mail-parser = "0.11"
-mail-view = { path = "../mail-render/crates/mail-view" }
+mail-view = { git = "https://github.com/photuris/mail-render", tag = "v0.1.0" }
 notify = "8"
 percent-encoding = "2"
 proton-mail-api = { git = "https://github.com/photuris/proton-mail-api", tag = "v0.4.1" }
