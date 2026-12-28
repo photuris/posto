@@ -3,7 +3,7 @@
 
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputContentType, InputState};
+use gpui_kit::component::input::{InputContentType, InputState};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -17,10 +17,10 @@ use posto_core::config::{ClassifyConfig, Secrets};
 use posto_core::store::SenderTray;
 
 use crate::app::{AppState, tray_label};
-use crate::views::input::{Ownership, ValueSync, observe_value};
-use crate::views::text;
+use crate::views::input::{Ownership, ValueSync, compact_input, observe_value};
+use crate::views::{CONTROL, text};
 
-use super::{SettingsDraft, error_line, hint, section_heading};
+use super::{SettingsDraft, error_line, hint, section_heading, setting_row};
 
 /// The trays with a mailbox of their own; spam always goes to Junk.
 fn filed(c: &ClassifyConfig) -> Vec<Tray> {
@@ -395,7 +395,7 @@ impl ClassificationPage {
 }
 
 impl Render for ClassificationPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ui_test = self.state.read(cx).backend.ui_test;
         let _ = self.key_rev;
         let (cfg, margin_text, urgency_text) = {
@@ -426,25 +426,15 @@ impl Render for ClassificationPage {
                 let keep = c.keep_in_inbox.iter().any(|k| k == tray.as_str());
                 let draft = self.draft.clone();
 
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(12.0))
+                setting_row(title.clone(), window, cx)
                     .child(
-                        div()
-                            .w(px(150.0))
-                            .flex_none()
-                            .child(text::text(title.clone())),
-                    )
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(input)
+                        div().flex_1().min_w(px(120.0)).child(
+                            compact_input(input)
                                 .id((
                                     ElementId::from("classify-tray"),
                                     SharedString::from(key.clone()),
                                 ))
-                                .aria_label(title.clone())
-                                .small(),
+                                .aria_label(title.clone()),
                         ),
                     )
                     .child(
@@ -547,6 +537,7 @@ impl Render for ClassificationPage {
                     .child(text::labelled(
                         Button::new((ElementId::from("forget-sender"), sender_shared))
                             .small()
+                            .h(px(CONTROL))
                             .label("Forget")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.forget_sender(&sender_for_click, cx);
@@ -558,19 +549,10 @@ impl Render for ClassificationPage {
 
         v_flex()
             .w_full()
-            .gap(px(8.0))
+            .gap(px(4.0))
             .child(section_heading("Jev", cx))
             .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .w(px(150.0))
-                            .flex_none()
-                            .child(text::text("Classify new mail")),
-                    )
+                setting_row("Classify new mail", window, cx)
                     .child(
                         Checkbox::new("classify-enabled")
                             .checked(c.enabled)
@@ -585,31 +567,22 @@ impl Render for ClassificationPage {
                             }),
                     )
                     .child(
-                        div()
+                        div().flex_1().min_w(px(120.0))
                             .text_color(cx.theme().muted_foreground)
                             .child(text::text("After each sync, for the accounts switched on below.")),
                     ),
             )
             .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(12.0))
+                setting_row("TypeSafe API key", window, cx)
                     .child(
                         div()
-                            .w(px(150.0))
-                            .flex_none()
-                            .child(text::text("TypeSafe API key")),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
+                            .flex_1().min_w(px(130.0))
                             .text_color(cx.theme().muted_foreground)
                             .child(text::text(key_status)),
                     )
                     .child(text::labelled(
                         Button::new("classify-set-key")
-                            .small()
+                            .small().h(px(CONTROL))
                             .label("Set Key…")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.toggle_key(window, cx);
@@ -624,17 +597,16 @@ impl Render for ClassificationPage {
                         .items_center()
                         .gap(px(8.0))
                         .child(
-                            div().flex_1().min_w_0().child(
-                                Input::new(&input)
+                            div().flex_1().min_w(px(120.0)).child(
+                                compact_input(&input)
                                     .id("classify-key-input")
                                     .aria_label("TypeSafe API key")
-                                    .content_type(InputContentType::Password)
-                                    .small(),
+                                    .content_type(InputContentType::Password),
                             ),
                         )
                         .child(text::labelled(
                             Button::new("classify-key-save")
-                                .small()
+                                .small().h(px(CONTROL))
                                 .label("Save")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.save_key(cx);
@@ -649,37 +621,22 @@ impl Render for ClassificationPage {
                 cx,
             ))
             .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(12.0))
-                    .child(div().w(px(150.0)).flex_none().child(text::text("Model")))
+                setting_row("Model", window, cx)
                     .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.model_input)
+                        div().flex_1().min_w(px(120.0)).child(
+                            compact_input(&self.model_input)
                                 .id("classify-model")
-                                .aria_label("Model")
-                                .small(),
+                                .aria_label("Model"),
                         ),
                     ),
             )
             .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .w(px(150.0))
-                            .flex_none()
-                            .child(text::text("Unsure margin")),
-                    )
+                setting_row("Unsure margin", window, cx)
                     .child(
                         div().w(px(100.0)).child(
-                            Input::new(&self.margin_input)
+                            compact_input(&self.margin_input)
                                 .id("classify-margin")
-                                .aria_label("Unsure margin")
-                                .small(),
+                                .aria_label("Unsure margin"),
                         ),
                     )
                     .child(
@@ -693,22 +650,12 @@ impl Render for ClassificationPage {
                 cx,
             ))
             .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .w(px(150.0))
-                            .flex_none()
-                            .child(text::text("Flag urgent replies at")),
-                    )
+                setting_row("Flag urgent replies at", window, cx)
                     .child(
                         div().w(px(100.0)).child(
-                            Input::new(&self.urgency_input)
+                            compact_input(&self.urgency_input)
                                 .id("classify-urgency")
-                                .aria_label("Flag urgent replies at")
-                                .small(),
+                                .aria_label("Flag urgent replies at"),
                         ),
                     )
                     .child(
@@ -720,11 +667,7 @@ impl Render for ClassificationPage {
             .child(section_heading("Trays", cx))
             .children(tray_rows)
             .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(12.0))
-                    .child(div().w(px(150.0)).flex_none().child(text::text("Spam")))
+                setting_row("Spam", window, cx)
                     .child(
                         div()
                             .text_color(cx.theme().muted_foreground)

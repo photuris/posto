@@ -4,10 +4,10 @@ use std::future::Future;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputContentType, InputState};
+use gpui_kit::component::input::{InputContentType, InputState};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IndexPath, Selectable as _, Sizable as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -20,10 +20,10 @@ use posto_core::gmail::{self, GoogleClient};
 use posto_core::proton::{self, Login};
 
 use crate::app::AppState;
-use crate::views::input::{Ownership, ValueSync, observe_value};
-use crate::views::text;
+use crate::views::input::{Ownership, ValueSync, compact_input, observe_value};
+use crate::views::{CONTROL, SETTINGS_NAV_WIDTH, sidebar, text};
 
-use super::{SelectOption, SettingsDraft, error_line, hint, section_heading};
+use super::{SelectOption, SettingsDraft, error_line, hint, section_heading, setting_row};
 
 /// The first `account-N` id (N from 2) that no account of `cfg` uses.
 fn fresh_id(cfg: &Config) -> String {
@@ -1306,7 +1306,9 @@ impl GeneralPage {
 }
 
 impl Render for GeneralPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let stack_accounts = super::inner_width(self.state.read(cx), window)
+            < super::COMPACT_WIDTH + SETTINGS_NAV_WIDTH;
         let _ = (self.token_rev, self.sign_in.rev, self.google.rev);
         let cfg = self.draft.read(cx).cfg.clone();
         let at = self.selected.min(cfg.accounts.len().saturating_sub(1));
@@ -1344,21 +1346,8 @@ impl Render for GeneralPage {
                     format!("{} (off)", a.display_name())
                 };
 
-                Button::new(("account-item", i))
-                    .ghost()
-                    .small()
+                sidebar::nav_button(("account-item", i), label, None, i == at, cx)
                     .w_full()
-                    .selected(i == at)
-                    .accessibility_label(label.clone())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .flex()
-                            .items_center()
-                            .child(text::text(label)),
-                    )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_account(i, window, cx);
                     }))
@@ -1392,17 +1381,19 @@ impl Render for GeneralPage {
                 h_flex()
                     .w_full()
                     .items_start()
+                    .when(stack_accounts, |row| row.flex_col())
                     .gap(px(16.0))
                     .child(
                         v_flex()
                             .flex_none()
-                            .w(px(160.0))
-                            .gap(px(4.0))
+                            .when(stack_accounts, |list| list.w_full())
+                            .when(!stack_accounts, |list| list.w(px(160.0)))
+                            .gap(px(2.0))
                             .children(account_buttons)
                             .child(text::labelled(
                                 Button::new("add-account")
                                     .ghost()
-                                    .small()
+                                    .small().h(px(CONTROL))
                                     .w_full()
                                     .label("+ Add account")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1413,32 +1404,24 @@ impl Render for GeneralPage {
                     )
                     .child(
                         v_flex()
-                            .flex_1()
+                            .when(stack_accounts, |form| form.w_full())
+                            .when(!stack_accounts, |form| form.flex_1())
                             .min_w_0()
-                            .gap(px(8.0))
+                            .gap(px(4.0))
                             .when_some(self.name_input.as_ref().map(|(i, _)| i.clone()), |this, input| {
                                 this.child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .gap(px(12.0))
-                                        .child(div().w(px(130.0)).flex_none().child(text::text("Name")))
+                                    setting_row("Name", window, cx)
                                         .child(
-                                            div().flex_1().min_w_0().child(
-                                                Input::new(&input)
+                                            div().flex_1().min_w(px(120.0)).child(
+                                                compact_input(&input)
                                                     .id("account-name")
-                                                    .aria_label("Name")
-                                                    .small(),
+                                                    .aria_label("Name"),
                                             ),
                                         ),
                                 )
                             })
                             .child(
-                                h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .gap(px(12.0))
-                                    .child(div().w(px(130.0)).flex_none().child(text::text("Provider")))
+                                setting_row("Provider", window, cx)
                                     .child(if saved {
                                         div()
                                             .text_color(cx.theme().muted_foreground)
@@ -1450,7 +1433,6 @@ impl Render for GeneralPage {
                                             .child(
                                                 Select::new(select)
                                                     .id("account-provider")
-                                                    .small()
                                                     .accessibility_label("Provider"),
                                             )
                                             .into_any_element()
@@ -1460,22 +1442,12 @@ impl Render for GeneralPage {
                             )
                             .when_some(self.email_input.as_ref().map(|(i, _)| i.clone()), |this, input| {
                                 this.child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .gap(px(12.0))
+                                    setting_row("Sender Email", window, cx)
                                         .child(
-                                            div()
-                                                .w(px(130.0))
-                                                .flex_none()
-                                                .child(text::text("Sender Email")),
-                                        )
-                                        .child(
-                                            div().flex_1().min_w_0().child(
-                                                Input::new(&input)
+                                            div().flex_1().min_w(px(120.0)).child(
+                                                compact_input(&input)
                                                     .id("account-email")
-                                                    .aria_label("Sender Email")
-                                                    .small(),
+                                                    .aria_label("Sender Email"),
                                             ),
                                         ),
                                 )
@@ -1487,22 +1459,12 @@ impl Render for GeneralPage {
                                     .flatten(),
                                 |this, input| {
                                     this.child(
-                                        h_flex()
-                                            .w_full()
-                                            .items_center()
-                                            .gap(px(12.0))
+                                        setting_row("Username", window, cx)
                                             .child(
-                                                div()
-                                                    .w(px(130.0))
-                                                    .flex_none()
-                                                    .child(text::text("Username")),
-                                            )
-                                            .child(
-                                                div().flex_1().min_w_0().child(
-                                                    Input::new(&input)
+                                                div().flex_1().min_w(px(120.0)).child(
+                                                    compact_input(&input)
                                                         .id("account-username")
-                                                        .aria_label("Username")
-                                                        .small(),
+                                                        .aria_label("Username"),
                                                 ),
                                             ),
                                     )
@@ -1514,38 +1476,19 @@ impl Render for GeneralPage {
                                     .flatten(),
                                 |this, input| {
                                     this.child(
-                                        h_flex()
-                                            .w_full()
-                                            .items_center()
-                                            .gap(px(12.0))
+                                        setting_row("Session URL", window, cx)
                                             .child(
-                                                div()
-                                                    .w(px(130.0))
-                                                    .flex_none()
-                                                    .child(text::text("Session URL")),
-                                            )
-                                            .child(
-                                                div().flex_1().min_w_0().child(
-                                                    Input::new(&input)
+                                                div().flex_1().min_w(px(120.0)).child(
+                                                    compact_input(&input)
                                                         .id("account-session-url")
-                                                        .aria_label("Session URL")
-                                                        .small(),
+                                                        .aria_label("Session URL"),
                                                 ),
                                             ),
                                     )
                                 },
                             )
                             .child(
-                                h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .gap(px(12.0))
-                                    .child(
-                                        div()
-                                            .w(px(130.0))
-                                            .flex_none()
-                                            .child(text::text("Account id")),
-                                    )
+                                setting_row("Account id", window, cx)
                                     .child(if saved {
                                         div()
                                             .text_color(cx.theme().muted_foreground)
@@ -1556,10 +1499,9 @@ impl Render for GeneralPage {
                                             .flex_1()
                                             .min_w_0()
                                             .child(
-                                                Input::new(input)
+                                                compact_input(input)
                                                     .id("account-id")
-                                                    .aria_label("Account id")
-                                                    .small(),
+                                                    .aria_label("Account id"),
                                             )
                                             .into_any_element()
                                     } else {
@@ -1568,13 +1510,7 @@ impl Render for GeneralPage {
                             )
                             .when(!saved, |this| this.child(hint(unsaved_hint, cx)))
                             .child(
-                                h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .gap(px(12.0))
-                                    .child(
-                                        div().w(px(130.0)).flex_none().child(text::text("Enabled")),
-                                    )
+                                setting_row("Enabled", window, cx)
                                     .child(
                                         Checkbox::new("account-enabled")
                                             .checked(account.enabled)
@@ -1588,7 +1524,7 @@ impl Render for GeneralPage {
                                             }),
                                     )
                                     .child(
-                                        div()
+                                        div().flex_1().min_w(px(120.0))
                                             .text_color(cx.theme().muted_foreground)
                                             .child(text::text(
                                                 "Disabled accounts are not synced or shown.",
@@ -1597,19 +1533,10 @@ impl Render for GeneralPage {
                             )
                             .when(proton, |this| {
                                 this.child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .gap(px(12.0))
+                                    setting_row("Proton sign-in", window, cx)
                                         .child(
                                             div()
-                                                .w(px(130.0))
-                                                .flex_none()
-                                                .child(text::text("Proton sign-in")),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
+                                                .flex_1().min_w(px(130.0))
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child(text::text(if signed_in {
                                                     "Signed in"
@@ -1619,7 +1546,7 @@ impl Render for GeneralPage {
                                         )
                                         .child(text::labelled(
                                             Button::new("proton-sign-in-toggle")
-                                                .small()
+                                                .small().h(px(CONTROL))
                                                 .disabled(!saved)
                                                 .label("Sign in…")
                                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1635,11 +1562,10 @@ impl Render for GeneralPage {
                                             .map(|(i, _, _)| i.clone()),
                                         |this, input| {
                                             this.child(
-                                                Input::new(&input)
+                                                compact_input(&input)
                                                     .id("proton-password")
                                                     .aria_label("Password")
-                                                    .content_type(InputContentType::Password)
-                                                    .small(),
+                                                    .content_type(InputContentType::Password),
                                             )
                                         },
                                     )
@@ -1649,10 +1575,9 @@ impl Render for GeneralPage {
                                             .map(|(i, _, _)| i.clone()),
                                         |this, input| {
                                             this.child(
-                                                Input::new(&input)
+                                                compact_input(&input)
                                                     .id("proton-totp")
-                                                    .aria_label("Two-factor code (if enabled)")
-                                                    .small(),
+                                                    .aria_label("Two-factor code (if enabled)"),
                                             )
                                         },
                                     )
@@ -1688,18 +1613,17 @@ impl Render for GeneralPage {
                                             .flatten(),
                                         |this, input| {
                                             this.child(
-                                                Input::new(&input)
+                                                compact_input(&input)
                                                     .id("proton-mailbox-password")
                                                     .aria_label("Mailbox password")
-                                                    .content_type(InputContentType::Password)
-                                                    .small(),
+                                                    .content_type(InputContentType::Password),
                                             )
                                         },
                                     )
                                     .child(
                                         h_flex().child(text::labelled(
                                             Button::new("proton-sign-in-submit")
-                                                .small()
+                                                .small().h(px(CONTROL))
                                                 .disabled(self.sign_in.busy)
                                                 .label("Sign in")
                                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1723,19 +1647,10 @@ impl Render for GeneralPage {
                             })
                             .when(!proton && gmail, |this| {
                                 this.child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .gap(px(12.0))
+                                    setting_row("Google sign-in", window, cx)
                                         .child(
                                             div()
-                                                .w(px(130.0))
-                                                .flex_none()
-                                                .child(text::text("Google sign-in")),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
+                                                .flex_1().min_w(px(130.0))
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child(text::text(if google_signed_in {
                                                     "Signed in"
@@ -1745,7 +1660,7 @@ impl Render for GeneralPage {
                                         )
                                         .child(text::labelled(
                                             Button::new("google-sign-in-start")
-                                                .small()
+                                                .small().h(px(CONTROL))
                                                 .disabled(!saved || self.google.busy)
                                                 .label("Sign in with Google…")
                                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1768,19 +1683,18 @@ impl Render for GeneralPage {
                                                 self.google_url_input.clone(),
                                                 |row, input| {
                                                     row.child(
-                                                        div().flex_1().min_w_0().child(
-                                                            Input::new(&input)
+                                                        div().flex_1().min_w(px(120.0)).child(
+                                                            compact_input(&input)
                                                                 .id("google-sign-in-url")
                                                                 .aria_label("Google sign-in URL")
-                                                                .readonly(true)
-                                                                .small(),
+                                                                .readonly(true),
                                                         ),
                                                     )
                                                 },
                                             )
                                             .child(text::labelled(
                                                 Button::new("google-sign-in-cancel")
-                                                    .small()
+                                                    .small().h(px(CONTROL))
                                                     .label("Cancel")
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.cancel_google();
@@ -1800,19 +1714,10 @@ impl Render for GeneralPage {
                             })
                             .when(!proton && !gmail, |this| {
                                 this.child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .gap(px(12.0))
+                                    setting_row("Fastmail API token", window, cx)
                                         .child(
                                             div()
-                                                .w(px(130.0))
-                                                .flex_none()
-                                                .child(text::text("Fastmail API token")),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
+                                                .flex_1().min_w(px(130.0))
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child(text::text(if token_set {
                                                     "Token configured"
@@ -1822,7 +1727,7 @@ impl Render for GeneralPage {
                                         )
                                         .child(text::labelled(
                                             Button::new("jmap-set-token")
-                                                .small()
+                                                .small().h(px(CONTROL))
                                                 .disabled(!saved)
                                                 .label("Set Token…")
                                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1842,19 +1747,18 @@ impl Render for GeneralPage {
                                                 .items_center()
                                                 .gap(px(8.0))
                                                 .child(
-                                                    div().flex_1().min_w_0().child(
-                                                        Input::new(&input)
+                                                    div().flex_1().min_w(px(120.0)).child(
+                                                        compact_input(&input)
                                                             .id("jmap-token-input")
                                                             .aria_label("Fastmail API token")
                                                             .content_type(
                                                                 InputContentType::Password,
-                                                            )
-                                                            .small(),
+                                                            ),
                                                     ),
                                                 )
                                                 .child(text::labelled(
                                                     Button::new("jmap-token-save")
-                                                        .small()
+                                                        .small().h(px(CONTROL))
                                                         .label("Save")
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
@@ -1879,11 +1783,11 @@ impl Render for GeneralPage {
                                     .w_full()
                                     .items_center()
                                     .gap(px(8.0))
-                                    .when(self.confirm_remove, |this| {
+                                    .flex_wrap().when(self.confirm_remove, |this| {
                                         this.child(text::labelled(
                                             Button::new("account-remove-confirm")
                                                 .danger()
-                                                .small()
+                                                .small().h(px(CONTROL))
                                                 .label(remove_confirm_label.clone())
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.remove_selected_account(window, cx);
@@ -1892,7 +1796,7 @@ impl Render for GeneralPage {
                                         ))
                                         .child(text::labelled(
                                             Button::new("account-remove-cancel")
-                                                .small()
+                                                .small().h(px(CONTROL))
                                                 .label("Cancel")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.confirm_remove = false;
@@ -1903,7 +1807,7 @@ impl Render for GeneralPage {
                                     })
                                     .when(!self.confirm_remove, |this| {
                                         let mut btn = Button::new("account-remove")
-                                            .small()
+                                            .small().h(px(CONTROL))
                                             .disabled(!removable)
                                             .label("Remove Account…")
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1922,22 +1826,12 @@ impl Render for GeneralPage {
             )
             .child(section_heading("Refresh", cx))
             .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .w(px(130.0))
-                            .flex_none()
-                            .child(text::text("Refresh every")),
-                    )
+                setting_row("Refresh every", window, cx)
                     .child(
                         div().w(px(100.0)).child(
-                            Input::new(&self.refresh_input)
+                            compact_input(&self.refresh_input)
                                 .id("refresh-minutes")
-                                .aria_label("Refresh every")
-                                .small(),
+                                .aria_label("Refresh every"),
                         ),
                     )
                     .child(text::text("minutes")),

@@ -34,8 +34,8 @@ use crate::selection::{Click, Selection};
 use crate::state::{Folder, row_key};
 use crate::theme::{ensure_contrast_on, list_sheet_surface, mix_hsla, reader_sheet_surface};
 use crate::views::{
-    CONTROL, HEAD, RADIUS_MD, RADIUS_SM, SHEET_RADIUS, account_color, avatar_colors,
-    categorical_color, sheet_border_color, sidebar, soft_chip_colors, text, tray_color,
+    CONTROL, RADIUS_MD, RADIUS_SM, SHEET_RADIUS, account_color, avatar_colors, categorical_color,
+    sheet_border_color, sidebar, soft_chip_colors, text, tray_color,
 };
 
 /// Stepped-down subject ink for read rows, clamped to at least 4.5:1 WCAG AA
@@ -1206,52 +1206,67 @@ impl Render for MessageListView {
             .id("list-head")
             .test_support()
             .flex_none()
-            .h(px(HEAD))
+            .h(px(64.0))
+            .items_start()
             .pr(px(12.0))
             .pl(px(if show_local_toggle { 8.0 } else { 12.0 }))
             .gap(px(8.0))
-            .items_center()
             .when(show_local_toggle, |this| {
-                this.child(sidebar::sidebar_toggle(self.state.clone(), cx))
+                this.child(
+                    div()
+                        .mt(px(8.0))
+                        .child(sidebar::sidebar_toggle(self.state.clone(), cx)),
+                )
             })
             .child(
-                div()
-                    .id("list-title")
-                    .test_support()
+                v_flex()
                     .flex_1()
-                    .min_w(px(64.0))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_size(px(16.0))
-                    .line_height(px(20.0))
-                    .font_semibold()
-                    .text_color(theme.foreground)
-                    .tooltip({
-                        let title = self.title.clone();
-                        move |window, cx| Tooltip::new(title.clone()).build(window, cx)
-                    })
-                    .child(text::text(self.title.clone())),
-            )
-            .when(!loading, |this| {
-                this.child(
-                    h_flex()
-                        .min_w_0()
-                        .flex_wrap()
-                        .justify_end()
-                        .gap_x(px(12.0))
-                        .line_height(px(16.0))
-                        .text_size(px(12.0))
-                        .font_features(text::tabular_nums())
-                        .text_color(ensure_contrast_on(theme.muted_foreground, &[sheet], 6.0))
-                        .children(self.counts.iter().cloned().map(|count| {
-                            div()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(text::text(count))
-                        })),
-                )
-            });
+                    .min_w_0()
+                    .py(px(12.0))
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .id("list-title")
+                            .test_support()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(16.0))
+                            .line_height(px(20.0))
+                            .font_semibold()
+                            .text_color(theme.foreground)
+                            .tooltip({
+                                let title = self.title.clone();
+                                move |window, cx| Tooltip::new(title.clone()).build(window, cx)
+                            })
+                            .child(text::text(self.title.clone())),
+                    )
+                    .when(!loading, |this| {
+                        this.child(
+                            h_flex()
+                                .id("list-counts")
+                                .test_support()
+                                .h(px(16.0))
+                                .gap(px(12.0))
+                                .line_height(px(16.0))
+                                .text_size(px(12.0))
+                                .font_features(text::tabular_nums())
+                                .text_color(ensure_contrast_on(
+                                    theme.muted_foreground,
+                                    &[sheet],
+                                    6.0,
+                                ))
+                                .children(self.counts.iter().cloned().map(|count| {
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(text::text(count))
+                                })),
+                        )
+                    }),
+            );
 
         let filter_segment = |id: &'static str,
                               label: &'static str,
@@ -1279,11 +1294,11 @@ impl Render for MessageListView {
                 .items_center()
                 .justify_center()
                 .rounded(px(RADIUS_SM))
-                .font_medium()
                 .text_size(px(12.0))
                 .cursor_pointer()
                 .when(is_active, |seg| {
                     seg.bg(active_bg)
+                        .font_semibold()
                         .border_1()
                         .border_color(active_border)
                         .text_color(fg)
@@ -1293,7 +1308,7 @@ impl Render for MessageListView {
                         .border_1()
                         .border_color(transparent)
                         .text_color(muted_fg)
-                        .hover(move |s| s.text_color(fg))
+                        .hover(|s| s.bg(theme.list_hover))
                 })
                 .focus_visible(move |s| s.border_color(ring))
                 .on_any_mouse_down(|event, window, _| {

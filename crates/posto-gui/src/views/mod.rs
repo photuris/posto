@@ -57,6 +57,8 @@ pub const RADIUS_LG: f32 = 12.0;
 pub const SHEET_RADIUS: f32 = 10.0;
 /// Gap in pixels between inset sheets and the outer chrome tray edges.
 pub const TRAY_GAP: f32 = 6.0;
+/// Tray gutter plus the sheet hairline, shared by the sidebar and scope strip.
+pub const SHEET_INSET: f32 = TRAY_GAP + 1.0;
 
 /// Minimum sidebar width in pixels.
 pub const SIDEBAR_MIN_WIDTH: f32 = 180.0;

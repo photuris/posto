@@ -21,8 +21,7 @@ use crate::keymap;
 use crate::state::Folder;
 use crate::views::input::{Ownership, ValueSync, compact_input, observe_value};
 use crate::views::{
-    CONTROL, HEAD, RADIUS_MD, RADIUS_SM, ROW, TRAY_GAP, account_color, categorical_color,
-    pill_colors, text,
+    CONTROL, HEAD, RADIUS_SM, ROW, SHEET_INSET, account_color, categorical_color, pill_colors, text,
 };
 
 /// Maps a mailbox role to its Lucide [`IconName`].
@@ -74,6 +73,59 @@ pub(crate) fn sidebar_toggle(state: Entity<AppState>, cx: &App) -> Button {
         .on_click(move |_, _, cx| {
             state.update(cx, |s, cx| s.toggle_sidebar(cx));
         })
+}
+
+pub(super) fn nav_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    icon: Option<IconName>,
+    active: bool,
+    cx: &App,
+) -> Button {
+    let label = label.into();
+    let theme = cx.theme();
+    let ink = if active {
+        crate::theme::ensure_contrast(theme.foreground, theme.list_active, 4.5)
+    } else {
+        theme.foreground
+    };
+
+    Button::new(id)
+        .ghost()
+        .h(px(ROW))
+        .px(px(8.0))
+        .rounded(px(RADIUS_SM))
+        .selected(active)
+        .toggled(active)
+        .border_0()
+        .when(active, |button| button.bg(theme.list_active))
+        .accessibility_label(label.clone())
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap(px(8.0))
+                .when_some(icon, |row, icon| {
+                    row.child(
+                        Icon::new(icon)
+                            .size(px(16.0))
+                            .text_color(theme.muted_foreground),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(13.0))
+                        .font_medium()
+                        .text_color(ink)
+                        .child(text::text(label)),
+                ),
+        )
 }
 
 /// Renders an uppercase section eyebrow inside the sidebar list.
@@ -717,17 +769,12 @@ impl Render for SidebarView {
             .collect();
 
         let has_search_text = !self.search.read(cx).value().is_empty();
-        let has_scope_bar = enabled_account_ids.len() > 1;
         let head = h_flex()
             .id("sidebar-head")
             .test_support()
             .flex_none()
             .h(px(HEAD))
-            .pl(px(if has_scope_bar {
-                8.0
-            } else {
-                TRAY_GAP + 1.0 + 8.0
-            }))
+            .pl(px(SHEET_INSET + 8.0))
             .pr(px(8.0))
             .gap(px(4.0))
             .items_center()
@@ -767,7 +814,7 @@ impl Render for SidebarView {
                     .small()
                     .w_full()
                     .h(px(CONTROL))
-                    .rounded(px(RADIUS_MD))
+                    .rounded(px(CONTROL / 2.0))
                     .child(Icon::new(IconName::SquarePen).size(px(16.0)))
                     .accessibility_label("Compose")
                     .child(
@@ -788,13 +835,11 @@ impl Render for SidebarView {
                                     div()
                                         .flex_none()
                                         .px(px(4.0))
-                                        .flex()
-                                        .items_center()
-                                        .h(px(20.0))
+                                        .line_height(px(18.0))
                                         .rounded(px(4.0))
-                                        .bg(cx.theme().primary_foreground.opacity(0.16))
+                                        .bg(cx.theme().primary_foreground.opacity(0.12))
                                         .text_size(px(11.0))
-                                        .text_color(cx.theme().primary_foreground.opacity(0.9))
+                                        .text_color(cx.theme().primary_foreground)
                                         .child(text::text(chord)),
                                 )
                             }),
@@ -815,28 +860,17 @@ impl Render for SidebarView {
             .border_t_1()
             .border_color(cx.theme().border)
             .child(
-                Button::new("open-settings")
-                    .ghost()
-                    .w_full()
-                    .h(px(ROW))
-                    .px(px(8.0))
-                    .rounded(px(RADIUS_SM))
-                    .text_size(px(13.0))
-                    .selected(show_settings)
-                    .child(Icon::new(IconName::Settings).size(px(16.0)))
-                    .accessibility_label("Settings")
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .flex()
-                            .items_center()
-                            .child(text::text("Settings")),
-                    )
-                    .on_click(move |_, _, cx| {
-                        state.update(cx, |s, cx| s.open_settings(cx));
-                    }),
+                nav_button(
+                    "open-settings",
+                    "Settings",
+                    Some(IconName::Settings),
+                    show_settings,
+                    cx,
+                )
+                .w_full()
+                .on_click(move |_, _, cx| {
+                    state.update(cx, |s, cx| s.open_settings(cx));
+                }),
             );
 
         v_flex()
@@ -846,7 +880,7 @@ impl Render for SidebarView {
             .overflow_hidden()
             .bg(cx.theme().sidebar)
             .text_color(cx.theme().foreground)
-            .when(!has_scope_bar, |this| this.pt(px(TRAY_GAP + 1.0)))
+            .pt(px(SHEET_INSET))
             .child(head)
             .child(compose_cta)
             .child(

@@ -1,7 +1,7 @@
 //! Reading page: remote content policy, trusted senders, and blocked senders.
 
 use gpui_kit::component::button::Button;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, h_flex, v_flex,
@@ -11,10 +11,10 @@ use gpui_kit::{
     Styled as _, Subscription, Window, div, px,
 };
 
-use crate::views::input::{Ownership, ValueSync, observe_value};
-use crate::views::{RADIUS_SM, text};
+use crate::views::input::{Ownership, ValueSync, compact_input, observe_value};
+use crate::views::{CONTROL, RADIUS_SM, text};
 
-use super::{SelectOption, SettingsDraft, section_heading};
+use super::{SelectOption, SettingsDraft, section_heading, setting_row};
 
 /// Remote content policy options.
 fn remote_options() -> Vec<SelectOption> {
@@ -211,7 +211,7 @@ impl ReadingPage {
 }
 
 impl Render for ReadingPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (trusted, blocked) = {
             let d = self.draft.read(cx);
 
@@ -235,6 +235,7 @@ impl Render for ReadingPage {
                     .child(text::labelled(
                         Button::new(("reading-remove-trusted", i))
                             .small()
+                            .h(px(CONTROL))
                             .label("Remove")
                             .on_click(move |_, _, cx| {
                                 draft.update(cx, |d, cx| {
@@ -266,6 +267,7 @@ impl Render for ReadingPage {
                     .child(text::labelled(
                         Button::new(("reading-remove-blocked", i))
                             .small()
+                            .h(px(CONTROL))
                             .label("Remove")
                             .on_click(move |_, _, cx| {
                                 draft.update(cx, |d, cx| {
@@ -282,27 +284,16 @@ impl Render for ReadingPage {
 
         v_flex()
             .w_full()
-            .gap(px(8.0))
+            .gap(px(4.0))
             .child(section_heading("Remote content", cx))
             .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .w(px(180.0))
-                            .flex_none()
-                            .child(text::text("Remote images and styles")),
-                    )
-                    .child(
-                        div().w(px(200.0)).child(
-                            Select::new(&self.remote)
-                                .id("reading-remote-content")
-                                .small()
-                                .accessibility_label("Remote images and styles"),
-                        ),
+                setting_row("Remote images and styles", window, cx).child(
+                    div().w(px(200.0)).max_w_full().child(
+                        Select::new(&self.remote)
+                            .id("reading-remote-content")
+                            .accessibility_label("Remote images and styles"),
                     ),
+                ),
             )
             .child(
                 h_flex()
@@ -310,16 +301,16 @@ impl Render for ReadingPage {
                     .items_center()
                     .gap(px(8.0))
                     .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.trusted_input)
+                        div().flex_1().min_w(px(120.0)).child(
+                            compact_input(&self.trusted_input)
                                 .id("reading-trusted-input")
-                                .aria_label("Trusted address or domain")
-                                .small(),
+                                .aria_label("Trusted address or domain"),
                         ),
                     )
                     .child(text::labelled(
                         Button::new("reading-trusted-add")
                             .small()
+                            .h(px(CONTROL))
                             .disabled(self.trusted_text.trim().is_empty())
                             .label("Add")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -336,16 +327,16 @@ impl Render for ReadingPage {
                     .items_center()
                     .gap(px(8.0))
                     .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.blocked_input)
+                        div().flex_1().min_w(px(120.0)).child(
+                            compact_input(&self.blocked_input)
                                 .id("reading-blocked-input")
-                                .aria_label("Address or domain")
-                                .small(),
+                                .aria_label("Address or domain"),
                         ),
                     )
                     .child(text::labelled(
                         Button::new("reading-blocked-add")
                             .small()
+                            .h(px(CONTROL))
                             .disabled(self.blocked_text.trim().is_empty())
                             .label("Add")
                             .on_click(cx.listener(|this, _, window, cx| {

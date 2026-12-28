@@ -13,8 +13,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::select::SelectItem;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
-    h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -27,7 +26,9 @@ use posto_core::shortcuts::{Action, Keymap};
 
 use crate::app::AppState;
 use crate::keymap;
-use crate::views::{GAP, HEAD, SETTINGS_MAX_WIDTH, SETTINGS_NAV_WIDTH, sidebar, text};
+use crate::views::{
+    CONTROL, GAP, HEAD, RADIUS_MD, SETTINGS_MAX_WIDTH, SETTINGS_NAV_WIDTH, TRAY_GAP, sidebar, text,
+};
 
 use appearance::AppearancePage;
 use classification::ClassificationPage;
@@ -231,9 +232,35 @@ pub(super) fn section_heading(title: &'static str, cx: &App) -> impl IntoElement
         .child(text::text(title))
 }
 
+/// A settings row wraps controls that can't fit alongside their label.
+fn setting_row(label: impl Into<SharedString>, window: &Window, cx: &App) -> gpui_kit::Div {
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .flex_wrap()
+        .items_center()
+        .gap_x(px(12.0))
+        .gap_y(px(4.0))
+        .py(px(8.0))
+        .px(px(12.0))
+        .rounded(px(RADIUS_MD))
+        .bg(cx.theme().secondary)
+        .child(
+            div()
+                .w(px(150.0))
+                .when(window.viewport_size().width < px(480.0), |label| {
+                    label.w_full()
+                })
+                .flex_none()
+                .child(text::text(label)),
+        )
+}
+
 /// Shared muted helper note under a setting row.
 pub(super) fn hint(message: impl Into<SharedString>, cx: &App) -> impl IntoElement {
     div()
+        .px(px(12.0))
+        .pb(px(4.0))
         .text_size(px(12.0))
         .text_color(cx.theme().muted_foreground)
         .child(text::text(message))
@@ -455,8 +482,19 @@ impl Settings {
     }
 }
 
+const COMPACT_WIDTH: f32 = 540.0;
+
+fn inner_width(state: &AppState, window: &Window) -> f32 {
+    let gutters = if state.sidebar_open {
+        TRAY_GAP
+    } else {
+        2.0 * TRAY_GAP
+    };
+    state.mail_width(window) - gutters - 2.0
+}
+
 impl Render for Settings {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (ui_test, sidebar_open, enabled_account_count, config_error) = {
             let s = self.state.read(cx);
 
@@ -467,11 +505,12 @@ impl Render for Settings {
                 s.backend.config_error.clone(),
             )
         };
+        let compact = inner_width(self.state.read(cx), window) < COMPACT_WIDTH;
         let show_local_toggle = !sidebar_open && enabled_account_count <= 1;
         let top_bar = show_local_toggle.then(|| {
             h_flex()
                 .flex_none()
-                .h(px(HEAD))
+                .h(px(HEAD + 1.0))
                 .px(px(8.0))
                 .items_center()
                 .border_b_1()
@@ -513,7 +552,7 @@ impl Render for Settings {
                         .child(div().flex_1())
                         .child(text::labelled(
                             Button::new("settings-close")
-                                .small()
+                                .small().h(px(CONTROL))
                                 .label("Close")
                                 .on_click(move |_, _, cx| close(&state, cx)),
                             "Close",
@@ -547,27 +586,18 @@ impl Render for Settings {
                 let active = p == self.page;
                 let label = p.label();
 
-                Button::new((ElementId::from("settings-tab"), SharedString::from(label)))
-                    .ghost()
-                    .w_full()
-                    .selected(active)
-                    .when(active, |this| {
-                        this.bg(cx.theme().list_active).text_color(cx.theme().link)
-                    })
-                    .icon(Icon::new(p.icon()).size_4())
-                    .accessibility_label(label)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .flex()
-                            .items_center()
-                            .child(text::text(label)),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.switch_page(p, window, cx);
-                    }))
+                sidebar::nav_button(
+                    (ElementId::from("settings-tab"), SharedString::from(label)),
+                    label,
+                    Some(p.icon()),
+                    active,
+                    cx,
+                )
+                .when(compact, |button| button.flex_1().min_w(px(140.0)))
+                .when(!compact, |button| button.w_full())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.switch_page(p, window, cx);
+                }))
             })
             .collect();
         let state_for_close = self.state.clone();
@@ -586,26 +616,36 @@ impl Render for Settings {
                     .min_h_0()
                     .w_full()
                     .overflow_hidden()
+                    .when(compact, |this| this.flex_col())
                     .child(
-                        v_flex()
+                        div()
                             .id("settings-nav")
                             .test_support()
                             .flex_none()
-                            .w(px(SETTINGS_NAV_WIDTH))
-                            .h_full()
+                            .flex()
+                            .bg(cx.theme().sidebar)
                             .p(px(8.0))
                             .gap(px(2.0))
-                            .border_r_1()
+                            .when(compact, |nav| nav.w_full().flex_wrap().border_b_1())
+                            .when(!compact, |nav| {
+                                nav.w(px(SETTINGS_NAV_WIDTH))
+                                    .h_full()
+                                    .flex_col()
+                                    .border_r_1()
+                            })
                             .border_color(cx.theme().border)
                             .children(nav_items),
                     )
                     .child(
                         div()
                             .id("settings-page")
+                            .test_support()
+                            .bg(cx.theme().background)
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
-                            .h_full()
+                            .when(compact, |page| page.w_full())
+                            .when(!compact, |page| page.h_full())
                             .overflow_y_scroll()
                             .px(px(GAP))
                             .py(px(GAP))
@@ -616,6 +656,9 @@ impl Render for Settings {
                                     .gap(px(8.0))
                                     .child(
                                         div()
+                                            .id("settings-heading")
+                                            .test_support()
+                                            .line_height(px(20.0))
                                             .text_size(px(16.0))
                                             .font_semibold()
                                             .child(text::text(self.page.label())),
@@ -640,7 +683,11 @@ impl Render for Settings {
             })
             .child(
                 h_flex()
+                    .id("settings-footer")
+                    .test_support()
                     .flex_none()
+                    .flex_wrap()
+                    .justify_end()
                     .items_center()
                     .gap(px(8.0))
                     .px(px(GAP))
@@ -661,6 +708,7 @@ impl Render for Settings {
                             Button::new("settings-reset-confirm")
                                 .danger()
                                 .small()
+                                .h(px(CONTROL))
                                 .label("Clear shortcuts, senders and decorations")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.reset_to_defaults(cx);
@@ -670,6 +718,7 @@ impl Render for Settings {
                         .child(text::labelled(
                             Button::new("settings-reset-cancel")
                                 .small()
+                                .h(px(CONTROL))
                                 .label("Cancel")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.confirm_reset = false;
@@ -682,6 +731,7 @@ impl Render for Settings {
                         this.child(text::labelled(
                             Button::new("settings-reset")
                                 .small()
+                                .h(px(CONTROL))
                                 .label("Reset to defaults…")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.confirm_reset = true;
@@ -690,24 +740,31 @@ impl Render for Settings {
                             "Reset to defaults…",
                         ))
                     })
-                    .child(text::labelled(
-                        Button::new("settings-close")
-                            .small()
-                            .label("Close")
-                            .on_click(move |_, _, cx| close(&state_for_close, cx)),
-                        "Close",
-                    ))
-                    .child(text::labelled(
-                        Button::new("settings-save")
-                            .primary()
-                            .small()
-                            .disabled(!valid)
-                            .label("Save")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.save(cx);
-                            })),
-                        "Save",
-                    )),
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .gap(px(8.0))
+                            .child(text::labelled(
+                                Button::new("settings-close")
+                                    .small()
+                                    .h(px(CONTROL))
+                                    .label("Close")
+                                    .on_click(move |_, _, cx| close(&state_for_close, cx)),
+                                "Close",
+                            ))
+                            .child(text::labelled(
+                                Button::new("settings-save")
+                                    .primary()
+                                    .small()
+                                    .h(px(CONTROL))
+                                    .disabled(!valid)
+                                    .label("Save")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save(cx);
+                                    })),
+                                "Save",
+                            )),
+                    ),
             )
             .into_any_element()
     }

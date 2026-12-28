@@ -169,9 +169,10 @@ pub fn render(state: Entity<AppState>, cx: &App) -> impl IntoElement + use<> {
         Button::new("toolbar-palette")
             .small()
             .h(px(CONTROL))
+            .rounded(px(RADIUS_MD))
             .accessibility_label(palette_tip.clone())
             .tooltip(palette_tip)
-            .child(text::text(palette_label))
+            .child(div().text_size(px(12.0)).child(text::text(palette_label)))
             .on_click(move |_, _, cx| {
                 state.update(cx, |s, cx| s.dispatch(Action::CommandPalette, false, cx));
             })
@@ -260,7 +261,7 @@ pub fn render(state: Entity<AppState>, cx: &App) -> impl IntoElement + use<> {
                     .primary()
                     .small()
                     .size(px(CONTROL))
-                    .rounded(px(RADIUS_MD))
+                    .rounded(px(CONTROL / 2.0))
                     .px_0()
                     .child(Icon::new(IconName::SquarePen).size(px(16.0)))
                     .accessibility_label(compose_tip.clone())

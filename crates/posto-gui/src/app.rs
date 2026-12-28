@@ -6249,8 +6249,14 @@ impl Render for Shell {
                 .test_support()
                 .flex_none()
                 .w_full()
-                .h(px(crate::views::HEAD))
-                .px(px(8.0))
+                .h(px(crate::views::HEAD + crate::views::SHEET_INSET))
+                .pt(px(crate::views::SHEET_INSET))
+                .pl(px(if sidebar_open {
+                    8.0
+                } else {
+                    crate::views::SHEET_INSET + 8.0
+                }))
+                .pr(px(8.0))
                 .gap(px(4.0))
                 .items_center()
                 .bg(chrome_bg);
@@ -6262,36 +6268,42 @@ impl Render for Shell {
                 ));
             }
 
-            scope_bar = scope_bar.child(
-                h_flex()
-                    .id("scope-all")
-                    .test_support()
-                    .flex_none()
-                    .h(px(crate::views::CONTROL))
-                    .px(px(10.0))
-                    .items_center()
-                    .gap(px(6.0))
-                    .rounded_full()
-                    .text_xs()
-                    .cursor_pointer()
-                    .when(all_active, |this| {
-                        this.bg(sheet_bg)
-                            .border_1()
-                            .border_color(sheet_border)
-                            .font_semibold()
-                            .text_color(fg)
-                    })
-                    .when(!all_active, |this| {
-                        this.border_1()
-                            .border_color(transparent)
-                            .text_color(muted_fg)
-                            .hover(move |s| s.bg(list_hover))
-                    })
-                    .on_click(move |_, _, cx| {
-                        state_all.update(cx, |s, cx| s.set_account_scope(None, cx));
-                    })
-                    .child(crate::views::text::text("All accounts")),
-            );
+            let mut scopes = h_flex()
+                .id("account-scopes")
+                .flex_1()
+                .min_w_0()
+                .gap(px(4.0))
+                .overflow_x_scroll()
+                .child(
+                    h_flex()
+                        .id("scope-all")
+                        .test_support()
+                        .flex_none()
+                        .h(px(crate::views::CONTROL))
+                        .px(px(10.0))
+                        .items_center()
+                        .gap(px(6.0))
+                        .rounded_full()
+                        .text_xs()
+                        .cursor_pointer()
+                        .when(all_active, |this| {
+                            this.bg(sheet_bg)
+                                .border_1()
+                                .border_color(sheet_border)
+                                .font_semibold()
+                                .text_color(fg)
+                        })
+                        .when(!all_active, |this| {
+                            this.border_1()
+                                .border_color(transparent)
+                                .text_color(muted_fg)
+                                .hover(move |s| s.bg(list_hover))
+                        })
+                        .on_click(move |_, _, cx| {
+                            state_all.update(cx, |s, cx| s.set_account_scope(None, cx));
+                        })
+                        .child(crate::views::text::text("All accounts")),
+                );
 
             let enabled_id_refs: Vec<&str> =
                 enabled_accounts.iter().map(|(id, _)| id.as_str()).collect();
@@ -6303,7 +6315,7 @@ impl Render for Shell {
                 let active_pill = crate::views::pill_colors(dot_color, sheet_bg);
                 let click_id = acc_id.clone();
 
-                scope_bar = scope_bar.child(
+                scopes = scopes.child(
                     h_flex()
                         .id((
                             ElementId::from("scope-account"),
@@ -6345,7 +6357,7 @@ impl Render for Shell {
                 .size_full()
                 .overflow_hidden()
                 .bg(chrome_bg)
-                .child(scope_bar)
+                .child(scope_bar.child(scopes))
                 .child(div().flex_1().min_h_0().w_full().child(main_content))
                 .into_any_element()
         } else {

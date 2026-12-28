@@ -2,7 +2,7 @@
 
 use gpui_kit::component::button::Button;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
-use gpui_kit::component::{IndexPath, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{IndexPath, Sizable as _, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, SharedString,
     Styled as _, Subscription, Window, div, px,
@@ -10,9 +10,9 @@ use gpui_kit::{
 use posto_core::config::UiConfig;
 
 use crate::app::AppState;
-use crate::views::text;
+use crate::views::{CONTROL, text};
 
-use super::{SelectOption, SettingsDraft, hint, section_heading};
+use super::{SelectOption, SettingsDraft, hint, section_heading, setting_row};
 
 /// Decorations dropdown options in display order.
 fn decoration_options() -> Vec<SelectOption> {
@@ -116,26 +116,21 @@ impl AppearancePage {
 }
 
 impl Render for AppearancePage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let themed = self.state.read(cx).theme.is_some();
         let state = self.state.clone();
         let draft = self.draft.clone();
 
         v_flex()
             .w_full()
-            .gap(px(8.0))
+            .gap(px(4.0))
             .child(section_heading("Window decorations", cx))
             .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(12.0))
-                    .child(div().w(px(150.0)).flex_none().child(text::text("Title bar")))
+                setting_row("Title bar", window, cx)
                     .child(
                         div().w(px(180.0)).child(
                             Select::new(&self.decorations)
                                 .id("appearance-decorations")
-                                .small()
                                 .accessibility_label("Title bar"),
                         ),
                     ),
@@ -146,15 +141,10 @@ impl Render for AppearancePage {
             ))
             .child(section_heading("Columns", cx))
             .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(12.0))
-                    .child(text::text("Mailbox and message-list widths"))
-                    .child(div().flex_1())
+                setting_row("Mailbox and message-list widths", window, cx)
                     .child(text::labelled(
                         Button::new("appearance-reset-columns")
-                            .small()
+                            .small().h(px(CONTROL))
                             .label("Reset column widths")
                             .on_click(move |_, _, cx| {
                                 let ui = UiConfig::default();

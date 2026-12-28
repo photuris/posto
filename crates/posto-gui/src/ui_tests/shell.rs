@@ -2502,6 +2502,57 @@ fn remapped_escape_plain_and_modified_close_palette_without_breaking_search(
 }
 
 #[gpui_kit::test]
+fn sidebar_toggle_stays_at_the_same_point_in_mail_and_settings(cx: &mut TestAppContext) {
+    for multi in [false, true] {
+        let mut cfg = Config::default();
+        if multi {
+            cfg.add_account(Account::new("second", "other@example.com"))
+                .unwrap();
+        }
+        let (window, state, _) = seeded_shell(cfg, cx);
+
+        let check = |cx: &mut TestAppContext, width: f32, open: bool| {
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| {
+                assert_eq!(window.viewport_size().width, px(width));
+                window.render_frame(cx);
+                window.render_frame(cx);
+                let id = if open { "hide-sidebar" } else { "show-sidebar" };
+                let toggle = window.find(id).bounds();
+                assert_eq!(
+                    window.find_all("show-sidebar").len() + window.find_all("hide-sidebar").len(),
+                    1
+                );
+                assert_eq!(toggle.size, size(px(28.0), px(28.0)));
+                assert_eq!(
+                    toggle.center(),
+                    Point::new(px(29.0), px(29.0)),
+                    "{id} at {width}, multi={multi}"
+                );
+                assert_eq!(window.try_find("account-scope-bar").is_some(), multi);
+            })
+            .unwrap();
+        };
+
+        for settings in [false, true] {
+            if settings {
+                in_app(cx, &state, |s, cx| s.open_settings(cx));
+            }
+            check(cx, 1400.0, true);
+            for (id, open) in [("hide-sidebar", false), ("show-sidebar", true)] {
+                cx.update_window(window, |_, window, cx| window.click(id, cx))
+                    .unwrap();
+                check(cx, 1400.0, open);
+            }
+            for width in [760.0, 375.0, 1400.0] {
+                cx.simulate_window_resize(window, size(px(width), px(800.0)));
+                check(cx, width, width == 1400.0);
+            }
+        }
+    }
+}
+
+#[gpui_kit::test]
 fn account_scope_strip_and_sidebar_disclosure_chevron(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, MouseDownEvent, MouseUpEvent, PlatformInput};
 
@@ -2512,21 +2563,38 @@ fn account_scope_strip_and_sidebar_disclosure_chevron(cx: &mut TestAppContext) {
 
             let head = window.find("list-head").bounds();
             let toolbar = window.find("toolbar").bounds();
-            assert_eq!(head.size.height, px(44.0));
-            assert_eq!(head.center().y, toolbar.center().y);
-            assert_eq!(window.find("filter-bar").bounds().size.height, px(32.0));
-            assert_eq!(window.find("filter-all").bounds().size.height, px(28.0));
+            let title = window.find("list-title").bounds();
+            let counts = window.find("list-counts").bounds();
+            assert_eq!(head.size.height, px(64.0));
+            assert_eq!(head.top(), toolbar.top());
+            assert_eq!(title.top(), head.top() + px(12.0));
+            assert_eq!(title.size.height, px(20.0));
+            assert_eq!(counts.left(), title.left());
+            assert_eq!(counts.top(), title.bottom() + px(4.0));
+            assert_eq!(counts.size.height, px(16.0));
+            assert_eq!(counts.bottom() + px(12.0), head.bottom());
+            let track = window.find("filter-bar").bounds();
+            assert_eq!(track.size.height, px(32.0));
+            let all = window.find("filter-all").bounds();
+            assert_eq!(all.left(), track.left() + px(2.0));
+            for id in ["filter-all", "filter-unread", "filter-flagged"] {
+                let segment = window.find(id).bounds();
+                assert_eq!(segment.size.height, px(28.0));
+                assert_eq!(segment.top(), track.top() + px(2.0));
+                assert!((segment.size.width - all.size.width).abs() <= px(1.0));
+            }
+            assert_eq!(window.find("toolbar-palette").bounds().size.height, px(28.0));
             if let Some(sidebar) = window.try_find("sidebar-head") {
-                let top = window.try_find("account-scope-bar").map_or(head, |bar| bar.bounds());
-                assert_eq!(sidebar.bounds().center().y, top.center().y);
                 for id in ["hide-sidebar", "search"] {
                     let bounds = window.find(id).bounds();
                     assert_eq!(bounds.size.height, px(28.0), "{label}: {id}");
-                    assert_eq!(bounds.center().y, top.center().y, "{label}: {id}");
+                    assert_eq!(bounds.center().y, px(29.0), "{label}: {id}");
                 }
                 let compose = window.find("sidebar-compose").bounds();
                 assert_eq!(compose.size.height, px(28.0));
                 assert_eq!(compose.top(), sidebar.bounds().bottom() + px(8.0));
+                assert_eq!(compose.left(), sidebar.bounds().left() + px(8.0));
+                assert_eq!(compose.right(), sidebar.bounds().right() - px(8.0));
             }
 
             let list_sheet = window.find("message-list-sheet").bounds();

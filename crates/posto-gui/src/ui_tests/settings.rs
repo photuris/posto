@@ -185,6 +185,92 @@ fn tab_id(label: &'static str) -> ElementId {
     (ElementId::from("settings-tab"), SharedString::from(label)).into()
 }
 
+#[gpui_kit::test]
+fn settings_navigation_fits_the_sheet_and_exposes_the_selected_page(cx: &mut TestAppContext) {
+    use gpui_kit::{px, size};
+
+    let (window, state, _) = seeded_ui_test(Config::default(), cx);
+    in_app(cx, &state, |s, cx| s.open_settings(cx));
+    for width in [1400.0, 554.0, 375.0] {
+        cx.simulate_window_resize(window, size(px(width), px(800.0)));
+        settle(cx, window);
+        cx.update_window(window, |_, window, cx| {
+            assert_eq!(window.viewport_size().width, px(width));
+            window.render_frame(cx);
+            let nav = window.find("settings-nav").bounds();
+            let page = window.find("settings-page").bounds();
+            let heading = window.find("settings-heading").bounds();
+            let general = window.find(tab_id("General"));
+            assert_eq!(general.checked(), Some(true));
+            assert_eq!(general.bounds().left(), nav.left() + px(8.0));
+            assert_eq!(general.bounds().top(), nav.top() + px(8.0));
+            assert_eq!(heading.left(), page.left() + px(16.0));
+            assert_eq!(heading.top(), page.top() + px(16.0));
+            if width == 375.0 {
+                assert_eq!(nav.bottom(), page.top());
+            } else {
+                assert_eq!(nav.size.width, px(180.0));
+                assert_eq!(nav.right(), page.left());
+                assert_eq!(
+                    window.find(tab_id("Reading")).bounds().top(),
+                    general.bounds().bottom() + px(2.0)
+                );
+            }
+            for tab in crate::views::settings::Page::ALL {
+                let button = window.find(tab_id(tab.label()));
+                assert_eq!(button.label(), Some(tab.label()));
+                let bounds = button.bounds();
+                assert_eq!(bounds.size.height, px(32.0));
+                assert!(
+                    bounds.right() <= nav.right() && bounds.bottom() <= nav.bottom(),
+                    "{bounds:?} outside {nav:?}"
+                );
+            }
+            let name = window.find("account-name").bounds();
+            assert!(
+                name.size.width >= px(100.0) && name.right() <= page.right(),
+                "{name:?} outside {page:?}"
+            );
+            let save = window.find("settings-save").bounds();
+            let close = window.find("settings-close").bounds();
+            assert_eq!(save.size.height, px(28.0));
+            assert_eq!(close.size.height, px(28.0));
+            assert_eq!(close.right() + px(8.0), save.left());
+            assert_eq!(
+                save.right() + px(16.0),
+                window.find("settings-footer").bounds().right()
+            );
+        })
+        .unwrap();
+    }
+    cx.update_window(window, |_, window, cx| {
+        for (tab, id) in [
+            ("General", "jmap-set-token"),
+            ("Reading", "reading-remote-content"),
+            ("Classification", "classify-set-key"),
+            ("Appearance", "appearance-reset-columns"),
+        ] {
+            window.click(tab_id(tab), cx);
+            window.render_frame(cx);
+            let control = window.find(id).bounds();
+            let page = window.find("settings-page").bounds();
+            assert!(
+                control.right() <= page.right() - px(16.0),
+                "{tab}: {control:?} outside {page:?}"
+            );
+        }
+        window.click(tab_id("Shortcuts"), cx);
+        window.render_frame(cx);
+        assert_eq!(window.find(tab_id("Shortcuts")).checked(), Some(true));
+        assert_eq!(window.find(tab_id("General")).checked(), Some(false));
+        assert!(
+            window.find(shortcut_id("archive")).bounds().right()
+                <= window.find("settings-page").bounds().right()
+        );
+    })
+    .unwrap();
+}
+
 /// Element id of a Shortcuts input row for `action_name`.
 fn shortcut_id(action_name: &'static str) -> ElementId {
     (
@@ -1444,6 +1530,9 @@ fn settings_controls_have_accessible_names(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn classification_settings_lists_forgets_and_reports_errors(cx: &mut TestAppContext) {
+    use gpui_kit::{ScrollDelta, point};
+
+    let to_senders = ScrollDelta::Lines(point(0.0, -100.0));
     let make_email = |id: &str, sender: &str| EmailSummary {
         account_id: "default".into(),
         id: id.into(),
@@ -1515,6 +1604,7 @@ fn classification_settings_lists_forgets_and_reports_errors(cx: &mut TestAppCont
         window.press("secondary-a", cx);
         window.input("custom-model", cx);
         assert_eq!(window.find("classify-model").focused(), Some(true));
+        window.scroll("settings-page", to_senders, cx);
     })
     .unwrap();
     settle(cx, window);
@@ -1600,12 +1690,14 @@ fn classification_settings_lists_forgets_and_reports_errors(cx: &mut TestAppCont
     settle(cx, ro_window);
 
     cx.update_window(ro_window, |_, window, cx| {
+        window.scroll("settings-page", to_senders, cx);
         assert!(
             window
                 .try_find(sender_rule_id("locked@example.com"))
                 .is_some()
         );
         window.click(forget_sender_id("locked@example.com"), cx);
+        window.scroll("settings-page", to_senders, cx);
     })
     .unwrap();
     settle(cx, ro_window);

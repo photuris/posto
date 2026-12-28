@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::input::InputState;
+use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, Context, ElementId, Entity, IntoElement, ParentElement as _, Render,
@@ -12,10 +12,10 @@ use gpui_kit::{
 use posto_core::shortcuts::{Action, Chord, Keymap};
 
 use crate::keymap::{self, ALL_ACTIONS};
-use crate::views::input::{Ownership, ValueSync, observe_value};
+use crate::views::input::{Ownership, ValueSync, compact_input, observe_value};
 use crate::views::text;
 
-use super::SettingsDraft;
+use super::{SettingsDraft, setting_row};
 
 /// The effective chord text of every action, in settings order.
 pub fn chord_rows(overrides: &BTreeMap<String, String>) -> Vec<(Action, String)> {
@@ -145,7 +145,7 @@ impl ShortcutsPage {
 }
 
 impl Render for ShortcutsPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.draft.read(cx).rows.clone();
         let errors = row_errors(&current, &parse_rows(&current));
         let rows: Vec<_> = self
@@ -158,22 +158,12 @@ impl Render for ShortcutsPage {
                 let err = errors.get(i).cloned().flatten();
                 let invalid = err.is_some();
 
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(12.0))
+                setting_row(label.clone(), window, cx)
                     .child(
-                        div()
-                            .w(px(180.0))
-                            .flex_none()
-                            .child(text::text(label.clone())),
-                    )
-                    .child(
-                        div().w(px(220.0)).flex_none().child(
-                            Input::new(input)
+                        div().flex_1().min_w(px(120.0)).max_w(px(220.0)).child(
+                            compact_input(input)
                                 .id((ElementId::from("shortcut-input"), SharedString::from(name)))
                                 .aria_label(label)
-                                .small()
                                 .when(invalid, |this| this.border_color(cx.theme().danger)),
                         ),
                     )
@@ -188,6 +178,6 @@ impl Render for ShortcutsPage {
             })
             .collect();
 
-        v_flex().w_full().gap(px(8.0)).children(rows)
+        v_flex().w_full().gap(px(4.0)).children(rows)
     }
 }
