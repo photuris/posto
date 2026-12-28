@@ -664,6 +664,7 @@ impl ReaderView {
     ) -> impl IntoElement {
         let theme = cx.theme();
         let sheet = reader_sheet_surface(theme);
+        let metadata = crate::theme::ensure_contrast(theme.muted_foreground, sheet, 6.0);
         let sender = email.from.first();
         let name = sender.map_or_else(|| "(unknown)".to_string(), |a| format::who(a).to_string());
         let address = sender.map(|a| a.email.clone()).unwrap_or_default();
@@ -684,14 +685,17 @@ impl ReaderView {
         let state_classify = self.state.clone();
 
         v_flex()
+            .id("reader-head")
+            .test_support()
             .flex_none()
-            .pt(px(16.0))
-            .pb(px(16.0))
+            .py(px(12.0))
             .px(px(20.0))
             .child(
                 div()
-                    .mb(px(12.0))
-                    .text_size(px(20.0))
+                    .id("reader-subject")
+                    .test_support()
+                    .mb(px(8.0))
+                    .text_size(px(16.0))
                     .font_semibold()
                     .text_color(theme.foreground)
                     .child(text::text(email.subject.clone())),
@@ -700,15 +704,20 @@ impl ReaderView {
                 h_flex()
                     .flex_wrap()
                     .items_start()
-                    .gap(px(12.0))
+                    .gap_x(px(12.0))
+                    .gap_y(px(4.0))
                     .child(
                         div()
                             .flex_none()
-                            .size(px(40.0))
+                            .id("reader-avatar")
+                            .test_support()
+                            .mt(px(1.0))
+                            .size(px(32.0))
+                            .text_size(px(12.0))
                             .rounded_full()
                             .bg(avatar.bg)
                             .border_1()
-                            .border_color(avatar.border)
+                            .border_color(mix_hsla(avatar.border, 0.45, sheet))
                             .text_color(avatar.fg)
                             .font_semibold()
                             .flex()
@@ -719,36 +728,49 @@ impl ReaderView {
                     .child(
                         v_flex()
                             .flex_1()
-                            .min_w(px(180.0))
-                            .gap(px(2.0))
+                            .min_w(px(140.0))
+                            .gap(px(1.0))
+                            .text_size(px(12.0))
+                            .text_color(metadata)
                             .child(
-                                h_flex()
-                                    .flex_wrap()
-                                    .gap(px(6.0))
-                                    .items_baseline()
-                                    .child(div().font_semibold().child(text::text(name)))
-                                    .when(show_address, |this| {
-                                        this.child(
-                                            div()
-                                                .text_color(theme.muted_foreground)
-                                                .child(text::text(address)),
-                                        )
-                                    }),
+                                div()
+                                    .id("reader-sender")
+                                    .test_support()
+                                    .text_size(px(14.0))
+                                    .text_color(theme.foreground)
+                                    .font_semibold()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .aria_label(name.clone())
+                                    .tooltip({
+                                        let sender = name.clone();
+                                        move |window, cx| {
+                                            Tooltip::new(sender.clone()).build(window, cx)
+                                        }
+                                    })
+                                    .child(text::text(name)),
                             )
-                            .when_some(to_line, |this, line| {
+                            .when(show_address, |this| {
                                 this.child(
                                     div()
-                                        .text_color(theme.muted_foreground)
-                                        .child(text::text(line)),
+                                        .id("reader-sender-address")
+                                        .test_support()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .aria_label(address.clone())
+                                        .tooltip({
+                                            let tip = address.clone();
+                                            move |window, cx| {
+                                                Tooltip::new(tip.clone()).build(window, cx)
+                                            }
+                                        })
+                                        .child(text::text(address)),
                                 )
                             })
-                            .when_some(cc_line, |this, line| {
-                                this.child(
-                                    div()
-                                        .text_color(theme.muted_foreground)
-                                        .child(text::text(line)),
-                                )
-                            })
+                            .when_some(to_line, |this, line| this.child(text::text(line)))
+                            .when_some(cc_line, |this, line| this.child(text::text(line)))
                             .when(
                                 account_chip.is_some() || !chips.is_empty() || badge.is_some(),
                                 |this| {
@@ -756,7 +778,7 @@ impl ReaderView {
                                         h_flex()
                                             .flex_wrap()
                                             .gap(px(4.0))
-                                            .mt(px(6.0))
+                                            .mt(px(4.0))
                                             .when_some(account_chip, |this, (acc_name, accent)| {
                                                 let chip_colors = soft_chip_colors(accent, sheet);
 
@@ -838,7 +860,7 @@ impl ReaderView {
                                 div()
                                     .text_size(px(12.0))
                                     .font_features(text::tabular_nums())
-                                    .text_color(cx.theme().muted_foreground)
+                                    .text_color(metadata)
                                     .child(text::text(long_date)),
                             )
                             .child(

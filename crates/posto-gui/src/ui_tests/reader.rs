@@ -185,6 +185,14 @@ fn reader_actions_and_palette_fit_narrow_windows(cx: &mut TestAppContext) {
             window.render_frame(cx);
             let reader = window.find("reader").bounds();
 
+            let avatar = window.find("reader-avatar").bounds();
+            let subject = window.find("reader-subject").bounds();
+            let sender = window.find("reader-sender").bounds();
+            assert_eq!(avatar.size, size(px(32.0), px(32.0)));
+            assert_eq!(subject.left(), reader.left() + px(20.0));
+            assert_eq!(avatar.left(), subject.left());
+            assert_eq!(sender.left(), avatar.right() + px(12.0));
+            assert_eq!(sender.top(), subject.bottom() + px(8.0));
             let toolbar = window.find("toolbar").bounds();
             let sync = window.find((ElementId::from("tool"), "Sync")).bounds();
             assert!(
