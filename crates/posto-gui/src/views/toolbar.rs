@@ -296,6 +296,8 @@ pub fn render(state: Entity<AppState>, cx: &App) -> impl IntoElement + use<> {
         .flex_none()
         .h(px(HEAD))
         .px(px(12.0))
+        .pt(px(5.0))
+        .pb(px(4.0))
         .gap(px(8.0))
         .items_center()
         .justify_between()

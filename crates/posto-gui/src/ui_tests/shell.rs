@@ -2583,7 +2583,9 @@ fn account_scope_strip_and_sidebar_disclosure_chevron(cx: &mut TestAppContext) {
                 assert_eq!(segment.top(), track.top() + px(2.0));
                 assert!((segment.size.width - all.size.width).abs() <= px(1.0));
             }
-            assert_eq!(window.find("toolbar-palette").bounds().size.height, px(28.0));
+            let palette = window.find("toolbar-palette").bounds();
+            assert_eq!(palette.size.height, px(28.0));
+            assert_eq!(palette.center().y, toolbar.center().y);
             if let Some(sidebar) = window.try_find("sidebar-head") {
                 for id in ["hide-sidebar", "search"] {
                     let bounds = window.find(id).bounds();
