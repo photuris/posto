@@ -61,19 +61,21 @@ pub const TRAY_GAP: f32 = 6.0;
 /// Minimum sidebar width in pixels.
 pub const SIDEBAR_MIN_WIDTH: f32 = 180.0;
 /// Default sidebar width in pixels.
-pub const SIDEBAR_DEFAULT_WIDTH: f32 = 220.0;
+pub const SIDEBAR_DEFAULT_WIDTH: f32 = 184.0;
 /// Maximum sidebar width in pixels.
 pub const SIDEBAR_MAX_WIDTH: f32 = 480.0;
 
 /// Minimum message list width in pixels.
 pub const LIST_MIN_WIDTH: f32 = 240.0;
 /// Default message list width in pixels.
-pub const LIST_DEFAULT_WIDTH: f32 = 360.0;
+pub const LIST_DEFAULT_WIDTH: f32 = 396.0;
 /// Maximum message list width in pixels.
 pub const LIST_MAX_WIDTH: f32 = 800.0;
 
 /// Minimum reader width in pixels before the sidebar folds away.
 pub const READER_MIN_WIDTH: f32 = 360.0;
+/// Minimum space for side-by-side mail panes.
+pub const MAIL_SPLIT_MIN_WIDTH: f32 = LIST_MIN_WIDTH + READER_MIN_WIDTH;
 /// Maximum reading column width in pixels for long-form mail text.
 pub const READER_MAX_WIDTH: f32 = 680.0;
 
@@ -287,10 +289,9 @@ pub fn gutter_resize_handle_appearance(tag: &'static str) -> ResizeHandleRendere
     )
 }
 
-/// Computes theme-harmonized avatar colors for `seed` over the active canvas
-/// background.
-pub fn avatar_colors(seed: &str, theme: &KitTheme) -> PillColors {
-    pill_colors(categorical_color(seed, theme), theme.background)
+/// Computes theme-harmonized avatar colors over the surface behind the avatar.
+pub fn avatar_colors(seed: &str, surface: Hsla, theme: &KitTheme) -> PillColors {
+    pill_colors(categorical_color(seed, theme), surface)
 }
 
 #[cfg(test)]
@@ -462,7 +463,8 @@ mod tests {
                     "Newsletters",
                     "Urgent",
                 ] {
-                    let avatar = avatar_colors(seed, theme);
+                    let avatar =
+                        avatar_colors(seed, crate::theme::list_sheet_surface(theme), theme);
                     let ratio = contrast_ratio(avatar.fg, avatar.bg);
                     assert!(
                         ratio >= 4.5,

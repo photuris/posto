@@ -6,7 +6,6 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::{Arc, LazyLock};
 
 use chrono::NaiveDate;
 use gpui_kit::assets::IconName;
@@ -20,9 +19,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, ElementId, Entity, FocusHandle, FontFeatures, Hsla,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, Render, Role,
-    ScrollStrategy, SharedString, Size, StatefulInteractiveElement as _, Styled as _, Subscription,
+    AnyElement, App, Context, ElementId, Entity, FocusHandle, Hsla, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement as _, Pixels, Render, Role, ScrollStrategy,
+    SharedString, Size, StatefulInteractiveElement as _, Styled as _, Subscription,
     TestSupportExt as _, Window, div, px, relative, size,
 };
 use posto_core::classify::Tray;
@@ -33,24 +32,16 @@ use crate::format;
 use crate::keymap;
 use crate::selection::{Click, Selection};
 use crate::state::{Folder, row_key};
-use crate::theme::{ensure_contrast_on, mix_hsla};
+use crate::theme::{ensure_contrast_on, list_sheet_surface, mix_hsla, reader_sheet_surface};
 use crate::views::{
-    HEAD, RADIUS_MD, RADIUS_SM, SHEET_RADIUS, TRAY_GAP, account_color, avatar_colors,
+    CONTROL, HEAD, RADIUS_MD, RADIUS_SM, SHEET_RADIUS, account_color, avatar_colors,
     categorical_color, sheet_border_color, sidebar, soft_chip_colors, text, tray_color,
 };
-
-/// OpenType tabular-numerals font feature (`tnum = 1`) for aligned counts and timestamps.
-fn tabular_nums() -> FontFeatures {
-    static TNUM: LazyLock<Arc<Vec<(String, u32)>>> =
-        LazyLock::new(|| Arc::new(vec![("tnum".to_string(), 1)]));
-
-    FontFeatures(TNUM.clone())
-}
 
 /// Stepped-down subject ink for read rows, clamped to at least 4.5:1 WCAG AA
 /// contrast against the normal, hover, and active row surfaces.
 pub(crate) fn read_subject_color(theme: &KitTheme) -> Hsla {
-    let bg = theme.background;
+    let bg = list_sheet_surface(theme);
     let hover = mix_hsla(theme.list_hover, f64::from(theme.list_hover.a), bg);
     let active = mix_hsla(theme.list_active, f64::from(theme.list_active.a), bg);
 
@@ -64,9 +55,11 @@ pub(crate) fn read_subject_color(theme: &KitTheme) -> Hsla {
 /// Height of a chronological date section eyebrow in the virtualised list (px).
 const DATE_HEADER_HEIGHT: f32 = 28.0;
 /// Base height of a row with sender + subject only (px), excluding the vertical gutter.
-const ROW_BASE_HEIGHT: f32 = 60.0;
-/// Additional height allocated when a row has a non-empty preview (px).
-const ROW_PREVIEW_HEIGHT: f32 = 34.0;
+const ROW_BASE_HEIGHT: f32 = 54.0;
+/// Preview line height. Search keeps two lines for the excerpt.
+const PREVIEW_LINE: f32 = 16.0;
+/// Left inset shared by message text and its divider.
+const TEXT_INSET: f32 = 12.0 + 28.0 + 10.0;
 /// Additional height allocated when a row has any mailbox/account/tray/unsure chips (px).
 const ROW_CHIPS_HEIGHT: f32 = 24.0;
 /// Bottom gutter included inside every row wrapper so item heights are exact (px).
@@ -101,6 +94,8 @@ struct PreparedRow {
     subject: SharedString,
     /// Preview snippet (empty when none).
     preview: SharedString,
+    /// Reserved preview height, excluding the gap above it.
+    preview_height: f32,
     /// Formatted short date string.
     date_text: SharedString,
     /// Whether the email is unread.
@@ -142,6 +137,8 @@ enum PreparedItem {
 pub struct MessageListView {
     /// Central application state.
     state: Entity<AppState>,
+    /// List navigation belongs to the shell while no other control has focus.
+    shell_focus: FocusHandle,
     /// Scroll handle shared by `v_virtual_list` and its vertical scrollbar.
     scroll_handle: VirtualListScrollHandle,
     /// Focus handles for the three segmented filter controls (`All`, `Unread`, `Flagged`).
@@ -171,11 +168,12 @@ pub struct MessageListView {
 
 impl MessageListView {
     /// Creates a new [`MessageListView`] observing `state`.
-    pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+    pub fn new(state: Entity<AppState>, shell_focus: FocusHandle, cx: &mut Context<Self>) -> Self {
         let sub = cx.observe(&state, |_, _, cx| cx.notify());
 
         Self {
             state,
+            shell_focus,
             scroll_handle: VirtualListScrollHandle::new(),
             filter_focus: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
             cache_key: None,
@@ -433,10 +431,20 @@ impl MessageListView {
                 }
                 None => (None, None, false),
             };
-            let has_preview = !e.preview.is_empty();
+            let preview_height = if e.preview.is_empty() {
+                0.0
+            } else if searching {
+                2.0 * PREVIEW_LINE
+            } else {
+                PREVIEW_LINE
+            };
             let has_chips = !chips.is_empty() || tray_label_opt.is_some() || unsure_chip;
             let row_height = ROW_BASE_HEIGHT
-                + if has_preview { ROW_PREVIEW_HEIGHT } else { 0.0 }
+                + if preview_height > 0.0 {
+                    preview_height + 2.0
+                } else {
+                    0.0
+                }
                 + if has_chips { ROW_CHIPS_HEIGHT } else { 0.0 }
                 + ROW_GUTTER;
             let group_name = SharedString::from(format!("row-hover-{key}"));
@@ -451,6 +459,7 @@ impl MessageListView {
                 avatar_seed: SharedString::from(seed),
                 subject: SharedString::from(e.subject.clone()),
                 preview: SharedString::from(e.preview.clone()),
+                preview_height,
                 date_text,
                 is_unread: e.is_unread(),
                 is_flagged: e.is_flagged(),
@@ -525,7 +534,14 @@ impl MessageListView {
     }
 
     /// Renders only the visible index `range` requested by `v_virtual_list`.
-    fn render_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_range(
+        &mut self,
+        range: Range<usize>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let keyboard_focus =
+            self.shell_focus.is_focused(window) && window.last_input_was_keyboard();
         let (selection, enabled_account_ids) = {
             let s = self.state.read(cx);
             let enabled: Vec<String> = s
@@ -545,7 +561,7 @@ impl MessageListView {
                     Some(self.build_date_header(key, label, *count, cx))
                 }
                 Some(PreparedItem::Row(row)) => {
-                    Some(self.build_row(row, &selection, &enabled_refs, cx))
+                    Some(self.build_row(row, &selection, keyboard_focus, &enabled_refs, cx))
                 }
                 None if self.has_more && ix == self.items.len() => Some(self.build_load_more(cx)),
                 None => None,
@@ -562,6 +578,8 @@ impl MessageListView {
         cx: &App,
     ) -> AnyElement {
         let theme = cx.theme();
+        let header = mix_hsla(theme.foreground, 0.035, list_sheet_surface(theme));
+        let ink = ensure_contrast_on(theme.muted_foreground, &[header], 6.0);
 
         h_flex()
             .id((ElementId::from("date-header"), key.clone()))
@@ -569,7 +587,7 @@ impl MessageListView {
             .w_full()
             .h(px(DATE_HEADER_HEIGHT))
             .px(px(12.0))
-            .pt(px(6.0))
+            .bg(header)
             .items_center()
             .justify_between()
             .overflow_hidden()
@@ -577,14 +595,14 @@ impl MessageListView {
                 div()
                     .text_size(px(11.0))
                     .font_semibold()
-                    .text_color(theme.muted_foreground)
+                    .text_color(ink)
                     .child(text::text(label.clone())),
             )
             .child(
                 div()
-                    .text_size(px(12.0))
-                    .font_features(tabular_nums())
-                    .text_color(theme.muted_foreground)
+                    .text_size(px(11.0))
+                    .font_features(text::tabular_nums())
+                    .text_color(ink)
                     .child(text::text(count.to_string())),
             )
             .into_any_element()
@@ -595,6 +613,7 @@ impl MessageListView {
         &self,
         row: &PreparedRow,
         selection: &Selection,
+        keyboard_focus: bool,
         enabled_account_ids: &[&str],
         cx: &App,
     ) -> AnyElement {
@@ -618,40 +637,39 @@ impl MessageListView {
 
         // Solid opaque surface matching the row's active or hover surface so
         // the floating quick-actions pill never lets preview text bleed through.
-        let active_surface = mix_hsla(
-            theme.list_active,
-            f64::from(theme.list_active.a),
-            theme.background,
-        );
-        let hover_surface = mix_hsla(
-            theme.list_hover,
-            f64::from(theme.list_hover.a),
-            theme.background,
-        );
-        let unread_surface = mix_hsla(theme.primary, 0.04, theme.background);
+        let sheet = list_sheet_surface(theme);
+        let active_surface = mix_hsla(theme.list_active, f64::from(theme.list_active.a), sheet);
+        let active_surface = if active_surface == sheet {
+            mix_hsla(theme.primary, 0.14, sheet)
+        } else {
+            active_surface
+        };
+        let hover_surface = mix_hsla(theme.list_hover, f64::from(theme.list_hover.a), sheet);
+        let unread_surface = mix_hsla(theme.primary, 0.04, sheet);
         let row_surface = if is_focused && is_selected {
             active_surface
         } else if is_selected {
-            mix_hsla(active_surface, 0.65, theme.background)
+            mix_hsla(active_surface, 0.45, sheet)
         } else if row.is_unread {
             unread_surface
         } else {
-            theme.background
+            sheet
         };
         let quick_pill_bg = if is_selected {
             row_surface
         } else {
             hover_surface
         };
-        let metadata =
-            ensure_contrast_on(theme.muted_foreground, &[row_surface, quick_pill_bg], 4.5);
+        let surfaces = [row_surface, quick_pill_bg];
+        let metadata = ensure_contrast_on(theme.muted_foreground, &surfaces, 6.0);
+        let primary = ensure_contrast_on(theme.foreground, &surfaces, 7.0);
         let subject_color = if row.is_unread {
-            theme.foreground
+            primary
         } else {
             read_subject_color(theme)
         };
-        let divider_color = mix_hsla(theme.border, 0.45, theme.background);
-        let avatar = avatar_colors(row.avatar_seed.as_ref(), theme);
+        let divider_color = mix_hsla(theme.border, 0.45, sheet);
+        let avatar = avatar_colors(row.avatar_seed.as_ref(), row_surface, theme);
         let read_icon = if row.is_unread {
             IconName::MailOpen
         } else {
@@ -673,6 +691,7 @@ impl MessageListView {
         let top_line = h_flex()
             .relative()
             .items_center()
+            .text_size(px(14.0))
             .line_height(px(20.0))
             .gap(px(6.0))
             .child(
@@ -684,7 +703,7 @@ impl MessageListView {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .text_color(theme.foreground)
+                    .text_color(primary)
                     .when(row.is_unread, |this| this.font_semibold())
                     .when(!row.is_unread, |this| this.font_medium())
                     .child(text::text(row.name.clone())),
@@ -727,7 +746,7 @@ impl MessageListView {
                     .min_w(px(42.0))
                     .text_right()
                     .text_size(px(12.0))
-                    .font_features(tabular_nums())
+                    .font_features(text::tabular_nums())
                     .text_color(metadata)
                     .group_hover(group_name.clone(), |style| style.invisible())
                     .child(text::text(row.date_text.clone())),
@@ -752,6 +771,7 @@ impl MessageListView {
                         Button::new((ElementId::from("row-toggle-read"), key_shared.clone()))
                             .ghost()
                             .xsmall()
+                            .size(px(22.0))
                             .icon(Icon::new(read_icon).size(px(14.0)))
                             .accessibility_label(read_tip)
                             .tooltip(read_tip)
@@ -769,6 +789,7 @@ impl MessageListView {
                         Button::new((ElementId::from("row-toggle-flag"), key_shared.clone()))
                             .ghost()
                             .xsmall()
+                            .size(px(22.0))
                             .icon(
                                 Icon::new(IconName::Flag)
                                     .size(px(14.0))
@@ -790,6 +811,7 @@ impl MessageListView {
                         Button::new((ElementId::from("row-archive"), key_shared.clone()))
                             .ghost()
                             .xsmall()
+                            .size(px(22.0))
                             .icon(Icon::new(IconName::Archive).size(px(14.0)))
                             .accessibility_label("Archive")
                             .tooltip("Archive")
@@ -810,7 +832,7 @@ impl MessageListView {
                             Button::new((ElementId::from("row-delete"), key_shared.clone()))
                                 .custom(delete_hover_style)
                                 .xsmall()
-                                .w(px(22.0))
+                                .size(px(22.0))
                                 .px(px(0.0))
                                 .accessibility_label("Delete")
                                 .tooltip("Delete")
@@ -841,6 +863,8 @@ impl MessageListView {
         let row_el = h_flex()
             .id((ElementId::from("row"), key_shared.clone()))
             .test_support()
+            .role(Role::ListItem)
+            .aria_selected(is_selected)
             .relative()
             .flex_1()
             .min_h_0()
@@ -848,15 +872,16 @@ impl MessageListView {
             .group(group_name.clone())
             .w_full()
             .items_start()
-            .gap(px(12.0))
+            .gap(px(10.0))
             .py(px(8.0))
-            .px(px(12.0))
+            .pl(px(12.0))
+            .pr(px(10.0))
             .rounded(px(RADIUS_MD))
             .cursor_pointer()
             .when(is_selected, |this| this.bg(row_surface))
             .when(!is_selected, |this| {
                 this.when(row.is_unread, |t| t.bg(unread_surface))
-                    .hover(|style| style.bg(theme.list_hover))
+                    .hover(|style| style.bg(hover_surface))
             })
             .on_click({
                 let state = state.clone();
@@ -891,18 +916,22 @@ impl MessageListView {
                 div()
                     .relative()
                     .flex_none()
-                    .size(px(32.0))
+                    .mt(px(2.0))
+                    .size(px(28.0))
                     .child(
                         div()
-                            .size(px(32.0))
+                            .id((ElementId::from("row-avatar"), key_shared.clone()))
+                            .test_support()
+                            .size(px(28.0))
                             .rounded_full()
                             .bg(avatar.bg)
                             .when(
-                                is_focused && (!is_selected || selection.len() > 1),
+                                is_focused
+                                    && (keyboard_focus || !is_selected || selection.len() > 1),
                                 |this| this.border_2().border_color(theme.ring),
                             )
                             .text_color(avatar.fg)
-                            .text_xs()
+                            .text_size(px(11.0))
                             .font_semibold()
                             .flex()
                             .items_center()
@@ -940,22 +969,26 @@ impl MessageListView {
                     .child(top_line)
                     .child(
                         div()
-                            .line_height(px(20.0))
+                            .text_size(px(13.0))
+                            .line_height(px(16.0))
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .text_color(subject_color)
-                            .when(row.is_unread, |this| this.font_semibold())
+                            .when(row.is_unread, |this| this.font_medium())
                             .child(text::text(row.subject.clone())),
                     )
-                    .when(!row.preview.is_empty(), |this| {
+                    .when(row.preview_height > 0.0, |this| {
                         this.child(
                             div()
                                 .text_size(px(12.0))
-                                .line_height(px(16.0))
+                                .line_height(px(PREVIEW_LINE))
                                 .text_color(metadata)
                                 .overflow_hidden()
-                                .max_h(px(32.0))
+                                .max_h(px(row.preview_height))
+                                .when(row.preview_height == PREVIEW_LINE, |this| {
+                                    this.whitespace_nowrap().text_ellipsis()
+                                })
                                 .child(text::text(row.preview.clone())),
                         )
                     })
@@ -1079,8 +1112,8 @@ impl MessageListView {
                     .id((ElementId::from("row-divider"), key_shared.clone()))
                     .test_support()
                     .flex_none()
-                    .ml(px(56.0))
-                    .mr(px(12.0))
+                    .ml(px(TEXT_INSET))
+                    .mr(px(10.0))
                     .h(px(1.0))
                     .bg(divider_color),
             )
@@ -1149,7 +1182,6 @@ impl Render for MessageListView {
         };
         let has_scope_bar = enabled_account_count > 1;
         let show_local_toggle = !sidebar_open && !has_scope_bar;
-        let sheet_top = if has_scope_bar { 0.0 } else { TRAY_GAP };
 
         if self.cache_key != Some((list_rev, today)) {
             self.rebuild_cache(list_rev, today, cx);
@@ -1165,8 +1197,9 @@ impl Render for MessageListView {
         }
 
         let theme = cx.theme();
-        let soft_divider = mix_hsla(theme.border, 0.55, theme.background);
-        let track_bg = mix_hsla(theme.foreground, 0.05, theme.background);
+        let sheet = list_sheet_surface(theme);
+        let soft_divider = mix_hsla(theme.border, 0.55, sheet);
+        let track_bg = theme.sidebar;
         let active_border = sheet_border_color(theme);
 
         let head = h_flex()
@@ -1182,33 +1215,43 @@ impl Render for MessageListView {
                 this.child(sidebar::sidebar_toggle(self.state.clone(), cx))
             })
             .child(
-                v_flex()
-                    .min_w_0()
+                div()
+                    .id("list-title")
+                    .test_support()
                     .flex_1()
+                    .min_w(px(64.0))
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .child(
-                        div()
-                            .text_ellipsis()
-                            .text_size(px(16.0))
-                            .line_height(px(20.0))
-                            .font_semibold()
-                            .text_color(theme.foreground)
-                            .child(text::text(self.title.clone())),
-                    )
-                    .child(
-                        h_flex()
-                            .gap(px(12.0))
-                            .h(px(16.0))
-                            .line_height(px(16.0))
-                            .text_size(px(12.0))
-                            .font_features(tabular_nums())
-                            .text_color(theme.muted_foreground)
-                            .when(!loading, |this| {
-                                this.children(self.counts.iter().cloned().map(text::text))
-                            }),
-                    ),
-            );
+                    .text_ellipsis()
+                    .text_size(px(16.0))
+                    .line_height(px(20.0))
+                    .font_semibold()
+                    .text_color(theme.foreground)
+                    .tooltip({
+                        let title = self.title.clone();
+                        move |window, cx| Tooltip::new(title.clone()).build(window, cx)
+                    })
+                    .child(text::text(self.title.clone())),
+            )
+            .when(!loading, |this| {
+                this.child(
+                    h_flex()
+                        .min_w_0()
+                        .flex_wrap()
+                        .justify_end()
+                        .gap_x(px(12.0))
+                        .line_height(px(16.0))
+                        .text_size(px(12.0))
+                        .font_features(text::tabular_nums())
+                        .text_color(ensure_contrast_on(theme.muted_foreground, &[sheet], 6.0))
+                        .children(self.counts.iter().cloned().map(|count| {
+                            div()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(text::text(count))
+                        })),
+                )
+            });
 
         let filter_segment = |id: &'static str,
                               label: &'static str,
@@ -1216,7 +1259,7 @@ impl Render for MessageListView {
                               focus_handle: FocusHandle| {
             let is_active = list_filter == target;
             let state = self.state.clone();
-            let active_bg = theme.background;
+            let active_bg = reader_sheet_surface(theme);
             let fg = theme.foreground;
             let muted_fg = theme.muted_foreground;
             let transparent = theme.transparent;
@@ -1231,7 +1274,7 @@ impl Render for MessageListView {
                 .track_focus(&focus_handle.tab_index(0).tab_stop(true))
                 .flex_1()
                 .min_w_0()
-                .h(px(24.0))
+                .h(px(CONTROL))
                 .px(px(6.0))
                 .items_center()
                 .justify_center()
@@ -1304,18 +1347,22 @@ impl Render for MessageListView {
                 .id("list-loading")
                 .test_support()
                 .aria_label("Loading messages")
-                .p(px(12.0))
-                .gap(px(20.0))
+                .p(px(6.0))
                 .children((0..4).map(|_| {
                     h_flex()
-                        .gap(px(12.0))
-                        .child(Skeleton::new().size(px(32.0)).rounded_full())
+                        .h(px(ROW_BASE_HEIGHT + PREVIEW_LINE + 2.0 + ROW_GUTTER))
+                        .items_start()
+                        .gap(px(10.0))
+                        .px(px(12.0))
+                        .pt(px(10.0))
+                        .child(Skeleton::new().size(px(28.0)).rounded_full())
                         .child(
                             v_flex()
                                 .flex_1()
                                 .gap(px(8.0))
                                 .child(Skeleton::new().w(relative(0.55)).h(px(12.0)))
-                                .child(Skeleton::new().secondary().w_full().h(px(12.0))),
+                                .child(Skeleton::new().secondary().w_full().h(px(10.0)))
+                                .child(Skeleton::new().secondary().w(relative(0.8)).h(px(10.0))),
                         )
                 }))
                 .into_any_element()
@@ -1353,7 +1400,7 @@ impl Render for MessageListView {
                                 h_flex()
                                     .items_center()
                                     .gap(px(4.0))
-                                    .text_xs()
+                                    .text_size(px(12.0))
                                     .text_color(theme.muted_foreground)
                                     .child(text::keycap(chord, cx))
                                     .child(text::text(label))
@@ -1368,7 +1415,7 @@ impl Render for MessageListView {
                 cx.entity(),
                 "rows",
                 self.item_sizes.clone(),
-                move |this, range, _, cx| this.render_range(range, cx),
+                move |this, range, window, cx| this.render_range(range, window, cx),
             )
             .p(px(6.0))
             .track_scroll(&scroll_handle)
@@ -1376,36 +1423,24 @@ impl Render for MessageListView {
         };
 
         v_flex()
-            .id("message-list")
+            .id("message-list-sheet")
             .test_support()
             .size_full()
             .overflow_hidden()
-            .pt(px(sheet_top))
-            .pb(px(TRAY_GAP))
-            .pl(px(if sidebar_open { 0.0 } else { TRAY_GAP }))
-            .pr(px(TRAY_GAP / 2.0))
-            .bg(cx.theme().sidebar)
+            .rounded(px(SHEET_RADIUS))
+            .bg(sheet)
+            .border_1()
+            .border_color(sheet_border_color(cx.theme()))
+            .text_color(cx.theme().foreground)
+            .child(head)
+            .child(filter_bar)
             .child(
-                v_flex()
-                    .id("message-list-sheet")
-                    .test_support()
-                    .size_full()
-                    .overflow_hidden()
-                    .rounded(px(SHEET_RADIUS))
-                    .bg(cx.theme().background)
-                    .border_1()
-                    .border_color(sheet_border_color(cx.theme()))
-                    .text_color(cx.theme().foreground)
-                    .child(head)
-                    .child(filter_bar)
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_h_0()
-                            .child(body)
-                            .vertical_scrollbar(&self.scroll_handle),
-                    ),
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(body)
+                    .vertical_scrollbar(&self.scroll_handle),
             )
     }
 }
@@ -1442,7 +1477,17 @@ mod tests {
             ]),
         };
 
+        let low_contrast = Theme {
+            mode: "dark".to_string(),
+            colors: BTreeMap::from([
+                ("background".to_string(), "#222222".to_string()),
+                ("dark_background".to_string(), "#222222".to_string()),
+                ("lighter_background".to_string(), "#222222".to_string()),
+                ("foreground".to_string(), "#606060".to_string()),
+            ]),
+        };
         for (label, theme_opt, appearance) in [
+            ("flat dark", Some(&low_contrast), WindowAppearance::Dark),
             (
                 "omarchy full_light",
                 Some(&full_light),
@@ -1455,7 +1500,10 @@ mod tests {
                 apply(theme_opt, appearance, cx);
                 let theme = cx.theme();
                 let fg = read_subject_color(theme);
-                let bg = theme.background;
+                let bg = list_sheet_surface(theme);
+                let reader = reader_sheet_surface(theme);
+                assert_ne!(bg, theme.sidebar, "{label}: tray and list");
+                assert_ne!(reader, bg, "{label}: list and reader");
                 let hover = mix_hsla(theme.list_hover, f64::from(theme.list_hover.a), bg);
                 let active = mix_hsla(theme.list_active, f64::from(theme.list_active.a), bg);
 

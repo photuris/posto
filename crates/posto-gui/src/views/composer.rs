@@ -10,7 +10,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::base::text::TextView;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
@@ -29,8 +29,10 @@ use posto_core::store::Address;
 
 use crate::app::AppState;
 use crate::keymap;
-use crate::views::input::{Ownership, observe_value};
-use crate::views::{COMPOSER_MAX_HEIGHT, COMPOSER_MAX_WIDTH, RADIUS_LG, RADIUS_SM, ROW, text};
+use crate::views::input::{Ownership, compact_input, observe_value};
+use crate::views::{
+    COMPOSER_MAX_HEIGHT, COMPOSER_MAX_WIDTH, CONTROL, RADIUS_LG, RADIUS_SM, ROW, text,
+};
 
 gpui_kit::actions!(posto_composer, [ComposerFocusNext, ComposerFocusPrev]);
 
@@ -979,7 +981,7 @@ impl Composer {
                         .py(px(4.0))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(Input::new(filter).id("from-filter").small())
+                        .child(compact_input(filter).id("from-filter"))
                         .into_any_element()
                 }),
                 MenuRow::Masked { group, index } => {
@@ -1153,6 +1155,7 @@ impl Render for Composer {
                 .child(
                     Button::new("from-button")
                         .small()
+                        .h(px(CONTROL))
                         .w_full()
                         .accessibility_label(from.clone())
                         .child(
@@ -1253,6 +1256,8 @@ impl Render for Composer {
             });
 
         let foot = h_flex()
+            .flex_wrap()
+            .justify_end()
             .flex_none()
             .w_full()
             .items_center()
@@ -1282,42 +1287,50 @@ impl Render for Composer {
                     .text_color(cx.theme().muted_foreground)
                     .when(!status.is_empty(), |this| this.child(text::text(status))),
             )
-            .child(text::labelled(
-                Button::new("composer-close")
-                    .small()
-                    .label("Close")
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        state_for_close.update(cx, |s, cx| s.close_composer(cx));
-                    }),
-                "Close",
-            ))
-            .child(text::labelled(
-                Button::new("composer-send")
-                    .primary()
-                    .small()
-                    .label("Send")
-                    .tooltip(keymap::action_tip(
-                        &self.state.read(cx).keymap,
-                        Action::Send,
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap(px(8.0))
+                    .child(text::labelled(
+                        Button::new("composer-close")
+                            .small()
+                            .h(px(CONTROL))
+                            .label("Close")
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                state_for_close.update(cx, |s, cx| s.close_composer(cx));
+                            }),
+                        "Close",
+                    ))
+                    .child(text::labelled(
+                        Button::new("composer-send")
+                            .primary()
+                            .small()
+                            .h(px(CONTROL))
+                            .label("Send")
+                            .tooltip(keymap::action_tip(
+                                &self.state.read(cx).keymap,
+                                Action::Send,
+                                "Send",
+                            ))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                state_for_send.update(cx, |s, cx| s.send(false, cx));
+                            }),
                         "Send",
                     ))
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        state_for_send.update(cx, |s, cx| s.send(false, cx));
-                    }),
-                "Send",
-            ))
-            .child(text::labelled(
-                Button::new("composer-send-archive")
-                    .small()
-                    .label("Send and archive")
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        state_for_send_archive.update(cx, |s, cx| s.send(true, cx));
-                    }),
-                "Send and archive",
-            ));
+                    .child(text::labelled(
+                        Button::new("composer-send-archive")
+                            .small()
+                            .h(px(CONTROL))
+                            .label("Send and archive")
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                state_for_send_archive.update(cx, |s, cx| s.send(true, cx));
+                            }),
+                        "Send and archive",
+                    )),
+            );
 
         let card = v_flex()
             .id("composer")
@@ -1365,12 +1378,10 @@ impl Render for Composer {
                     .gap(px(8.0))
                     .child(field_label("To:", cx))
                     .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.to)
-                                .id("composer-to")
-                                .aria_label("To")
-                                .small(),
-                        ),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(compact_input(&self.to).id("composer-to").aria_label("To")),
                     ),
             )
             .child(
@@ -1381,12 +1392,10 @@ impl Render for Composer {
                     .gap(px(8.0))
                     .child(field_label("Cc:", cx))
                     .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.cc)
-                                .id("composer-cc")
-                                .aria_label("Cc")
-                                .small(),
-                        ),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(compact_input(&self.cc).id("composer-cc").aria_label("Cc")),
                     ),
             )
             .child(
@@ -1398,10 +1407,9 @@ impl Render for Composer {
                     .child(field_label("Subject:", cx))
                     .child(
                         div().flex_1().min_w_0().child(
-                            Input::new(&self.subject)
+                            compact_input(&self.subject)
                                 .id("composer-subject")
-                                .aria_label("Subject")
-                                .small(),
+                                .aria_label("Subject"),
                         ),
                     ),
             )

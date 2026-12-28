@@ -1,18 +1,16 @@
 //! Mailbox sidebar view: search box, folder list with unread badges, and
 //! Settings footer button.
 
-use std::sync::{Arc, LazyLock};
-
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Selectable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, ElementId, Entity, Focusable as _, FontFeatures,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, SharedString,
+    App, AppContext as _, Context, ElementId, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
     px,
 };
@@ -21,18 +19,11 @@ use posto_core::shortcuts::Action;
 use crate::app::{AppState, SidebarRow, sidebar_rows};
 use crate::keymap;
 use crate::state::Folder;
-use crate::views::input::{Ownership, ValueSync, observe_value};
+use crate::views::input::{Ownership, ValueSync, compact_input, observe_value};
 use crate::views::{
-    HEAD, RADIUS_SM, ROW, TRAY_GAP, account_color, categorical_color, pill_colors, text,
+    CONTROL, HEAD, RADIUS_MD, RADIUS_SM, ROW, TRAY_GAP, account_color, categorical_color,
+    pill_colors, text,
 };
-
-/// OpenType tabular-numerals font feature (`tnum = 1`) for aligned badge counts.
-fn tabular_nums() -> FontFeatures {
-    static TNUM: LazyLock<Arc<Vec<(String, u32)>>> =
-        LazyLock::new(|| Arc::new(vec![("tnum".to_string(), 1)]));
-
-    FontFeatures(TNUM.clone())
-}
 
 /// Maps a mailbox role to its Lucide [`IconName`].
 pub(super) fn role_icon(role: &str) -> IconName {
@@ -75,7 +66,9 @@ pub(crate) fn sidebar_toggle(state: Entity<AppState>, cx: &App) -> Button {
     Button::new(id)
         .ghost()
         .small()
-        .icon(Icon::new(icon).size_4())
+        .size(px(CONTROL))
+        .px_0()
+        .child(Icon::new(icon).size(px(16.0)))
         .accessibility_label(tip.clone())
         .tooltip(tip)
         .on_click(move |_, _, cx| {
@@ -185,7 +178,7 @@ fn render_row(
     };
     let leading = match &spec.marker {
         RowMarker::Icon(icon) => Icon::new(*icon)
-            .size_4()
+            .size(px(16.0))
             .text_color(if selected {
                 theme.primary
             } else {
@@ -223,6 +216,7 @@ fn render_row(
         .items_center()
         .gap(px(8.0))
         .font_medium()
+        .text_size(px(13.0))
         .pr(px(8.0))
         .pl(px(if spec.member { 32.0 } else { 8.0 }))
         .rounded(px(RADIUS_SM))
@@ -292,9 +286,9 @@ fn render_row(
                             .rounded_full()
                             .bg(pill.bg)
                             .text_color(pill.fg)
-                            .text_size(px(12.0))
+                            .text_size(px(11.0))
                             .font_semibold()
-                            .font_features(tabular_nums())
+                            .font_features(text::tabular_nums())
                             .text_center()
                             .child(text::text(count_text)),
                     )
@@ -304,9 +298,9 @@ fn render_row(
                         .flex_none()
                         .px(px(4.0))
                         .text_color(theme.muted_foreground)
-                        .text_size(px(12.0))
+                        .text_size(px(11.0))
                         .font_normal()
-                        .font_features(tabular_nums())
+                        .font_features(text::tabular_nums())
                         .text_right()
                         .child(text::text(count_text)),
                 ),
@@ -723,11 +717,18 @@ impl Render for SidebarView {
             .collect();
 
         let has_search_text = !self.search.read(cx).value().is_empty();
+        let has_scope_bar = enabled_account_ids.len() > 1;
         let head = h_flex()
+            .id("sidebar-head")
+            .test_support()
             .flex_none()
             .h(px(HEAD))
-            .pl(px(8.0))
-            .pr(px(TRAY_GAP))
+            .pl(px(if has_scope_bar {
+                8.0
+            } else {
+                TRAY_GAP + 1.0 + 8.0
+            }))
+            .pr(px(8.0))
             .gap(px(4.0))
             .items_center()
             .child(sidebar_toggle(state.clone(), cx))
@@ -735,7 +736,7 @@ impl Render for SidebarView {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(Input::new(&self.search).id("search").small()),
+                    .child(compact_input(&self.search).id("search")),
             )
             .when(has_search_text, |this| {
                 let state = state.clone();
@@ -743,7 +744,8 @@ impl Render for SidebarView {
                 this.child(
                     Button::new("clear-search")
                         .ghost()
-                        .xsmall()
+                        .small()
+                        .size(px(CONTROL))
                         .icon(Icon::new(IconName::X).size(px(14.0)))
                         .accessibility_label("Clear search")
                         .tooltip("Clear search")
@@ -756,7 +758,7 @@ impl Render for SidebarView {
         let compose_cta = div()
             .flex_none()
             .pl(px(8.0))
-            .pr(px(TRAY_GAP))
+            .pr(px(8.0))
             .pt(px(8.0))
             .pb(px(4.0))
             .child(
@@ -764,8 +766,9 @@ impl Render for SidebarView {
                     .primary()
                     .small()
                     .w_full()
-                    .rounded_full()
-                    .icon(Icon::new(IconName::SquarePen).size_4())
+                    .h(px(CONTROL))
+                    .rounded(px(RADIUS_MD))
+                    .child(Icon::new(IconName::SquarePen).size(px(16.0)))
                     .accessibility_label("Compose")
                     .child(
                         h_flex()
@@ -774,16 +777,23 @@ impl Render for SidebarView {
                             .items_center()
                             .justify_between()
                             .gap(px(6.0))
-                            .child(div().font_medium().child(text::text("Compose")))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_medium()
+                                    .child(text::text("Compose")),
+                            )
                             .when_some(compose_chord, |this, chord| {
                                 this.child(
                                     div()
                                         .flex_none()
-                                        .px(px(6.0))
-                                        .py(px(1.0))
-                                        .rounded_full()
+                                        .px(px(4.0))
+                                        .flex()
+                                        .items_center()
+                                        .h(px(20.0))
+                                        .rounded(px(4.0))
                                         .bg(cx.theme().primary_foreground.opacity(0.16))
-                                        .text_size(px(12.0))
+                                        .text_size(px(11.0))
                                         .text_color(cx.theme().primary_foreground.opacity(0.9))
                                         .child(text::text(chord)),
                                 )
@@ -800,7 +810,7 @@ impl Render for SidebarView {
         let footer = div()
             .flex_none()
             .pl(px(8.0))
-            .pr(px(TRAY_GAP))
+            .pr(px(8.0))
             .py(px(8.0))
             .border_t_1()
             .border_color(cx.theme().border)
@@ -808,8 +818,12 @@ impl Render for SidebarView {
                 Button::new("open-settings")
                     .ghost()
                     .w_full()
+                    .h(px(ROW))
+                    .px(px(8.0))
+                    .rounded(px(RADIUS_SM))
+                    .text_size(px(13.0))
                     .selected(show_settings)
-                    .icon(Icon::new(IconName::Settings).size_4())
+                    .child(Icon::new(IconName::Settings).size(px(16.0)))
                     .accessibility_label("Settings")
                     .child(
                         div()
@@ -832,6 +846,7 @@ impl Render for SidebarView {
             .overflow_hidden()
             .bg(cx.theme().sidebar)
             .text_color(cx.theme().foreground)
+            .when(!has_scope_bar, |this| this.pt(px(TRAY_GAP + 1.0)))
             .child(head)
             .child(compose_cta)
             .child(
@@ -841,7 +856,7 @@ impl Render for SidebarView {
                     .min_h_0()
                     .overflow_y_scroll()
                     .pl(px(8.0))
-                    .pr(px(TRAY_GAP))
+                    .pr(px(8.0))
                     .pt(px(2.0))
                     .pb(px(8.0))
                     .gap(px(2.0))

@@ -2,14 +2,14 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::{ActiveTheme as _, Icon, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, ElementId, Entity, FocusHandle, Focusable as _, Hsla,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
-    Window, div, px,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, Role,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    TestSupportExt as _, Window, div, px,
 };
 use posto_core::config::Config;
 use posto_core::shortcuts::{Action, Keymap};
@@ -18,7 +18,7 @@ use posto_core::store::{Mailbox, MailboxGroup, mailbox_groups};
 use crate::app::{AppState, enabled_ids};
 use crate::keymap;
 use crate::state::Folder;
-use crate::views::input::{Ownership, observe_value};
+use crate::views::input::{Ownership, compact_input, observe_value};
 use crate::views::pickers::{PickerConfirm, PickerDown, PickerUp};
 use crate::views::{
     PALETTE_WIDTH, RADIUS_LG, RADIUS_SM, ROW, categorical_color, sidebar::role_icon, text,
@@ -616,6 +616,9 @@ impl Render for CommandPalette {
                 h_flex()
                     .id((ElementId::from("palette-row"), key_shared))
                     .test_support()
+                    .role(Role::ListItem)
+                    .aria_label(item.label.clone())
+                    .aria_selected(is_active)
                     .flex_none()
                     .h(px(ROW))
                     .w_full()
@@ -637,7 +640,7 @@ impl Render for CommandPalette {
                             this.execute(action_for_click.clone(), cx);
                         }
                     }))
-                    .child(Icon::new(icon_name).size_4().text_color(icon_color))
+                    .child(Icon::new(icon_name).size(px(16.0)).text_color(icon_color))
                     .child(
                         div()
                             .flex_1()
@@ -709,10 +712,9 @@ impl Render for CommandPalette {
                 }
             }))
             .child(
-                Input::new(&self.filter)
+                compact_input(&self.filter)
                     .id("palette-filter")
-                    .aria_label("Command palette")
-                    .small(),
+                    .aria_label("Command palette"),
             )
             .child(
                 v_flex()

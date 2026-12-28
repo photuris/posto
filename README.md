@@ -431,9 +431,11 @@ This builds the latest commit on GitHub, not your local changes. It installs `po
 
 ## Desktop layout and theming
 
+The sidebar defaults to 184px and the message list to 396px. Drag either divider to save a different width. Below 600px of available space, the list stacks above the reader and the message header scrolls with the body. Inbox previews occupy one line and search previews up to two.
+
 Use 44px pane headers, 32px single-line navigation and picker rows, and 28px controls. Use 14px body text, 12px metadata and 11px section labels. Keep the reader header, divider and remote image controls inset by 20px. Show the primary action with a filled button and derive shortcut hints from the active keymap.
 
-Posto watches `~/.local/state/omarchy/current/theme/colors.toml` for theme changes and falls back to the system appearance. Built-in sidebar icons are muted until selected. Accounts, labels, classifier trays and status indicators use the theme’s semantic colors. A soft fill marks selected rows. In a multi-selection, a ring around the avatar identifies the current message.
+Posto watches `~/.local/state/omarchy/current/theme/colors.toml` for theme changes and falls back to the system appearance. Built-in sidebar icons are muted until selected. Accounts, labels, classifier trays and status indicators use the theme’s semantic colors. A soft fill marks selected rows. A ring around the avatar identifies the current message during keyboard navigation and multi-selection.
 
 ## Mail rendering
 

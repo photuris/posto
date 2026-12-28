@@ -29,10 +29,10 @@ use posto_core::store::{Address, Attachment, Classified, EmailBody, EmailSummary
 use crate::app::{AppState, tray_label};
 use crate::format;
 use crate::keymap;
-use crate::theme::mix_hsla;
+use crate::theme::{mix_hsla, reader_sheet_surface};
 use crate::views::{
-    RADIUS_MD, READER_MAX_WIDTH, account_color, avatar_colors, categorical_color, mail_view,
-    soft_chip_colors, text, tray_color,
+    CONTROL, RADIUS_MD, READER_MAX_WIDTH, account_color, avatar_colors, categorical_color,
+    mail_view, soft_chip_colors, text, tray_color,
 };
 
 gpui_kit::actions!(posto_reader, [ReaderPageDown, ReaderPageUp]);
@@ -551,6 +551,7 @@ impl ReaderView {
             text::labelled(
                 Button::new(id)
                     .small()
+                    .h(px(CONTROL))
                     .label(label)
                     .on_click(move |_, _, cx| {
                         state.update(cx, |s, cx| s.dispatch(action, false, cx));
@@ -565,6 +566,7 @@ impl ReaderView {
             text::labelled(
                 Button::new(id)
                     .small()
+                    .h(px(CONTROL))
                     .label(label)
                     .on_click(move |_, _, cx| {
                         state.update(cx, |s, cx| s.mark_selected(action.clone(), cx));
@@ -579,6 +581,7 @@ impl ReaderView {
             text::labelled(
                 Button::new("bulk-label")
                     .small()
+                    .h(px(CONTROL))
                     .icon(Icon::new(IconName::Tag).size_4())
                     .label("Labels…")
                     .on_click(move |_, _, cx| {
@@ -609,7 +612,7 @@ impl ReaderView {
             .w_full()
             .items_center()
             .justify_center()
-            .bg(cx.theme().background)
+            .bg(reader_sheet_surface(cx.theme()))
             .child(
                 v_flex()
                     .id("bulk-panel")
@@ -636,6 +639,7 @@ impl ReaderView {
                         Button::new("bulk-clear")
                             .ghost()
                             .small()
+                            .h(px(CONTROL))
                             .label("Clear selection")
                             .on_click(move |_, _, cx| {
                                 state.update(cx, |s, cx| s.dispatch(Action::Escape, false, cx));
@@ -659,6 +663,7 @@ impl ReaderView {
         cx: &App,
     ) -> impl IntoElement {
         let theme = cx.theme();
+        let sheet = reader_sheet_surface(theme);
         let sender = email.from.first();
         let name = sender.map_or_else(|| "(unknown)".to_string(), |a| format::who(a).to_string());
         let address = sender.map(|a| a.email.clone()).unwrap_or_default();
@@ -667,7 +672,7 @@ impl ReaderView {
         } else {
             address.as_str()
         };
-        let avatar = avatar_colors(avatar_seed, theme);
+        let avatar = avatar_colors(avatar_seed, sheet, theme);
         let initials = format::initials(&name);
         let show_address = !address.is_empty() && address != name;
         let to_line = (!email.to.is_empty()).then(|| format!("To: {}", people(&email.to)));
@@ -753,8 +758,7 @@ impl ReaderView {
                                             .gap(px(4.0))
                                             .mt(px(6.0))
                                             .when_some(account_chip, |this, (acc_name, accent)| {
-                                                let chip_colors =
-                                                    soft_chip_colors(accent, theme.background);
+                                                let chip_colors = soft_chip_colors(accent, sheet);
 
                                                 this.child(
                                                     h_flex()
@@ -780,7 +784,7 @@ impl ReaderView {
                                             .children(chips.into_iter().map(|chip| {
                                                 let chip_colors = soft_chip_colors(
                                                     categorical_color(&chip, theme),
-                                                    theme.background,
+                                                    sheet,
                                                 );
 
                                                 div()
@@ -797,7 +801,7 @@ impl ReaderView {
                                                 |this, (short_label, detail, tray_key)| {
                                                     let chip_colors = soft_chip_colors(
                                                         tray_color(&tray_key, theme),
-                                                        theme.background,
+                                                        sheet,
                                                     );
 
                                                     this.child(
@@ -832,7 +836,8 @@ impl ReaderView {
                             .gap(px(4.0))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(12.0))
+                                    .font_features(text::tabular_nums())
                                     .text_color(cx.theme().muted_foreground)
                                     .child(text::text(long_date)),
                             )
@@ -845,7 +850,8 @@ impl ReaderView {
                                         this.child(text::labelled(
                                             Button::new("reader-unsubscribe")
                                                 .ghost()
-                                                .xsmall()
+                                                .small()
+                                                .h(px(CONTROL))
                                                 .icon(Icon::new(IconName::BellOff).size(px(14.0)))
                                                 .label("Unsubscribe")
                                                 .tooltip("Unsubscribe from this mailing list")
@@ -861,7 +867,8 @@ impl ReaderView {
                                     .child(text::labelled(
                                         Button::new("reader-mode")
                                             .ghost()
-                                            .xsmall()
+                                            .small()
+                                            .h(px(CONTROL))
                                             .selected(reader_mode)
                                             .icon(Icon::new(IconName::BookOpen).size(px(14.0)))
                                             .label("Reader mode")
@@ -880,7 +887,8 @@ impl ReaderView {
                                     .child(text::labelled(
                                         Button::new("reader-labels")
                                             .ghost()
-                                            .xsmall()
+                                            .small()
+                                            .h(px(CONTROL))
                                             .icon(Icon::new(IconName::Tag).size(px(14.0)))
                                             .label("Labels…")
                                             .tooltip("Add or remove labels")
@@ -894,7 +902,8 @@ impl ReaderView {
                                     .child(text::labelled(
                                         Button::new("reader-classify")
                                             .ghost()
-                                            .xsmall()
+                                            .small()
+                                            .h(px(CONTROL))
                                             .icon(Icon::new(IconName::ListTree).size(px(14.0)))
                                             .label("Classify as…")
                                             .tooltip("File this message under a classifier tray")
@@ -929,7 +938,11 @@ impl ReaderView {
             .px(px(12.0))
             .py(px(6.0))
             .rounded(px(RADIUS_MD))
-            .bg(mix_hsla(theme.foreground, 0.05, theme.background))
+            .bg(mix_hsla(
+                theme.foreground,
+                0.05,
+                reader_sheet_surface(theme),
+            ))
             .child(
                 Icon::new(IconName::ShieldOff)
                     .size(px(14.0))
@@ -946,7 +959,8 @@ impl ReaderView {
             .child(text::labelled(
                 Button::new("load-remote-content")
                     .ghost()
-                    .xsmall()
+                    .small()
+                    .h(px(CONTROL))
                     .label("Load once")
                     .text_color(theme.link)
                     .on_click(move |_, _, cx| {
@@ -964,7 +978,8 @@ impl ReaderView {
                 this.child(text::labelled(
                     Button::new("trust-sender-domain")
                         .ghost()
-                        .xsmall()
+                        .small()
+                        .h(px(CONTROL))
                         .label(trust_label)
                         .text_color(theme.link)
                         .on_click(move |_, _, cx| {
@@ -975,13 +990,12 @@ impl ReaderView {
             })
     }
 
-    /// Renders the message body from `self.cached_body` inside the scrollable
-    /// `reader-body` region with a vertical scrollbar and keyboard paging.
-    fn render_body(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Renders the message body from `self.cached_body`.
+    fn render_body(&mut self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let serif =
             matches!(self.cached_body, BodyView::ReaderHtml(_)).then(|| self.serif_font(cx));
 
-        let content = match &self.cached_body {
+        match &self.cached_body {
             BodyView::Error(err) => v_flex()
                 .flex_1()
                 .min_h_0()
@@ -1088,8 +1102,11 @@ impl ReaderView {
                         )),
                 )
                 .into_any_element(),
-        };
+        }
+    }
 
+    /// Keep paging and wheel scrolling on the same region in both layouts.
+    fn scroll_body(&self, content: impl IntoElement, cx: &mut Context<Self>) -> impl IntoElement {
         let scroll_box = v_flex()
             .id("reader-body")
             .test_support()
@@ -1202,7 +1219,7 @@ impl ReaderView {
 }
 
 impl Render for ReaderView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (
             picked,
             selected_ref,
@@ -1299,18 +1316,25 @@ impl Render for ReaderView {
         let Some(email) = selected_ref.and(email) else {
             let hints = {
                 let s = self.state.read(cx);
-                let mut out = Vec::new();
+                let chord = |action| s.keymap.chord_for(action).map(|c| keymap::chord_text(&c));
+                let navigation = [Action::Next, Action::Prev]
+                    .into_iter()
+                    .filter_map(chord)
+                    .collect::<Vec<_>>();
+                let mut hints = Vec::new();
+                if !navigation.is_empty() {
+                    hints.push((navigation, "Navigate"));
+                }
                 for (action, label) in [
-                    (Action::Next, "Next"),
-                    (Action::Prev, "Previous"),
                     (Action::Compose, "Compose"),
-                    (Action::CommandPalette, "Commands"),
+                    (Action::Search, "Search"),
+                    (Action::Sync, "Sync"),
                 ] {
-                    if let Some(chord) = s.keymap.chord_for(action) {
-                        out.push((keymap::chord_text(&chord), label));
+                    if let Some(key) = chord(action) {
+                        hints.push((vec![key], label));
                     }
                 }
-                out
+                hints
             };
             let theme = cx.theme();
 
@@ -1324,18 +1348,18 @@ impl Render for ReaderView {
                 .justify_center()
                 .gap(px(12.0))
                 .p(px(24.0))
-                .bg(theme.background)
+                .bg(reader_sheet_surface(theme))
                 .child(
                     Icon::new(IconName::Mail)
-                        .size(px(32.0))
-                        .text_color(theme.muted_foreground),
+                        .size(px(28.0))
+                        .text_color(theme.muted_foreground.opacity(0.65)),
                 )
                 .child(
                     div()
                         .text_size(px(16.0))
                         .font_semibold()
                         .text_color(theme.foreground)
-                        .child(text::text("Select a message to read")),
+                        .child(text::text("Select a message")),
                 )
                 .when(!hints.is_empty(), |this| {
                     this.child(
@@ -1344,13 +1368,13 @@ impl Render for ReaderView {
                             .justify_center()
                             .gap(px(12.0))
                             .mt(px(4.0))
-                            .children(hints.into_iter().map(|(chord, label)| {
+                            .children(hints.into_iter().map(|(keys, label)| {
                                 h_flex()
                                     .items_center()
                                     .gap(px(4.0))
-                                    .text_xs()
+                                    .text_size(px(12.0))
                                     .text_color(theme.muted_foreground)
-                                    .child(text::keycap(chord, cx))
+                                    .children(keys.into_iter().map(|key| text::keycap(key, cx)))
                                     .child(text::text(label))
                             })),
                     )
@@ -1403,15 +1427,19 @@ impl Render for ReaderView {
             }
         };
 
-        v_flex()
+        let reader = v_flex()
             .id("reader")
             .test_support()
             .flex_1()
             .min_h_0()
             .w_full()
             .overflow_hidden()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
+            .bg(reader_sheet_surface(cx.theme()))
+            .text_color(cx.theme().foreground);
+        let body = self.render_body(cx);
+        let header = v_flex()
+            .flex_none()
+            .w_full()
             .child(self.render_head(
                 &email,
                 account_chip,
@@ -1427,13 +1455,30 @@ impl Render for ReaderView {
             .child(div().flex_none().mx(px(20.0)).h(px(1.0)).bg(mix_hsla(
                 cx.theme().border,
                 0.55,
-                cx.theme().background,
-            )))
-            .child(self.render_body(cx))
-            .when(!attachments.is_empty(), |this| {
-                this.child(self.render_attachments(email.account_id, email.id, attachments, cx))
-            })
-            .into_any_element()
+                reader_sheet_surface(cx.theme()),
+            )));
+        let footer = (!attachments.is_empty()).then(|| {
+            self.render_attachments(email.account_id, email.id, attachments, cx)
+                .into_any_element()
+        });
+        if self.state.read(cx).mail_width(window) < crate::views::MAIL_SPLIT_MIN_WIDTH {
+            // A long header or consent bar can consume the whole stacked reader.
+            let message = v_flex()
+                .w_full()
+                .flex_none()
+                .child(header)
+                .child(body)
+                .children(footer);
+            reader
+                .child(self.scroll_body(message, cx))
+                .into_any_element()
+        } else {
+            reader
+                .child(header)
+                .child(self.scroll_body(body, cx))
+                .children(footer)
+                .into_any_element()
+        }
     }
 }
 

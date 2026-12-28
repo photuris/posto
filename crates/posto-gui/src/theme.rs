@@ -180,6 +180,34 @@ pub(crate) fn mix_hsla(a: Hsla, p: f64, b: Hsla) -> Hsla {
     .into()
 }
 
+/// Keep dark sheets above the chrome even when a theme supplies a brighter sidebar.
+pub(crate) fn list_sheet_surface(theme: &KitTheme) -> Hsla {
+    if !theme.is_dark() {
+        return mix_hsla(theme.sidebar, 0.45, theme.background);
+    }
+
+    let list = mix_hsla(theme.secondary, 0.32, theme.background);
+    if relative_luminance(list) > relative_luminance(theme.sidebar) {
+        list
+    } else {
+        mix_hsla(theme.secondary, 0.35, theme.sidebar)
+    }
+}
+
+/// The reading canvas and active filter sit one step above the message list.
+pub(crate) fn reader_sheet_surface(theme: &KitTheme) -> Hsla {
+    if !theme.is_dark() {
+        return theme.background;
+    }
+
+    let reader = mix_hsla(theme.secondary, 0.64, theme.background);
+    if relative_luminance(reader) > relative_luminance(list_sheet_surface(theme)) {
+        reader
+    } else {
+        mix_hsla(theme.secondary, 0.65, theme.sidebar)
+    }
+}
+
 /// Adjusts `fg` toward the most contrasting monochrome ink across `surfaces` in
 /// 2% steps until its WCAG contrast ratio against every surface in `surfaces`
 /// is at least `target`. Returns `fg` unchanged when `surfaces` is empty,
@@ -462,7 +490,7 @@ pub fn apply(theme: Option<&Theme>, appearance: WindowAppearance, cx: &mut App) 
         // secondary (raised surface) step visibly off background.
         if kit.sidebar == bg {
             let target = if kit.is_dark() { black } else { fg };
-            let candidate = mix_hsla(target, 0.04, bg);
+            let candidate = mix_hsla(target, if kit.is_dark() { 0.25 } else { 0.04 }, bg);
             let sidebar = if candidate != bg {
                 candidate
             } else {
@@ -474,7 +502,7 @@ pub fn apply(theme: Option<&Theme>, appearance: WindowAppearance, cx: &mut App) 
 
         if kit.secondary == bg {
             let candidate = if kit.is_dark() {
-                mix_hsla(fg, 0.06, bg)
+                mix_hsla(fg, 0.08, bg)
             } else {
                 let lighter = mix_hsla(white, 0.06, bg);
                 if lighter != bg {

@@ -74,9 +74,27 @@ fn keys_reach_the_app_only_outside_text_fields(cx: &mut TestAppContext) {
     );
 
     cx.update_window(window, |_, window, cx| {
+        let avatar = (
+            ElementId::from("row-avatar"),
+            SharedString::from(order[1].clone()),
+        );
+        let ring_visible = |window: &gpui_kit::Window| {
+            let bounds = window
+                .find(avatar.clone())
+                .bounds()
+                .scale(window.scale_factor());
+            window
+                .painted_quads()
+                .iter()
+                .any(|quad| quad.bounds == bounds && quad.border_widths.top.0 > 0.0)
+        };
+        window.render_frame(cx);
+        assert!(ring_visible(window), "keyboard focus needs a visible cue");
         window.click("search", cx);
         assert_eq!(window.find("search").focused(), Some(true));
         window.press("j", cx);
+        window.render_frame(cx);
+        assert!(!ring_visible(window), "search owns keyboard focus");
     })
     .unwrap();
     cx.run_until_parked();
@@ -307,9 +325,9 @@ fn each_divider_resizes_only_its_pane(cx: &mut TestAppContext) {
         .unwrap()
     };
 
-    assert_eq!(cx.read(|cx| state.read(cx).sidebar_width), 220);
-    assert_eq!(cx.read(|cx| state.read(cx).list_width), 360);
-    assert_eq!(pane_widths(cx), (220, 360));
+    assert_eq!(cx.read(|cx| state.read(cx).sidebar_width), 184);
+    assert_eq!(cx.read(|cx| state.read(cx).list_width), 396);
+    assert_eq!(pane_widths(cx), (184, 396));
 
     // Drag the sidebar divider right by 50 px: only sidebar_width changes and saves.
     drag_handle(cx, 0, 50.0);
@@ -317,17 +335,17 @@ fn each_divider_resizes_only_its_pane(cx: &mut TestAppContext) {
     let after_sidebar_right = cx.read(|cx| state.read(cx).sidebar_width);
 
     assert!(
-        (268..=272).contains(&after_sidebar_right),
+        (232..=236).contains(&after_sidebar_right),
         "sidebar_width after +50 px drag: {after_sidebar_right}"
     );
-    assert_eq!(cx.read(|cx| state.read(cx).list_width), 360);
-    assert_eq!(pane_widths(cx), (after_sidebar_right, 360));
+    assert_eq!(cx.read(|cx| state.read(cx).list_width), 396);
+    assert_eq!(pane_widths(cx), (after_sidebar_right, 396));
     assert_eq!(saved.borrow().len(), 1);
     assert_eq!(
         saved.borrow().last().unwrap().ui.sidebar_width,
         after_sidebar_right
     );
-    assert_eq!(saved.borrow().last().unwrap().ui.list_width, 360);
+    assert_eq!(saved.borrow().last().unwrap().ui.list_width, 396);
 
     // Drag the sidebar divider left by 30 px: only sidebar_width changes and saves.
     drag_handle(cx, 0, -30.0);
@@ -335,17 +353,17 @@ fn each_divider_resizes_only_its_pane(cx: &mut TestAppContext) {
     let after_sidebar_left = cx.read(|cx| state.read(cx).sidebar_width);
 
     assert!(
-        (238..=242).contains(&after_sidebar_left),
+        (202..=206).contains(&after_sidebar_left),
         "sidebar_width after -30 px drag: {after_sidebar_left}"
     );
-    assert_eq!(cx.read(|cx| state.read(cx).list_width), 360);
-    assert_eq!(pane_widths(cx), (after_sidebar_left, 360));
+    assert_eq!(cx.read(|cx| state.read(cx).list_width), 396);
+    assert_eq!(pane_widths(cx), (after_sidebar_left, 396));
     assert_eq!(saved.borrow().len(), 2);
     assert_eq!(
         saved.borrow().last().unwrap().ui.sidebar_width,
         after_sidebar_left
     );
-    assert_eq!(saved.borrow().last().unwrap().ui.list_width, 360);
+    assert_eq!(saved.borrow().last().unwrap().ui.list_width, 396);
 
     // Drag the message-list divider right by 50 px: only list_width changes and saves.
     drag_handle(cx, 1, 50.0);
@@ -353,7 +371,7 @@ fn each_divider_resizes_only_its_pane(cx: &mut TestAppContext) {
     let after_list_right = cx.read(|cx| state.read(cx).list_width);
 
     assert!(
-        (408..=412).contains(&after_list_right),
+        (444..=448).contains(&after_list_right),
         "list_width after +50 px drag: {after_list_right}"
     );
     assert_eq!(
@@ -377,7 +395,7 @@ fn each_divider_resizes_only_its_pane(cx: &mut TestAppContext) {
     let after_list_left = cx.read(|cx| state.read(cx).list_width);
 
     assert!(
-        (378..=382).contains(&after_list_left),
+        (414..=418).contains(&after_list_left),
         "list_width after -30 px drag: {after_list_left}"
     );
     assert_eq!(
@@ -2496,6 +2514,20 @@ fn account_scope_strip_and_sidebar_disclosure_chevron(cx: &mut TestAppContext) {
             let toolbar = window.find("toolbar").bounds();
             assert_eq!(head.size.height, px(44.0));
             assert_eq!(head.center().y, toolbar.center().y);
+            assert_eq!(window.find("filter-bar").bounds().size.height, px(32.0));
+            assert_eq!(window.find("filter-all").bounds().size.height, px(28.0));
+            if let Some(sidebar) = window.try_find("sidebar-head") {
+                let top = window.try_find("account-scope-bar").map_or(head, |bar| bar.bounds());
+                assert_eq!(sidebar.bounds().center().y, top.center().y);
+                for id in ["hide-sidebar", "search"] {
+                    let bounds = window.find(id).bounds();
+                    assert_eq!(bounds.size.height, px(28.0), "{label}: {id}");
+                    assert_eq!(bounds.center().y, top.center().y, "{label}: {id}");
+                }
+                let compose = window.find("sidebar-compose").bounds();
+                assert_eq!(compose.size.height, px(28.0));
+                assert_eq!(compose.top(), sidebar.bounds().bottom() + px(8.0));
+            }
 
             let list_sheet = window.find("message-list-sheet").bounds();
             let reader_sheet = window.find("reader-sheet").bounds();
@@ -2627,8 +2659,8 @@ fn account_scope_strip_and_sidebar_disclosure_chevron(cx: &mut TestAppContext) {
             .width
             .as_f32()
             .round() as u32;
-        assert_eq!(sidebar_w, 220, "sidebar outer width must remain 220px");
-        assert_eq!(list_w, 360, "message-list outer width must remain 360px");
+        assert_eq!(sidebar_w, 184, "sidebar outer width must remain 184px");
+        assert_eq!(list_w, 396, "message-list outer width must remain 396px");
 
         let reply_cap = window.find("toolbar-reply-capsule");
         let disp_cap = window.find("toolbar-disposition-capsule");
@@ -3399,6 +3431,15 @@ fn segmented_filter_bar_date_headers_and_aligned_unread_rows(cx: &mut TestAppCon
         let unread_key = SharedString::from("default/m-today-u");
         let read_key = SharedString::from("default/m-yest-r");
 
+        let avatar = window
+            .find((ElementId::from("row-avatar"), unread_key.clone()))
+            .bounds();
+        let row = window
+            .find((ElementId::from("row"), unread_key.clone()))
+            .bounds();
+        assert_eq!(avatar.size, size(px(28.0), px(28.0)));
+        assert_eq!(avatar.left(), row.left() + px(12.0));
+        assert_eq!(row.size.height, px(72.0));
         let dot_bounds = window
             .find((ElementId::from("row-unread"), unread_key.clone()))
             .bounds();
@@ -3452,12 +3493,12 @@ fn segmented_filter_bar_date_headers_and_aligned_unread_rows(cx: &mut TestAppCon
                 let hover_surface = mix_hsla(
                     theme.list_hover,
                     f64::from(theme.list_hover.a),
-                    theme.background,
+                    crate::theme::list_sheet_surface(theme),
                 );
                 let active_surface = mix_hsla(
                     theme.list_active,
                     f64::from(theme.list_active.a),
-                    theme.background,
+                    crate::theme::list_sheet_surface(theme),
                 );
                 let center = window.find(unread_row_id.clone()).bounds().center();
                 (hover_surface, active_surface, center)

@@ -99,8 +99,8 @@ pub struct UiConfig {
 impl Default for UiConfig {
     fn default() -> Self {
         UiConfig {
-            sidebar_width: 220,
-            list_width: 360,
+            sidebar_width: 184,
+            list_width: 396,
             decorations: "auto".into(),
         }
     }
@@ -963,6 +963,15 @@ mod tests {
         assert_eq!(cfg.accounts[0].session_url, DEFAULT_SESSION_URL);
         assert_eq!(cfg.sync.refresh_minutes, 5);
         assert_eq!(cfg.sync.initial_limit, 1000);
+    }
+
+    #[test]
+    fn pane_width_defaults_only_fill_missing_values() {
+        let custom: UiConfig = toml::from_str("sidebar_width = 220").unwrap();
+        assert_eq!((custom.sidebar_width, custom.list_width), (220, 396));
+
+        let custom: UiConfig = toml::from_str("list_width = 360").unwrap();
+        assert_eq!((custom.sidebar_width, custom.list_width), (184, 360));
     }
 
     #[test]

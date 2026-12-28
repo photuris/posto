@@ -1736,6 +1736,16 @@ impl AppState {
             .collect()
     }
 
+    /// Space the list and reader can share after the sidebar folds or reopens.
+    pub(crate) fn mail_width(&self, window: &Window) -> f32 {
+        let sidebar = if self.sidebar_open {
+            self.sidebar_width
+        } else {
+            0
+        };
+        window.viewport_size().width.as_f32() - sidebar as f32
+    }
+
     /// Shows or hides the sidebar by hand.
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_open = !self.sidebar_open;
@@ -5661,8 +5671,9 @@ impl Shell {
         let sidebar = state.read(cx).sidebar_open.then(|| {
             cx.new(|cx| crate::views::sidebar::SidebarView::new(state.clone(), window, cx))
         });
-        let message_list =
-            cx.new(|cx| crate::views::message_list::MessageListView::new(state.clone(), cx));
+        let message_list = cx.new(|cx| {
+            crate::views::message_list::MessageListView::new(state.clone(), focus.clone(), cx)
+        });
         let reader = cx.new(|cx| crate::views::reader::ReaderView::new(state.clone(), cx));
 
         window.focus(&focus, cx);
@@ -6154,14 +6165,30 @@ impl Render for Shell {
                 )
                 .into_any_element()
         } else {
-            let state_for_list_resize = self.state.clone();
+            let available = self.state.read(cx).mail_width(window);
+            let stacked = available < crate::views::MAIL_SPLIT_MIN_WIDTH;
+            let gap = crate::views::TRAY_GAP;
+            let left = if sidebar_open { 0.0 } else { gap };
+            let list_pane = div()
+                .id("message-list")
+                .test_support()
+                .size_full()
+                .overflow_hidden()
+                .pt(px(sheet_top))
+                .pl(px(left))
+                .pr(px(if stacked { gap } else { gap / 2.0 }))
+                .pb(px(if stacked { gap / 2.0 } else { gap }))
+                .when(stacked, |pane| pane.flex_1().min_h_0())
+                .bg(chrome_bg)
+                .child(self.message_list.clone());
             let toolbar_view = crate::views::toolbar::render(self.state.clone(), cx);
             let right_column = div()
                 .size_full()
-                .pt(px(sheet_top))
-                .pb(px(crate::views::TRAY_GAP))
-                .pl(px(crate::views::TRAY_GAP / 2.0))
-                .pr(px(crate::views::TRAY_GAP))
+                .pt(px(if stacked { gap / 2.0 } else { sheet_top }))
+                .pb(px(gap))
+                .pl(px(if stacked { left } else { gap / 2.0 }))
+                .pr(px(gap))
+                .when(stacked, |pane| pane.flex_1().min_h_0())
                 .bg(chrome_bg)
                 .child(
                     v_flex()
@@ -6170,32 +6197,45 @@ impl Render for Shell {
                         .size_full()
                         .overflow_hidden()
                         .rounded(px(crate::views::SHEET_RADIUS))
-                        .bg(sheet_bg)
+                        .bg(crate::theme::reader_sheet_surface(theme))
                         .border_1()
                         .border_color(sheet_border)
                         .child(toolbar_view)
                         .child(self.reader.clone()),
                 );
 
-            h_resizable("mail-panes")
-                .with_handle_appearance(crate::views::gutter_resize_handle_appearance("mail-panes"))
-                .on_resize(move |resizable, _, cx| {
-                    let sizes = resizable.read(cx).sizes();
-                    let list = sizes.first().map(|p| p.as_f32().round().max(0.0) as u32);
+            if stacked {
+                v_flex()
+                    .size_full()
+                    .child(list_pane)
+                    .child(right_column)
+                    .into_any_element()
+            } else {
+                let state_for_list_resize = self.state.clone();
+                let max_list =
+                    (available - crate::views::READER_MIN_WIDTH).min(crate::views::LIST_MAX_WIDTH);
+                let visible_width = max_list.min(list_width as f32);
+                // Kit remembers the measured split. Keep temporary clamps out of the saved split.
+                h_resizable(("mail-panes", visible_width as usize))
+                    .with_handle_appearance(crate::views::gutter_resize_handle_appearance(
+                        "mail-panes",
+                    ))
+                    .on_resize(move |resizable, _, cx| {
+                        let sizes = resizable.read(cx).sizes();
+                        let list = sizes.first().map(|p| p.as_f32().round().max(0.0) as u32);
 
-                    state_for_list_resize.update(cx, |s, cx| s.set_pane_widths(None, list, cx));
-                })
-                .child(
-                    resizable_panel()
-                        .size(px(list_width as f32))
-                        .size_range(
-                            px(crate::views::LIST_MIN_WIDTH)..px(crate::views::LIST_MAX_WIDTH),
-                        )
-                        .fixed()
-                        .child(self.message_list.clone()),
-                )
-                .child(resizable_panel().child(right_column))
-                .into_any_element()
+                        state_for_list_resize.update(cx, |s, cx| s.set_pane_widths(None, list, cx));
+                    })
+                    .child(
+                        resizable_panel()
+                            .size(px(visible_width))
+                            .size_range(px(crate::views::LIST_MIN_WIDTH)..px(max_list))
+                            .fixed()
+                            .child(list_pane),
+                    )
+                    .child(resizable_panel().child(right_column))
+                    .into_any_element()
+            }
         };
         let main_pane = if has_scope_bar {
             let state_all = self.state.clone();
@@ -6209,8 +6249,8 @@ impl Render for Shell {
                 .test_support()
                 .flex_none()
                 .w_full()
-                .h(px(38.0))
-                .px(px(crate::views::TRAY_GAP))
+                .h(px(crate::views::HEAD))
+                .px(px(8.0))
                 .gap(px(4.0))
                 .items_center()
                 .bg(chrome_bg);
@@ -6227,7 +6267,7 @@ impl Render for Shell {
                     .id("scope-all")
                     .test_support()
                     .flex_none()
-                    .h(px(26.0))
+                    .h(px(crate::views::CONTROL))
                     .px(px(10.0))
                     .items_center()
                     .gap(px(6.0))
@@ -6271,7 +6311,7 @@ impl Render for Shell {
                         ))
                         .test_support()
                         .flex_none()
-                        .h(px(26.0))
+                        .h(px(crate::views::CONTROL))
                         .px(px(10.0))
                         .items_center()
                         .gap(px(6.0))

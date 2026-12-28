@@ -180,7 +180,7 @@ fn sidebar_folds_in_a_narrow_window_unless_toggled_by_hand(cx: &mut TestAppConte
     let (_window, state) = setup(backend_with(Config::default()), cx);
 
     in_app(cx, &state, |s, cx| {
-        // Default widths: 220 + 360 + 12 + 360 = 952.
+        // Default widths: 184 + 396 + 12 + 360 = 952.
         s.set_window_width(1400.0, cx);
         assert!(s.sidebar_open);
 

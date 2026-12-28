@@ -2,14 +2,14 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, ElementId, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, KeyBinding, MouseButton, ParentElement as _, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
     TestSupportExt as _, Window, div, px,
 };
 use posto_core::classify::Tray;
@@ -19,7 +19,7 @@ use crate::app::{
     AppState, LabelState, enabled_ids, label_intent, label_removable, label_state, selected_emails,
     tray_label,
 };
-use crate::views::input::{Ownership, observe_value};
+use crate::views::input::{Ownership, compact_input, observe_value};
 use crate::views::{
     PICKER_WIDTH, RADIUS_LG, RADIUS_SM, ROW, categorical_color, role_color, text, tray_color,
 };
@@ -347,6 +347,9 @@ impl Render for ListPicker {
             h_flex()
                 .id((ElementId::from("picker-row"), key_shared))
                 .test_support()
+                .role(Role::ListItem)
+                .aria_label(row.label.clone())
+                .aria_selected(is_active)
                 .flex_none()
                 .h(px(ROW))
                 .w_full()
@@ -428,7 +431,7 @@ impl Render for ListPicker {
                     .text_color(cx.theme().foreground)
                     .child(text::text(title)),
             )
-            .child(Input::new(&self.filter).id("picker-filter").small())
+            .child(compact_input(&self.filter).id("picker-filter"))
             .child(
                 v_flex()
                     .id("picker-rows")

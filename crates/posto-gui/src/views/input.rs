@@ -6,9 +6,16 @@
 use std::{cell::RefCell, rc::Rc};
 
 use gpui_kit::{
-    App, Context, Entity, Subscription, Window,
-    component::input::{InputEvent, InputState},
+    App, Context, Entity, Styled, Subscription, Window,
+    component::Sizable as _,
+    component::input::{Input, InputEvent, InputState},
+    px,
 };
+
+/// Kit's inherent Input::h only sets multiline height. Size the single-line frame.
+pub(super) fn compact_input(state: &Entity<InputState>) -> Input {
+    Styled::h(Input::new(state).small(), px(super::CONTROL))
+}
 
 /// Ownership state of an observed [`InputState`] when a queued change event or
 /// entity notification runs.

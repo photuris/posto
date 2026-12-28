@@ -4,7 +4,7 @@ use std::fmt::Display;
 
 #[cfg(test)]
 use chrono::FixedOffset;
-use chrono::{DateTime, Local, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Local, TimeZone, Utc};
 use posto_core::store::Address;
 
 /// Avatar letters: first letters of the first two words, or the first
@@ -86,23 +86,21 @@ pub fn date_bucket_in<Tz: TimeZone>(rfc3339: &str, now: DateTime<Utc>, tz: &Tz) 
     }
 }
 
-/// List-row date: `HH:MM` today, a weekday name within six days, else `D/M/YYYY`.
+/// Show local time today, a short weekday for the past six days, then month and day.
 /// Unparsable input is returned as is.
 pub fn short_date(rfc3339: &str, now: DateTime<Utc>) -> String {
     let Ok(parsed) = DateTime::parse_from_rfc3339(rfc3339) else {
         return rfc3339.to_string();
     };
     let when = parsed.with_timezone(&Local);
-    let days = now
-        .with_timezone(&Local)
-        .date_naive()
-        .signed_duration_since(when.date_naive())
-        .num_days();
+    let today = now.with_timezone(&Local).date_naive();
+    let days = today.signed_duration_since(when.date_naive()).num_days();
 
     match days {
         0 => when.format("%H:%M").to_string(),
-        1..=6 => when.format("%A").to_string(),
-        _ => when.format("%-d/%-m/%Y").to_string(),
+        1..=6 => when.format("%a").to_string(),
+        _ if when.year() == today.year() => when.format("%b %-d").to_string(),
+        _ => when.format("%b %-d %Y").to_string(),
     }
 }
 
@@ -196,17 +194,19 @@ mod tests {
 
     #[test]
     fn short_date_buckets() {
-        let now = Utc::now();
+        let now = Utc.with_ymd_and_hms(2026, 11, 8, 12, 0, 0).unwrap();
         let local = |d: DateTime<Utc>, fmt: &str| d.with_timezone(&Local).format(fmt).to_string();
         let three = now - Duration::days(3);
         let thirty = now - Duration::days(30);
+        let old = now - Duration::days(400);
 
         assert_eq!(short_date(&now.to_rfc3339(), now), local(now, "%H:%M"));
-        assert_eq!(short_date(&three.to_rfc3339(), now), local(three, "%A"));
+        assert_eq!(short_date(&three.to_rfc3339(), now), local(three, "%a"));
         assert_eq!(
             short_date(&thirty.to_rfc3339(), now),
-            local(thirty, "%-d/%-m/%Y")
+            local(thirty, "%b %-d")
         );
+        assert_eq!(short_date(&old.to_rfc3339(), now), local(old, "%b %-d %Y"));
         assert_eq!(short_date("junk", now), "junk");
     }
 

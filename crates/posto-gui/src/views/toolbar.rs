@@ -57,7 +57,7 @@ fn action_button(
             .when(!disabled, |el| {
                 el.group_hover(group.clone(), move |s| s.text_color(danger))
             })
-            .child(Icon::new(icon).size_4());
+            .child(Icon::new(icon).size(px(16.0)));
 
         div()
             .group(group)
@@ -65,7 +65,7 @@ fn action_button(
                 Button::new((ElementId::from("tool"), label))
                     .custom(style)
                     .small()
-                    .w(px(CONTROL))
+                    .size(px(CONTROL))
                     .px(px(0.0))
                     .disabled(disabled)
                     .accessibility_label(tip.clone())
@@ -80,8 +80,10 @@ fn action_button(
         Button::new((ElementId::from("tool"), label))
             .ghost()
             .small()
+            .size(px(CONTROL))
             .disabled(disabled)
-            .icon(Icon::new(icon).size_4())
+            .px_0()
+            .child(Icon::new(icon).size(px(16.0)))
             .accessibility_label(tip.clone())
             .tooltip(tip)
             .on_click(move |_, _, cx| {
@@ -114,7 +116,7 @@ pub fn render(state: Entity<AppState>, cx: &App) -> impl IntoElement + use<> {
         let palette_chord = s
             .keymap
             .chord_for(Action::CommandPalette)
-            .map(|c| keymap::chord_text(&c));
+            .map(|c| c.to_string());
         let palette_label = palette_chord.unwrap_or_else(|| "Commands".to_string());
         let palette_tip = title(&s.keymap, 0, "Command palette", Action::CommandPalette);
 
@@ -141,6 +143,8 @@ pub fn render(state: Entity<AppState>, cx: &App) -> impl IntoElement + use<> {
         let btn = Button::new((ElementId::from("tool"), "Sync"))
             .ghost()
             .small()
+            .size(px(CONTROL))
+            .px_0()
             .accessibility_label(sync_tip.clone())
             .tooltip(sync_tip)
             .on_click(move |_, _, cx| {
@@ -148,14 +152,14 @@ pub fn render(state: Entity<AppState>, cx: &App) -> impl IntoElement + use<> {
             });
 
         if syncing {
-            btn.icon(
+            btn.child(
                 Spinner::new()
                     .icon(IconName::RefreshCw)
                     .color(theme.primary)
-                    .small(),
+                    .with_size(px(16.0)),
             )
         } else {
-            btn.icon(Icon::new(IconName::RefreshCw).size_4())
+            btn.child(Icon::new(IconName::RefreshCw).size(px(16.0)))
         }
     };
 
@@ -255,7 +259,10 @@ pub fn render(state: Entity<AppState>, cx: &App) -> impl IntoElement + use<> {
                 Button::new((ElementId::from("tool"), "Compose"))
                     .primary()
                     .small()
-                    .icon(Icon::new(IconName::SquarePen).size_4())
+                    .size(px(CONTROL))
+                    .rounded(px(RADIUS_MD))
+                    .px_0()
+                    .child(Icon::new(IconName::SquarePen).size(px(16.0)))
                     .accessibility_label(compose_tip.clone())
                     .tooltip(compose_tip)
                     .on_click(move |_, _, cx| {

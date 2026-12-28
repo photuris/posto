@@ -176,7 +176,7 @@ fn reader_actions_and_palette_fit_narrow_windows(cx: &mut TestAppContext) {
     let (window, state, order) = seeded(Config::default(), cx);
     select_first_with_body(cx, window, &state, &order[0], make_body(Some("Body"), None));
 
-    for width in [1440.0, 760.0] {
+    for width in [1440.0, 760.0, 640.0, 375.0, 1440.0] {
         cx.simulate_window_resize(window, size(px(width), px(800.0)));
         cx.run_until_parked();
         cx.update_window(window, |_, window, cx| {
@@ -185,6 +185,35 @@ fn reader_actions_and_palette_fit_narrow_windows(cx: &mut TestAppContext) {
             window.render_frame(cx);
             let reader = window.find("reader").bounds();
 
+            let toolbar = window.find("toolbar").bounds();
+            let sync = window.find((ElementId::from("tool"), "Sync")).bounds();
+            assert!(
+                sync.right() <= toolbar.right(),
+                "{sync:?} outside {toolbar:?}"
+            );
+            assert_eq!(sync.size, size(px(28.0), px(28.0)));
+            let list = window.find("message-list").bounds();
+            let sheet = window.find("reader-sheet").bounds();
+            assert!(
+                sheet.right() <= px(width),
+                "reader clipped at {width}: {sheet:?}"
+            );
+            if width == 375.0 {
+                assert_eq!(list.size.width, px(width));
+                assert!(list.bottom() <= sheet.top());
+                assert!(window.find("reader-body").bounds().size.height > px(0.0));
+            } else {
+                assert_eq!(
+                    list.size.width,
+                    px(if width == 640.0 { 280.0 } else { 396.0 })
+                );
+                assert!(list.right() <= sheet.left());
+            }
+            if width < 1440.0 {
+                let compose = window.find((ElementId::from("tool"), "Compose")).bounds();
+                assert_eq!(compose.size, size(px(28.0), px(28.0)));
+                assert!(compose.left() >= toolbar.left());
+            }
             for id in ["reader-mode", "reader-labels", "reader-classify"] {
                 let action = window.find(id).bounds();
                 assert!(
@@ -200,6 +229,19 @@ fn reader_actions_and_palette_fit_narrow_windows(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update_window(window, |_, window, cx| {
         assert_eq!(window.viewport_size().width, px(375.0));
+        window.render_frame(cx);
+        window.click((ElementId::from("tool"), "Compose"), cx);
+        window.render_frame(cx);
+        let composer = window.find("composer").bounds();
+        for id in ["composer-close", "composer-send", "composer-send-archive"] {
+            let bounds = window.find(id).bounds();
+            assert!(
+                bounds.left() >= composer.left() && bounds.right() <= composer.right(),
+                "{id}: {bounds:?} outside {composer:?}"
+            );
+            assert_eq!(bounds.size.height, px(28.0));
+        }
+        window.press("escape", cx);
         window.render_frame(cx);
         window.press("ctrl-k", cx);
         window.render_frame(cx);
