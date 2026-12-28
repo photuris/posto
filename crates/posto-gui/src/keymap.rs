@@ -310,6 +310,13 @@ pub fn action_label(action: Action) -> String {
         .unwrap_or_default()
 }
 
+pub(crate) fn action_tip(keymap: &Keymap, action: Action, label: &str) -> String {
+    match keymap.chord_for(action) {
+        Some(chord) => format!("{label} ({})", chord_text(&chord)),
+        None => label.to_string(),
+    }
+}
+
 /// Chord text that `Keymap::parse_chord` reads back, e.g. `ctrl+enter`.
 pub fn chord_text(c: &Chord) -> String {
     let mut parts: Vec<&str> = Vec::new();

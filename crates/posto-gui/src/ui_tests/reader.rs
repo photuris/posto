@@ -172,6 +172,47 @@ fn html_mail_draws_through_the_text_view(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn reader_actions_and_palette_fit_narrow_windows(cx: &mut TestAppContext) {
+    let (window, state, order) = seeded(Config::default(), cx);
+    select_first_with_body(cx, window, &state, &order[0], make_body(Some("Body"), None));
+
+    for width in [1440.0, 760.0] {
+        cx.simulate_window_resize(window, size(px(width), px(800.0)));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            assert_eq!(window.viewport_size().width, px(width));
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let reader = window.find("reader").bounds();
+
+            for id in ["reader-mode", "reader-labels", "reader-classify"] {
+                let action = window.find(id).bounds();
+                assert!(
+                    action.left() >= reader.left() && action.right() <= reader.right(),
+                    "{id} at {action:?} outside {reader:?}"
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    cx.simulate_window_resize(window, size(px(375.0), px(800.0)));
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        assert_eq!(window.viewport_size().width, px(375.0));
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.render_frame(cx);
+        let palette = window.find("palette").bounds();
+        assert!(
+            palette.left() >= px(0.0) && palette.right() <= px(375.0),
+            "{palette:?}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn reader_mode_draws_the_reader_html(cx: &mut TestAppContext) {
     let (window, state, order) = seeded(Config::default(), cx);
 
@@ -190,7 +231,7 @@ fn reader_mode_draws_the_reader_html(cx: &mut TestAppContext) {
     })
     .unwrap();
 
-    click_button(cx, window, "Reader Mode");
+    click_button(cx, window, "Reader mode");
 
     cx.update_window(window, |_, window, _cx| {
         assert!(window.try_find("reader-column").is_some());
@@ -205,7 +246,7 @@ fn reader_mode_draws_the_reader_html(cx: &mut TestAppContext) {
         "reader-column did not hold body text: {reader_texts:?}"
     );
 
-    click_button(cx, window, "Reader Mode");
+    click_button(cx, window, "Reader mode");
 
     cx.update_window(window, |_, window, _cx| {
         assert!(window.try_find("mail-html").is_some());
@@ -1039,6 +1080,19 @@ fn picker_arrows_and_enter_pick_the_active_row(cx: &mut TestAppContext) {
             },
         ])
         .unwrap();
+    let folders: Vec<_> = (0..25)
+        .map(|i| Mailbox {
+            account_id: "default".into(),
+            id: format!("label-{i}"),
+            name: format!("Label {i:02}"),
+            role: None,
+            parent_id: None,
+            sort_order: i + 2,
+            total: 0,
+            unread: 0,
+        })
+        .collect();
+    ui.store.upsert_mailboxes(&folders).unwrap();
     ui.store
         .upsert_emails(&[posto_core::store::EmailSummary {
             account_id: "default".into(),
@@ -1068,6 +1122,20 @@ fn picker_arrows_and_enter_pick_the_active_row(cx: &mut TestAppContext) {
         window.press("m", cx);
         window.render_frame(cx);
         assert!(window.try_find("picker").is_some());
+        for _ in 0..26 {
+            window.press("down", cx);
+        }
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let viewport = window.find("picker-rows").bounds();
+        let last = window
+            .find((ElementId::from("picker-row"), "name:label 24"))
+            .bounds();
+        assert!(last.top() >= viewport.top() && last.bottom() <= viewport.bottom());
+
+        for _ in 0..26 {
+            window.press("up", cx);
+        }
         window.press("down", cx);
         window.press("enter", cx);
         window.render_frame(cx);
@@ -2200,7 +2268,7 @@ fn newsletter_html_strips_preheaders_unwraps_layout_and_renders_cards_and_button
     );
 
     // Toggle Reader Mode: preheader remains hidden and #reader-column replaces #mail-html.
-    click_button(cx, window, "Reader Mode");
+    click_button(cx, window, "Reader mode");
     cx.update_window(window, |_, window, _cx| {
         assert!(window.try_find("reader-column").is_some());
         assert!(window.try_find("mail-html").is_none());
@@ -2224,7 +2292,7 @@ fn newsletter_html_strips_preheaders_unwraps_layout_and_renders_cards_and_button
     assert!(second_texts.contains("Second newsletter body"));
 
     // Toggle Reader Mode back: #mail-html restores cleanly.
-    click_button(cx, window, "Reader Mode");
+    click_button(cx, window, "Reader mode");
     cx.update_window(window, |_, window, _cx| {
         assert!(window.try_find("mail-html").is_some());
         assert!(window.try_find("reader-column").is_none());

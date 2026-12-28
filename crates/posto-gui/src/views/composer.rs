@@ -24,11 +24,13 @@ use gpui_kit::{
 use posto_core::compose::{self, Draft};
 use posto_core::config::Config;
 use posto_core::provider::{Identity, MaskedEmail};
+use posto_core::shortcuts::Action;
 use posto_core::store::Address;
 
 use crate::app::AppState;
+use crate::keymap;
 use crate::views::input::{Ownership, observe_value};
-use crate::views::{COMPOSER_MAX_HEIGHT, COMPOSER_MAX_WIDTH, RADIUS_LG, RADIUS_SM, text};
+use crate::views::{COMPOSER_MAX_HEIGHT, COMPOSER_MAX_WIDTH, RADIUS_LG, RADIUS_SM, ROW, text};
 
 gpui_kit::actions!(posto_composer, [ComposerFocusNext, ComposerFocusPrev]);
 
@@ -880,14 +882,13 @@ impl Composer {
                             .test_support()
                             .w_full()
                             .items_center()
-                            .gap(px(6.0))
-                            .py(px(5.0))
+                            .gap(px(8.0))
+                            .flex_none()
+                            .h(px(ROW))
                             .px(px(8.0))
                             .rounded(px(RADIUS_SM))
                             .cursor_pointer()
-                            .when(current, |this| {
-                                this.bg(cx.theme().list_active).font_semibold()
-                            })
+                            .when(current, |this| this.bg(cx.theme().list_active))
                             .when(!current, |this| {
                                 this.hover(|style| style.bg(cx.theme().list_hover))
                             })
@@ -933,8 +934,9 @@ impl Composer {
                             .test_support()
                             .w_full()
                             .items_center()
-                            .gap(px(6.0))
-                            .py(px(5.0))
+                            .gap(px(8.0))
+                            .flex_none()
+                            .h(px(ROW))
                             .px(px(8.0))
                             .rounded(px(RADIUS_SM))
                             .cursor_pointer()
@@ -996,15 +998,14 @@ impl Composer {
                             .test_support()
                             .w_full()
                             .items_center()
-                            .gap(px(6.0))
-                            .py(px(5.0))
+                            .gap(px(8.0))
+                            .flex_none()
+                            .h(px(ROW))
                             .pr(px(8.0))
-                            .pl(px(18.0))
+                            .pl(px(32.0))
                             .rounded(px(RADIUS_SM))
                             .cursor_pointer()
-                            .when(current, |this| {
-                                this.bg(cx.theme().list_active).font_semibold()
-                            })
+                            .when(current, |this| this.bg(cx.theme().list_active))
                             .when(!current, |this| {
                                 this.hover(|style| style.bg(cx.theme().list_hover))
                             })
@@ -1293,9 +1294,14 @@ impl Render for Composer {
             ))
             .child(text::labelled(
                 Button::new("composer-send")
+                    .primary()
                     .small()
                     .label("Send")
-                    .tooltip("Send (ctrl+enter)")
+                    .tooltip(keymap::action_tip(
+                        &self.state.read(cx).keymap,
+                        Action::Send,
+                        "Send",
+                    ))
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
                         state_for_send.update(cx, |s, cx| s.send(false, cx));
@@ -1304,14 +1310,13 @@ impl Render for Composer {
             ))
             .child(text::labelled(
                 Button::new("composer-send-archive")
-                    .primary()
                     .small()
-                    .label("Send + Archive")
+                    .label("Send and archive")
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
                         state_for_send_archive.update(cx, |s, cx| s.send(true, cx));
                     }),
-                "Send + Archive",
+                "Send and archive",
             ));
 
         let card = v_flex()

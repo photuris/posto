@@ -41,7 +41,7 @@ fn action_icon(action: Action, label: &str) -> IconName {
         Action::ToggleFlag => IconName::Flag,
         Action::Move => IconName::FolderInput,
         Action::Label => IconName::Tag,
-        Action::Classify => IconName::Sparkles,
+        Action::Classify => IconName::ListTree,
         Action::Archive => IconName::Archive,
         Action::Junk => IconName::Ban,
         Action::Delete | Action::DeleteConfirmed => IconName::Trash,
@@ -218,21 +218,7 @@ impl ContextMenuView {
                                     .child(text::text(label)),
                             ),
                     )
-                    .when_some(chord, |this, hint| {
-                        this.child(
-                            div()
-                                .flex_none()
-                                .px(px(5.0))
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .bg(theme.secondary)
-                                .border_1()
-                                .border_color(theme.border)
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(text::text(hint)),
-                        )
-                    }),
+                    .when_some(chord, |this, hint| this.child(text::keycap(hint, cx))),
             )
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();

@@ -615,12 +615,12 @@ impl ReaderView {
                     .id("bulk-panel")
                     .test_support()
                     .items_center()
-                    .gap(px(14.0))
+                    .gap(px(12.0))
                     .max_w(px(460.0))
                     .px(px(20.0))
                     .child(
                         div()
-                            .text_size(px(18.0))
+                            .text_size(px(16.0))
                             .font_semibold()
                             .text_color(cx.theme().foreground)
                             .child(text::text(format!("{picked} messages selected"))),
@@ -669,7 +669,8 @@ impl ReaderView {
         };
         let avatar = avatar_colors(avatar_seed, theme);
         let initials = format::initials(&name);
-        let to_line = format!("To: {}", people(&email.to));
+        let show_address = !address.is_empty() && address != name;
+        let to_line = (!email.to.is_empty()).then(|| format!("To: {}", people(&email.to)));
         let cc_line = (!email.cc.is_empty()).then(|| format!("Cc: {}", people(&email.cc)));
         let long_date = format::long_date(&email.received_at);
         let state_unsub = self.state.clone();
@@ -680,7 +681,7 @@ impl ReaderView {
         v_flex()
             .flex_none()
             .pt(px(16.0))
-            .pb(px(14.0))
+            .pb(px(16.0))
             .px(px(20.0))
             .child(
                 div()
@@ -692,12 +693,13 @@ impl ReaderView {
             )
             .child(
                 h_flex()
+                    .flex_wrap()
                     .items_start()
                     .gap(px(12.0))
                     .child(
                         div()
                             .flex_none()
-                            .size(px(38.0))
+                            .size(px(40.0))
                             .rounded_full()
                             .bg(avatar.bg)
                             .border_1()
@@ -712,7 +714,7 @@ impl ReaderView {
                     .child(
                         v_flex()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(180.0))
                             .gap(px(2.0))
                             .child(
                                 h_flex()
@@ -720,7 +722,7 @@ impl ReaderView {
                                     .gap(px(6.0))
                                     .items_baseline()
                                     .child(div().font_semibold().child(text::text(name)))
-                                    .when(!address.is_empty(), |this| {
+                                    .when(show_address, |this| {
                                         this.child(
                                             div()
                                                 .text_color(theme.muted_foreground)
@@ -728,11 +730,13 @@ impl ReaderView {
                                         )
                                     }),
                             )
-                            .child(
-                                div()
-                                    .text_color(theme.muted_foreground)
-                                    .child(text::text(to_line)),
-                            )
+                            .when_some(to_line, |this, line| {
+                                this.child(
+                                    div()
+                                        .text_color(theme.muted_foreground)
+                                        .child(text::text(line)),
+                                )
+                            })
                             .when_some(cc_line, |this, line| {
                                 this.child(
                                     div()
@@ -756,9 +760,9 @@ impl ReaderView {
                                                     h_flex()
                                                         .items_center()
                                                         .gap(px(4.0))
-                                                        .text_size(px(11.0))
+                                                        .text_size(px(12.0))
                                                         .font_medium()
-                                                        .px(px(7.0))
+                                                        .px(px(6.0))
                                                         .py(px(1.0))
                                                         .rounded(px(5.0))
                                                         .bg(chip_colors.bg)
@@ -780,8 +784,8 @@ impl ReaderView {
                                                 );
 
                                                 div()
-                                                    .text_size(px(11.0))
-                                                    .px(px(7.0))
+                                                    .text_size(px(12.0))
+                                                    .px(px(6.0))
                                                     .py(px(1.0))
                                                     .rounded(px(5.0))
                                                     .bg(chip_colors.bg)
@@ -800,9 +804,9 @@ impl ReaderView {
                                                         div()
                                                             .id("reader-classification")
                                                             .test_support()
-                                                            .text_size(px(11.0))
+                                                            .text_size(px(12.0))
                                                             .font_medium()
-                                                            .px(px(7.0))
+                                                            .px(px(6.0))
                                                             .py(px(1.0))
                                                             .rounded(px(5.0))
                                                             .bg(chip_colors.bg)
@@ -822,6 +826,8 @@ impl ReaderView {
                     .child(
                         v_flex()
                             .flex_none()
+                            .max_w_full()
+                            .ml_auto()
                             .items_end()
                             .gap(px(4.0))
                             .child(
@@ -843,7 +849,7 @@ impl ReaderView {
                                                 .icon(Icon::new(IconName::BellOff).size(px(14.0)))
                                                 .label("Unsubscribe")
                                                 .tooltip("Unsubscribe from this mailing list")
-                                                .text_color(cx.theme().primary)
+                                                .text_color(cx.theme().link)
                                                 .on_click(move |_, _, cx| {
                                                     state_unsub.update(cx, |s, cx| {
                                                         s.unsubscribe_focused(cx).detach();
@@ -858,10 +864,10 @@ impl ReaderView {
                                             .xsmall()
                                             .selected(reader_mode)
                                             .icon(Icon::new(IconName::BookOpen).size(px(14.0)))
-                                            .label("Reader Mode")
-                                            .tooltip("Reader Mode")
+                                            .label("Reader mode")
+                                            .tooltip("Reader mode")
                                             .when(reader_mode, |btn| {
-                                                btn.text_color(cx.theme().primary).font_semibold()
+                                                btn.text_color(cx.theme().link)
                                             })
                                             .on_click(move |_, _, cx| {
                                                 state_reader.update(cx, |s, cx| {
@@ -869,7 +875,7 @@ impl ReaderView {
                                                     cx.notify();
                                                 });
                                             }),
-                                        "Reader Mode",
+                                        "Reader mode",
                                     ))
                                     .child(text::labelled(
                                         Button::new("reader-labels")
@@ -889,7 +895,7 @@ impl ReaderView {
                                         Button::new("reader-classify")
                                             .ghost()
                                             .xsmall()
-                                            .icon(Icon::new(IconName::Flag).size(px(14.0)))
+                                            .icon(Icon::new(IconName::ListTree).size(px(14.0)))
                                             .label("Classify as…")
                                             .tooltip("File this message under a classifier tray")
                                             .on_click(move |_, _, cx| {
@@ -916,10 +922,11 @@ impl ReaderView {
             .test_support()
             .flex_none()
             .items_center()
+            .flex_wrap()
             .gap(px(8.0))
             .mx(px(20.0))
-            .mb(px(10.0))
-            .px(px(10.0))
+            .mb(px(12.0))
+            .px(px(12.0))
             .py(px(6.0))
             .rounded(px(RADIUS_MD))
             .bg(mix_hsla(theme.foreground, 0.05, theme.background))
@@ -931,8 +938,8 @@ impl ReaderView {
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
-                    .text_xs()
+                    .min_w(px(144.0))
+                    .text_size(px(12.0))
                     .text_color(theme.muted_foreground)
                     .child(text::text("Remote images blocked")),
             )
@@ -941,7 +948,7 @@ impl ReaderView {
                     .ghost()
                     .xsmall()
                     .label("Load once")
-                    .text_color(theme.primary)
+                    .text_color(theme.link)
                     .on_click(move |_, _, cx| {
                         state_load.update(cx, |s, cx| {
                             s.allow_remote = true;
@@ -959,7 +966,7 @@ impl ReaderView {
                         .ghost()
                         .xsmall()
                         .label(trust_label)
-                        .text_color(theme.primary)
+                        .text_color(theme.link)
                         .on_click(move |_, _, cx| {
                             state_trust.update(cx, |s, cx| s.trust_domain(&domain_for_click, cx));
                         }),
@@ -998,8 +1005,8 @@ impl ReaderView {
                             .test_support()
                             .w_full()
                             .max_w(px(READER_MAX_WIDTH))
-                            .px(px(24.0))
-                            .py(px(28.0))
+                            .px(px(20.0))
+                            .py(px(24.0))
                             .font_family(serif)
                             .text_size(px(17.0))
                             .line_height(relative(1.6))
@@ -1036,8 +1043,8 @@ impl ReaderView {
                         .test_support()
                         .w_full()
                         .max_w(px(READER_MAX_WIDTH))
-                        .px(px(24.0))
-                        .py(px(28.0))
+                        .px(px(20.0))
+                        .py(px(24.0))
                         .gap(px(12.0))
                         .child(Skeleton::new().w(px(260.0)).h(px(18.0)).rounded(px(4.0)))
                         .child(Skeleton::new().w_full().h(px(14.0)).rounded(px(4.0)))
@@ -1067,9 +1074,9 @@ impl ReaderView {
                         .test_support()
                         .w_full()
                         .max_w(px(READER_MAX_WIDTH))
-                        .px(px(24.0))
+                        .px(px(20.0))
                         .py(px(24.0))
-                        .text_size(px(15.0))
+                        .text_size(px(14.0))
                         .line_height(relative(1.55))
                         .text_color(cx.theme().foreground)
                         .child(mail_view::build_mail_text_view(
@@ -1340,21 +1347,10 @@ impl Render for ReaderView {
                             .children(hints.into_iter().map(|(chord, label)| {
                                 h_flex()
                                     .items_center()
-                                    .gap(px(5.0))
+                                    .gap(px(4.0))
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child(
-                                        div()
-                                            .px(px(5.0))
-                                            .py(px(1.0))
-                                            .rounded(px(4.0))
-                                            .bg(theme.secondary)
-                                            .border_1()
-                                            .border_color(theme.border)
-                                            .text_xs()
-                                            .text_color(theme.foreground)
-                                            .child(text::text(chord)),
-                                    )
+                                    .child(text::keycap(chord, cx))
                                     .child(text::text(label))
                             })),
                     )

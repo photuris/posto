@@ -20,7 +20,9 @@ use crate::keymap;
 use crate::state::Folder;
 use crate::views::input::{Ownership, observe_value};
 use crate::views::pickers::{PickerConfirm, PickerDown, PickerUp};
-use crate::views::{PALETTE_WIDTH, RADIUS_LG, RADIUS_SM, categorical_color, role_color, text};
+use crate::views::{
+    PALETTE_WIDTH, RADIUS_LG, RADIUS_SM, ROW, categorical_color, sidebar::role_icon, text,
+};
 
 /// What selecting a [`PaletteItem`] performs.
 #[derive(Clone, Debug, PartialEq)]
@@ -280,12 +282,12 @@ fn palette_icon(item: &PaletteItem, mailboxes: &[Mailbox], cx: &App) -> (IconNam
             Action::ToggleSidebar => (IconName::PanelLeft, theme.muted_foreground),
             Action::Reply => (IconName::Reply, theme.muted_foreground),
             Action::ReplyAll => (IconName::ReplyAll, theme.muted_foreground),
-            Action::Archive => (IconName::Archive, theme.green),
+            Action::Archive => (IconName::Archive, theme.muted_foreground),
             Action::Delete | Action::DeleteConfirmed => (IconName::Trash, theme.danger),
             Action::Junk => (IconName::Ban, theme.warning),
             Action::Move => (IconName::FolderInput, theme.muted_foreground),
             Action::Label => (IconName::Tag, theme.muted_foreground),
-            Action::Classify => (IconName::Sparkles, theme.primary),
+            Action::Classify => (IconName::ListTree, theme.muted_foreground),
             Action::ToggleRead => (IconName::MailOpen, theme.muted_foreground),
             Action::ToggleFlag => (IconName::Flag, theme.warning),
             _ => (IconName::Command, theme.muted_foreground),
@@ -295,21 +297,11 @@ fn palette_icon(item: &PaletteItem, mailboxes: &[Mailbox], cx: &App) -> (IconNam
         PaletteAction::ToggleReaderMode => (IconName::BookOpen, theme.muted_foreground),
         PaletteAction::OpenSettings => (IconName::Settings, theme.muted_foreground),
         PaletteAction::GoTo(folder) => match folder {
-            Folder::Triage => (IconName::SquareCheck, theme.primary),
-            Folder::Unsure => (IconName::Flag, theme.warning),
+            Folder::Triage => (IconName::SquareCheck, theme.muted_foreground),
+            Folder::Unsure => (IconName::Flag, theme.muted_foreground),
             Folder::Merged { key } => {
                 if let Some(role) = key.strip_prefix("role:") {
-                    let icon = match role {
-                        "inbox" => IconName::Inbox,
-                        "drafts" => IconName::SquarePen,
-                        "sent" => IconName::Send,
-                        "archive" => IconName::Archive,
-                        "junk" => IconName::Ban,
-                        "trash" => IconName::Trash,
-                        _ => IconName::Folder,
-                    };
-
-                    (icon, role_color(Some(role), theme))
+                    (role_icon(role), theme.muted_foreground)
                 } else {
                     let name = key.strip_prefix("name:").unwrap_or(&item.label);
 
@@ -323,19 +315,7 @@ fn palette_icon(item: &PaletteItem, mailboxes: &[Mailbox], cx: &App) -> (IconNam
                     .and_then(|m| m.role.as_deref());
 
                 match role {
-                    Some(r) => {
-                        let icon = match r {
-                            "inbox" => IconName::Inbox,
-                            "drafts" => IconName::SquarePen,
-                            "sent" => IconName::Send,
-                            "archive" => IconName::Archive,
-                            "junk" => IconName::Ban,
-                            "trash" => IconName::Trash,
-                            _ => IconName::Folder,
-                        };
-
-                        (icon, role_color(Some(r), theme))
-                    }
+                    Some(r) => (role_icon(r), theme.muted_foreground),
                     None => {
                         let name = item.label.strip_prefix("Go to: ").unwrap_or(&item.label);
 
@@ -352,7 +332,7 @@ fn render_section_eyebrow(title: &'static str, first: bool, cx: &App) -> gpui_ki
     div()
         .when(!first, |this| this.pt(px(8.0)))
         .when(first, |this| this.pt(px(2.0)))
-        .px(px(10.0))
+        .px(px(12.0))
         .pb(px(2.0))
         .text_size(px(11.0))
         .font_medium()
@@ -636,30 +616,16 @@ impl Render for CommandPalette {
                 h_flex()
                     .id((ElementId::from("palette-row"), key_shared))
                     .test_support()
-                    .relative()
+                    .flex_none()
+                    .h(px(ROW))
                     .w_full()
                     .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .py(px(6.0))
-                    .pl(px(12.0))
-                    .pr(px(10.0))
+                    .gap(px(8.0))
+                    .px(px(12.0))
                     .rounded(px(RADIUS_SM))
                     .cursor_pointer()
                     .when(is_active, |this| {
-                        this.bg(theme.list_active)
-                            .font_semibold()
-                            .text_color(theme.foreground)
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(0.0))
-                                    .top(px(5.0))
-                                    .bottom(px(5.0))
-                                    .w(px(3.0))
-                                    .rounded_r(px(2.0))
-                                    .bg(theme.primary),
-                            )
+                        this.bg(theme.list_active).text_color(theme.foreground)
                     })
                     .when(!is_active, |this| {
                         this.hover(|style| style.bg(theme.list_hover))
@@ -681,21 +647,7 @@ impl Render for CommandPalette {
                             .text_ellipsis()
                             .child(text::text(item.label)),
                     )
-                    .when_some(item.chord, |this, hint| {
-                        this.child(
-                            div()
-                                .flex_none()
-                                .px(px(5.0))
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .bg(theme.secondary)
-                                .border_1()
-                                .border_color(theme.border)
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(text::text(hint)),
-                        )
-                    })
+                    .when_some(item.chord, |this, hint| this.child(text::keycap(hint, cx)))
                     .into_any_element(),
             );
         }
@@ -705,29 +657,23 @@ impl Render for CommandPalette {
             .test_support()
             .flex_none()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(12.0))
             .pt(px(8.0))
-            .px(px(4.0))
+            .px(px(12.0))
             .border_t_1()
             .border_color(theme.border)
             .text_xs()
             .text_color(theme.muted_foreground)
-            .child(text::text("↑↓ navigate · ↵ select"))
+            .child(text::text("↑↓ navigate"))
+            .child(text::text("↵ select"))
             .when_some(close_chord, |this, chord| {
-                this.child(text::text("·"))
-                    .child(
-                        div()
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(theme.secondary)
-                            .border_1()
-                            .border_color(theme.border)
-                            .text_xs()
-                            .text_color(theme.foreground)
-                            .child(text::text(chord)),
-                    )
-                    .child(text::text("close"))
+                this.child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(text::keycap(chord, cx))
+                        .child(text::text("close")),
+                )
             });
 
         let card = v_flex()
@@ -735,6 +681,7 @@ impl Render for CommandPalette {
             .test_support()
             .key_context("Modal Picker Palette")
             .w(px(PALETTE_WIDTH))
+            .max_w_full()
             .max_h(px(480.0))
             .p(px(12.0))
             .gap(px(8.0))
@@ -780,7 +727,7 @@ impl Render for CommandPalette {
                         this.child(
                             div()
                                 .py(px(8.0))
-                                .px(px(10.0))
+                                .px(px(12.0))
                                 .text_color(theme.muted_foreground)
                                 .child(text::text("No matching commands")),
                         )

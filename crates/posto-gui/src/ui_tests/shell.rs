@@ -566,9 +566,11 @@ fn virtual_list_renders_only_visible_window_for_large_folder(cx: &mut TestAppCon
     }
 
     // 4b. Resize to narrow (760px) width and verify non-overlapping vertical bounds.
+    cx.simulate_window_resize(window, size(px(760.0), px(900.0)));
+    cx.run_until_parked();
     let narrow_bounds = cx
         .update_window(window, |_, window, cx| {
-            window.resize(size(px(760.0), px(900.0)));
+            assert_eq!(window.viewport_size().width, px(760.0));
             window.render_frame(cx);
 
             window
@@ -2490,6 +2492,11 @@ fn account_scope_strip_and_sidebar_disclosure_chevron(cx: &mut TestAppContext) {
             window.render_frame(cx);
             window.render_frame(cx);
 
+            let head = window.find("list-head").bounds();
+            let toolbar = window.find("toolbar").bounds();
+            assert_eq!(head.size.height, px(44.0));
+            assert_eq!(head.center().y, toolbar.center().y);
+
             let list_sheet = window.find("message-list-sheet").bounds();
             let reader_sheet = window.find("reader-sheet").bounds();
             let gap = reader_sheet.origin.x.as_f32()
@@ -4004,18 +4011,18 @@ fn segmented_filter_bar_date_headers_and_aligned_unread_rows(cx: &mut TestAppCon
         texts_in(cx, window2, "message-list-sheet")
     };
 
-    // 2a. All Accounts on merged Inbox -> "All Inboxes" and "16 messages · 6 unread".
+    // 2a. All Accounts on merged Inbox -> "All inboxes" and "16 messages and 6 unread".
     let t = list_texts(cx);
     assert!(
-        t.iter().any(|s| s == "All Inboxes"),
-        "expected 'All Inboxes' title under All Accounts: {t:?}"
+        t.iter().any(|s| s == "All inboxes"),
+        "expected 'All inboxes' title under All Accounts: {t:?}"
     );
     assert!(
-        t.iter().any(|s| s == "16 messages · 6 unread"),
-        "expected combined merged Inbox counts '16 messages · 6 unread': {t:?}"
+        t.iter().any(|s| s == "16 messages") && t.iter().any(|s| s == "6 unread"),
+        "expected combined merged Inbox counts '16 messages and 6 unread': {t:?}"
     );
 
-    // 2b. Scoped to "b" on merged Inbox -> title "Inbox" (NOT "All Inboxes", NOT "Beta") and "6 messages · 2 unread".
+    // 2b. Scoped to "b" on merged Inbox -> title "Inbox" (NOT "All inboxes", NOT "Beta") and "6 messages and 2 unread".
     in_app(cx, &state2, |s, cx| {
         s.set_account_scope(Some("b".into()), cx)
     });
@@ -4026,16 +4033,16 @@ fn segmented_filter_bar_date_headers_and_aligned_unread_rows(cx: &mut TestAppCon
         "scoped merged Inbox title must be 'Inbox': {t:?}"
     );
     assert!(
-        !t.iter().any(|s| s == "All Inboxes"),
-        "scoped merged Inbox must not show 'All Inboxes': {t:?}"
+        !t.iter().any(|s| s == "All inboxes"),
+        "scoped merged Inbox must not show 'All inboxes': {t:?}"
     );
     assert!(
         !t.iter().any(|s| s == "Beta"),
         "scoped merged Inbox must not show account display name as title or row caption: {t:?}"
     );
     assert!(
-        t.iter().any(|s| s == "6 messages · 2 unread"),
-        "scoped merged Inbox counts must be '6 messages · 2 unread': {t:?}"
+        t.iter().any(|s| s == "6 messages") && t.iter().any(|s| s == "2 unread"),
+        "scoped merged Inbox counts must be '6 messages and 2 unread': {t:?}"
     );
 
     // 2c. Scoped to "b" on Search ("needle") -> title "Search", subtitle "2 results in Beta".
@@ -4057,7 +4064,7 @@ fn segmented_filter_bar_date_headers_and_aligned_unread_rows(cx: &mut TestAppCon
     in_app(cx, &state2, |s, cx| s.clear_search(cx));
     cx.run_until_parked();
 
-    // 2d. Scoped to "b" on a label group with no member in "b" -> "0 messages · 0 unread".
+    // 2d. Scoped to "b" on a label group with no member in "b" -> "0 messages and 0 unread".
     in_app(cx, &state2, |s, cx| {
         s.select_mailbox(
             Folder::Merged {
@@ -4073,11 +4080,11 @@ fn segmented_filter_bar_date_headers_and_aligned_unread_rows(cx: &mut TestAppCon
         "group title must be 'AlphaOnly': {t:?}"
     );
     assert!(
-        t.iter().any(|s| s == "0 messages · 0 unread"),
-        "group with no member in scoped account must report '0 messages · 0 unread': {t:?}"
+        t.iter().any(|s| s == "0 messages") && t.iter().any(|s| s == "0 unread"),
+        "group with no member in scoped account must report '0 messages and 0 unread': {t:?}"
     );
 
-    // 2e. Scoped to "a" on merged label group with 2 overlapping mailboxes in "a" -> "12 messages · 5 unread".
+    // 2e. Scoped to "a" on merged label group with 2 overlapping mailboxes in "a" -> "12 messages and 5 unread".
     in_app(cx, &state2, |s, cx| {
         s.set_account_scope(Some("a".into()), cx);
         s.select_mailbox(
@@ -4094,8 +4101,8 @@ fn segmented_filter_bar_date_headers_and_aligned_unread_rows(cx: &mut TestAppCon
         "group title must be 'Receipts': {t:?}"
     );
     assert!(
-        t.iter().any(|s| s == "12 messages · 5 unread"),
-        "scoped merged group with 2 overlapping mailboxes must sum them to '12 messages · 5 unread': {t:?}"
+        t.iter().any(|s| s == "12 messages") && t.iter().any(|s| s == "5 unread"),
+        "scoped merged group with 2 overlapping mailboxes must sum them to '12 messages and 5 unread': {t:?}"
     );
 
     // 2f. Triage and Unsure headers show scope totals (NOT loaded page length) under All Accounts and Some("b").

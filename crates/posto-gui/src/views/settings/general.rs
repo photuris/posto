@@ -1415,7 +1415,7 @@ impl Render for GeneralPage {
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .gap(px(10.0))
+                            .gap(px(8.0))
                             .when_some(self.name_input.as_ref().map(|(i, _)| i.clone()), |this, input| {
                                 this.child(
                                     h_flex()

@@ -7,21 +7,18 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div, px,
+    Styled as _, TestSupportExt as _, div, px,
 };
 use posto_core::shortcuts::{Action, Keymap};
 
 use crate::app::AppState;
 use crate::keymap;
-use crate::views::{HEAD, RADIUS_MD, RADIUS_SM, sheet_border_color, text};
+use crate::views::{CONTROL, HEAD, RADIUS_MD, sheet_border_color, text};
 
 /// Formats a toolbar button tooltip such as `Archive (e)` or
 /// `Archive (e) (3 selected)`.
 fn title(keymap: &Keymap, picked: usize, label: &str, action: Action) -> String {
-    let mut text = match keymap.chord_for(action) {
-        Some(chord) => format!("{label} ({})", keymap::chord_text(&chord)),
-        None => label.to_string(),
-    };
+    let mut text = keymap::action_tip(keymap, action, label);
 
     if picked > 1 && matches!(action, Action::Archive | Action::Junk | Action::Delete) {
         text.push_str(&format!(" ({picked} selected)"));
@@ -68,7 +65,7 @@ fn action_button(
                 Button::new((ElementId::from("tool"), label))
                     .custom(style)
                     .small()
-                    .w(px(28.0))
+                    .w(px(CONTROL))
                     .px(px(0.0))
                     .disabled(disabled)
                     .accessibility_label(tip.clone())
@@ -162,33 +159,18 @@ pub fn render(state: Entity<AppState>, cx: &App) -> impl IntoElement + use<> {
         }
     };
 
-    let palette_pill = {
+    let palette_button = {
         let state = state.clone();
 
-        h_flex()
-            .id("toolbar-palette")
-            .test_support()
-            .flex_none()
-            .items_center()
-            .gap(px(5.0))
-            .h(px(26.0))
-            .px(px(8.0))
-            .rounded(px(RADIUS_SM))
-            .bg(theme.secondary)
-            .border_1()
-            .border_color(theme.border)
-            .text_xs()
-            .text_color(theme.muted_foreground)
-            .cursor_pointer()
-            .hover(|style| style.bg(theme.list_hover).text_color(theme.foreground))
-            .tooltip(move |window, cx| {
-                gpui_kit::component::tooltip::Tooltip::new(palette_tip.clone()).build(window, cx)
-            })
+        Button::new("toolbar-palette")
+            .small()
+            .h(px(CONTROL))
+            .accessibility_label(palette_tip.clone())
+            .tooltip(palette_tip)
+            .child(text::text(palette_label))
             .on_click(move |_, _, cx| {
                 state.update(cx, |s, cx| s.dispatch(Action::CommandPalette, false, cx));
             })
-            .child(Icon::new(IconName::Command).size(px(12.0)))
-            .child(text::text(palette_label))
     };
 
     let capsule_border = sheet_border_color(theme);
@@ -286,7 +268,7 @@ pub fn render(state: Entity<AppState>, cx: &App) -> impl IntoElement + use<> {
 
     let right_cluster = h_flex()
         .items_center()
-        .gap(px(6.0))
+        .gap(px(8.0))
         .when(syncing, |this| {
             this.child(
                 div()
@@ -294,11 +276,10 @@ pub fn render(state: Entity<AppState>, cx: &App) -> impl IntoElement + use<> {
                     .test_support()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .mr(px(2.0))
                     .child(text::text("Syncing…")),
             )
         })
-        .child(palette_pill)
+        .child(palette_button)
         .child(sync_button);
 
     h_flex()

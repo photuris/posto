@@ -37,9 +37,9 @@ pub fn layer_bindings() -> Vec<KeyBinding> {
 }
 
 /// Standard list/sidebar row height in pixels.
-pub const ROW: f32 = 28.0;
+pub const ROW: f32 = 32.0;
 /// Standard interactive control height in pixels.
-pub const CONTROL: f32 = 32.0;
+pub const CONTROL: f32 = 28.0;
 /// Shared header bar height across sidebar, list, and toolbar in pixels.
 pub const HEAD: f32 = 44.0;
 /// Standard page gutter / section gap in pixels.

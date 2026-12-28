@@ -3516,8 +3516,10 @@ fn reload_list_async_races_loading_ownership_and_sync_invalidation(cx: &mut Test
     cx.run_until_parked();
     assert!(b_enter.try_recv().is_ok());
 
+    assert!(!has_text(cx, window, "No messages"));
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
+        assert!(window.try_find("list-loading").is_some());
         assert!(
             window
                 .try_find((ElementId::from("row"), "default/e1"))

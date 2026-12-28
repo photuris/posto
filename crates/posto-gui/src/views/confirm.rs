@@ -102,7 +102,7 @@ impl Render for ConfirmView {
             .w(px(DIALOG_MAX_WIDTH))
             .max_w_full()
             .p(px(14.0))
-            .gap(px(10.0))
+            .gap(px(12.0))
             .rounded(px(RADIUS_LG))
             .bg(cx.theme().background)
             .border_1()

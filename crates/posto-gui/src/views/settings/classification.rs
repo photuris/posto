@@ -493,7 +493,7 @@ impl Render for ClassificationPage {
                 h_flex()
                     .w_full()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(8.0))
                     .child(
                         Checkbox::new(("classify-account", i))
                             .checked(effective)
@@ -558,7 +558,7 @@ impl Render for ClassificationPage {
 
         v_flex()
             .w_full()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .child(section_heading("Jev", cx))
             .child(
                 h_flex()

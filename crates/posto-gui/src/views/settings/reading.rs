@@ -282,8 +282,8 @@ impl Render for ReadingPage {
 
         v_flex()
             .w_full()
-            .gap(px(10.0))
-            .child(section_heading("Remote Content", cx))
+            .gap(px(8.0))
+            .child(section_heading("Remote content", cx))
             .child(
                 h_flex()
                     .w_full()
@@ -329,7 +329,7 @@ impl Render for ReadingPage {
                     )),
             )
             .children(trusted_rows)
-            .child(section_heading("Blocked Senders", cx))
+            .child(section_heading("Blocked senders", cx))
             .child(
                 h_flex()
                     .w_full()

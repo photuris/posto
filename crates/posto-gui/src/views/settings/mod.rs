@@ -151,7 +151,7 @@ impl Page {
         match self {
             Page::General => IconName::Settings,
             Page::Reading => IconName::BookOpen,
-            Page::Classification => IconName::Flag,
+            Page::Classification => IconName::ListTree,
             Page::Shortcuts => IconName::Menu,
             Page::Appearance => IconName::Sun,
         }
@@ -476,7 +476,7 @@ impl Render for Settings {
                 .items_center()
                 .border_b_1()
                 .border_color(cx.theme().border)
-                .child(sidebar::sidebar_open_button(self.state.clone()))
+                .child(sidebar::sidebar_toggle(self.state.clone(), cx))
         });
 
         if let Some(e) = config_error {
@@ -507,7 +507,7 @@ impl Render for Settings {
                         .items_center()
                         .gap(px(8.0))
                         .px(px(GAP))
-                        .py(px(10.0))
+                        .py(px(8.0))
                         .border_t_1()
                         .border_color(cx.theme().border)
                         .child(div().flex_1())
@@ -552,9 +552,7 @@ impl Render for Settings {
                     .w_full()
                     .selected(active)
                     .when(active, |this| {
-                        this.border_l_2()
-                            .border_color(cx.theme().primary)
-                            .text_color(cx.theme().primary)
+                        this.bg(cx.theme().list_active).text_color(cx.theme().link)
                     })
                     .icon(Icon::new(p.icon()).size_4())
                     .accessibility_label(label)
@@ -610,7 +608,7 @@ impl Render for Settings {
                             .h_full()
                             .overflow_y_scroll()
                             .px(px(GAP))
-                            .py(px(12.0))
+                            .py(px(GAP))
                             .child(
                                 v_flex()
                                     .w_full()

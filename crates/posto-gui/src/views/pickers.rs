@@ -9,8 +9,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, ElementId, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, KeyBinding, MouseButton, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
-    Window, div, px,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    TestSupportExt as _, Window, div, px,
 };
 use posto_core::classify::Tray;
 use posto_core::store::mailbox_groups;
@@ -21,7 +21,7 @@ use crate::app::{
 };
 use crate::views::input::{Ownership, observe_value};
 use crate::views::{
-    PICKER_WIDTH, RADIUS_LG, RADIUS_SM, categorical_color, role_color, text, tray_color,
+    PICKER_WIDTH, RADIUS_LG, RADIUS_SM, ROW, categorical_color, role_color, text, tray_color,
 };
 
 gpui_kit::actions!(posto_picker, [PickerUp, PickerDown, PickerConfirm]);
@@ -82,6 +82,7 @@ pub struct ListPicker {
     query: String,
     /// Highlighted row index within the filtered rows.
     index: usize,
+    scroll: ScrollHandle,
     /// Subscriptions on `state` and `filter`.
     _subs: Vec<Subscription>,
 }
@@ -136,6 +137,7 @@ impl ListPicker {
             |this: &mut Self, value, _, cx| {
                 this.query = value;
                 this.index = 0;
+                this.scroll.scroll_to_item(0);
                 cx.notify();
             },
         );
@@ -164,6 +166,7 @@ impl ListPicker {
             card_focus,
             query: String::new(),
             index: 0,
+            scroll: ScrollHandle::new(),
             _subs: subs,
         }
     }
@@ -273,6 +276,11 @@ impl ListPicker {
         } else {
             active.saturating_add(delta as usize).min(last)
         };
+
+        if len > 0 {
+            self.scroll.scroll_to_item(self.index);
+        }
+
         cx.notify();
     }
 
@@ -339,13 +347,12 @@ impl Render for ListPicker {
             h_flex()
                 .id((ElementId::from("picker-row"), key_shared))
                 .test_support()
-                .relative()
+                .flex_none()
+                .h(px(ROW))
                 .w_full()
                 .items_center()
                 .gap(px(8.0))
-                .py(px(6.0))
-                .pl(px(12.0))
-                .pr(px(10.0))
+                .px(px(12.0))
                 .rounded(px(RADIUS_SM))
                 .when(blocked, |this| {
                     this.opacity(0.5)
@@ -356,19 +363,7 @@ impl Render for ListPicker {
                 })
                 .when(!blocked, |this| this.cursor_pointer())
                 .when(is_active, |this| {
-                    this.bg(theme.list_active)
-                        .font_semibold()
-                        .text_color(theme.foreground)
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(0.0))
-                                .top(px(5.0))
-                                .bottom(px(5.0))
-                                .w(px(3.0))
-                                .rounded_r(px(2.0))
-                                .bg(theme.primary),
-                        )
+                    this.bg(theme.list_active).text_color(theme.foreground)
                 })
                 .when(!is_active, |this| {
                     this.hover(|style| style.bg(theme.list_hover))
@@ -437,6 +432,8 @@ impl Render for ListPicker {
             .child(
                 v_flex()
                     .id("picker-rows")
+                    .test_support()
+                    .track_scroll(&self.scroll)
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()

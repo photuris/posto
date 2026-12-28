@@ -38,7 +38,7 @@ Fastmail:
    posto sync run
    ```
 
-   The GUI Settings window does the same thing. A fresh install has one
+   The General page in Settings does the same thing. A fresh install has one
    account, `default`.
 
 Proton Mail:
@@ -148,11 +148,10 @@ With several enabled accounts the GUI sidebar shows one entry per
 role, every other folder or label merges by name (case-insensitive;
 nesting is ignored, so two Fastmail folders named "Receipts" under
 different parents share one entry). A group lists the mail of all its
-members as one list, newest first, each row tagged with its account;
-double-clicking a group shows its per-account members under it (and
-hides them again). Nothing marks a group as expandable: the merged view
-is the default. Move and
-Labels… work on a mixed selection: each message goes to the mailbox of
+members as one list, newest first, each row tagged with its account.
+Click the chevron or double-click a group to show or hide its per-account members. A single click on the group opens the merged view.
+
+Move and Labels… work on a mixed selection: each message goes to the mailbox of
 that name in its own account, and the status line names the accounts
 that have no such mailbox or refused the change (`Moved 1 of 2 messages;
 no "Receipts" in Proton`). Nothing is created in an account on your
@@ -366,9 +365,9 @@ next `classify run` or classifying sync.
 away by itself when the window gets too narrow for the reader, and comes back
 when it widens). In the reader body, `Space`/`PageDown` and
 `Shift+Space`/`PageUp` page through long messages. The message list header
-includes an `Unread` filter pill, the toolbar shows an animated refresh spinner
-with `Syncing…` during background syncs (respecting reduced-motion preferences),
-the window title tracks total enabled Inbox unread count
+has All, Unread and Flagged filters. The toolbar shows an animated refresh spinner
+with `Syncing…` during background syncs (respecting reduced-motion preferences).
+The window title tracks total enabled Inbox unread count
 (`(N) Posto`), and right-clicking a message or selection opens a full action
 context menu. Delete moves a message to Trash; deleting a message that is
 already in Trash deletes it permanently, after a confirmation. Right-click Trash or
@@ -430,9 +429,11 @@ This builds the latest commit on GitHub, not your local changes. It installs `po
 
 `[ui] decorations` in `config.toml` is `"auto"` (default), `"on"`, or `"off"`. Auto asks for server-side title bar decorations on macOS and Windows. On Linux, auto turns decorations off under tiling window managers such as Hyprland, sway, i3, river, and niri, detected from `XDG_CURRENT_DESKTOP` or their sockets. On desktops like GNOME, KDE, and COSMIC, auto asks for server-side decorations. Posto draws no title bar of its own, so compositors without server-side decorations show no title bar. The window sets its `app_id` to `posto` to match `posto.desktop`.
 
-## Theming
+## Desktop layout and theming
 
-The GUI applies a GPUI Kit theme built from Omarchy's `~/.local/state/omarchy/current/theme/colors.toml` and watches that file for live theme switches. It inherits the full Omarchy/OS semantic color palette—using a three-step surface hierarchy, role-tinted sidebar icons, and contrast-verified label pills, tray badges, and avatars—and elsewhere follows the system light or dark appearance using the kit's default theme and system fonts.
+Use 44px pane headers, 32px single-line navigation and picker rows, and 28px controls. Use 14px body text, 12px metadata and 11px section labels. Keep the reader header, divider and remote image controls inset by 20px. Show the primary action with a filled button and derive shortcut hints from the active keymap.
+
+Posto watches `~/.local/state/omarchy/current/theme/colors.toml` for theme changes and falls back to the system appearance. Built-in sidebar icons are muted until selected. Accounts, labels, classifier trays and status indicators use the theme’s semantic colors. A soft fill marks selected rows. In a multi-selection, a ring around the avatar identifies the current message.
 
 ## Mail rendering
 

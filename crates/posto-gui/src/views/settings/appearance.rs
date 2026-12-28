@@ -123,7 +123,7 @@ impl Render for AppearancePage {
 
         v_flex()
             .w_full()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .child(section_heading("Window decorations", cx))
             .child(
                 h_flex()
@@ -141,7 +141,7 @@ impl Render for AppearancePage {
                     ),
             )
             .child(hint(
-                "Auto keeps the native title bar on macOS, Windows and desktop environments, and turns it off under tiling window managers. Takes effect after a restart.",
+                "Auto hides the title bar under tiling window managers. Restart Posto to apply changes.",
                 cx,
             ))
             .child(section_heading("Columns", cx))
@@ -176,9 +176,9 @@ impl Render for AppearancePage {
             .child(section_heading("Theme", cx))
             .child(hint(
                 if themed {
-                    "Theme: Omarchy palette detected"
+                    "Omarchy palette"
                 } else {
-                    "Theme: system colours"
+                    "System colours"
                 },
                 cx,
             ))

@@ -6216,8 +6216,9 @@ impl Render for Shell {
                 .bg(chrome_bg);
 
             if !sidebar_open {
-                scope_bar = scope_bar.child(crate::views::sidebar::sidebar_open_button(
+                scope_bar = scope_bar.child(crate::views::sidebar::sidebar_toggle(
                     self.state.clone(),
+                    cx,
                 ));
             }
 
@@ -6249,7 +6250,7 @@ impl Render for Shell {
                     .on_click(move |_, _, cx| {
                         state_all.update(cx, |s, cx| s.set_account_scope(None, cx));
                     })
-                    .child(crate::views::text::text("All Accounts")),
+                    .child(crate::views::text::text("All accounts")),
             );
 
             let enabled_id_refs: Vec<&str> =

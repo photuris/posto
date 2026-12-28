@@ -23,7 +23,7 @@ use crate::keymap;
 use crate::state::Folder;
 use crate::views::input::{Ownership, ValueSync, observe_value};
 use crate::views::{
-    HEAD, RADIUS_SM, TRAY_GAP, account_color, categorical_color, pill_colors, role_color, text,
+    HEAD, RADIUS_SM, ROW, TRAY_GAP, account_color, categorical_color, pill_colors, text,
 };
 
 /// OpenType tabular-numerals font feature (`tnum = 1`) for aligned badge counts.
@@ -35,14 +35,14 @@ fn tabular_nums() -> FontFeatures {
 }
 
 /// Maps a mailbox role to its Lucide [`IconName`].
-fn role_icon(role: Option<&str>) -> IconName {
+pub(super) fn role_icon(role: &str) -> IconName {
     match role {
-        Some("inbox") => IconName::Inbox,
-        Some("drafts") => IconName::SquarePen,
-        Some("sent") => IconName::Send,
-        Some("archive") => IconName::Archive,
-        Some("junk") => IconName::Ban,
-        Some("trash") => IconName::Trash,
+        "inbox" => IconName::Inbox,
+        "drafts" => IconName::SquarePen,
+        "sent" => IconName::Send,
+        "archive" => IconName::Archive,
+        "junk" => IconName::Ban,
+        "trash" => IconName::Trash,
         _ => IconName::Folder,
     }
 }
@@ -63,15 +63,21 @@ fn eyebrow(roles: &[bool], at: usize) -> Option<&'static str> {
     }
 }
 
-/// Button that restores a collapsed sidebar, placed at the top-left of the
-/// main pane.
-pub fn sidebar_open_button(state: Entity<AppState>) -> impl IntoElement {
-    Button::new("show-sidebar")
+pub(crate) fn sidebar_toggle(state: Entity<AppState>, cx: &App) -> Button {
+    let s = state.read(cx);
+    let (id, icon, label) = if s.sidebar_open {
+        ("hide-sidebar", IconName::PanelLeftClose, "Hide sidebar")
+    } else {
+        ("show-sidebar", IconName::PanelLeftOpen, "Show sidebar")
+    };
+    let tip = keymap::action_tip(&s.keymap, Action::ToggleSidebar, label);
+
+    Button::new(id)
         .ghost()
         .small()
-        .icon(Icon::new(IconName::PanelLeftOpen).size_4())
-        .accessibility_label("Show sidebar (Ctrl+B)")
-        .tooltip("Show sidebar (Ctrl+B)")
+        .icon(Icon::new(icon).size_4())
+        .accessibility_label(tip.clone())
+        .tooltip(tip)
         .on_click(move |_, _, cx| {
             state.update(cx, |s, cx| s.toggle_sidebar(cx));
         })
@@ -81,7 +87,7 @@ pub fn sidebar_open_button(state: Entity<AppState>) -> impl IntoElement {
 fn render_eyebrow(title: &'static str, cx: &App) -> impl IntoElement {
     div()
         .pt(px(12.0))
-        .px(px(10.0))
+        .px(px(8.0))
         .pb(px(4.0))
         .text_size(px(11.0))
         .font_medium()
@@ -89,22 +95,11 @@ fn render_eyebrow(title: &'static str, cx: &App) -> impl IntoElement {
         .child(text::text(title.to_uppercase()))
 }
 
-/// Semantic tint for a sidebar navigation icon.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum SidebarIconTint {
-    /// High-signal primary tint (`Triage`).
-    Primary,
-    /// Attention warning tint (`Unsure`).
-    Warning,
-    /// Mailbox role semantic tint (`inbox`, `drafts`, `sent`, `archive`, `junk`, `trash`).
-    Role(String),
-}
-
 /// Leading visual marker for a sidebar navigation row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RowMarker {
-    /// Semantic role or focus icon tinted from the active theme palette.
-    Icon(IconName, SidebarIconTint),
+    /// Built-in mailbox or focus view.
+    Icon(IconName),
     /// Custom label color dot tinted by label name via [`categorical_color`].
     LabelDot(String),
     /// Expanded account sub-row dot tinted by `account_id` via [`account_color`].
@@ -115,21 +110,9 @@ enum RowMarker {
 /// a semantic role icon, while role-less custom labels get a colored dot.
 fn row_marker(role: Option<&str>, name: &str) -> RowMarker {
     if let Some(role) = role {
-        RowMarker::Icon(
-            role_icon(Some(role)),
-            SidebarIconTint::Role(role.to_string()),
-        )
+        RowMarker::Icon(role_icon(role))
     } else {
         RowMarker::LabelDot(name.to_string())
-    }
-}
-
-/// Resolves the icon color for a sidebar navigation row from the active theme.
-fn row_icon_color(tint: &SidebarIconTint, theme: &gpui_kit::component::Theme) -> gpui_kit::Hsla {
-    match tint {
-        SidebarIconTint::Primary => theme.primary,
-        SidebarIconTint::Warning => theme.warning,
-        SidebarIconTint::Role(role) => role_color(Some(role.as_str()), theme),
     }
 }
 
@@ -201,9 +184,13 @@ fn render_row(
         theme.sidebar
     };
     let leading = match &spec.marker {
-        RowMarker::Icon(icon, tint) => Icon::new(*icon)
+        RowMarker::Icon(icon) => Icon::new(*icon)
             .size_4()
-            .text_color(row_icon_color(tint, theme))
+            .text_color(if selected {
+                theme.primary
+            } else {
+                theme.muted_foreground
+            })
             .into_any_element(),
         RowMarker::LabelDot(name) => div()
             .flex_none()
@@ -230,29 +217,18 @@ fn render_row(
     h_flex()
         .id(id)
         .test_support()
-        .relative()
+        .flex_none()
+        .h(px(ROW))
         .w_full()
         .items_center()
         .gap(px(8.0))
-        .py(px(6.0))
+        .font_medium()
         .pr(px(8.0))
-        .pl(px(if spec.member { 30.0 } else { 10.0 }))
+        .pl(px(if spec.member { 32.0 } else { 8.0 }))
         .rounded(px(RADIUS_SM))
         .cursor_pointer()
         .when(selected, |this| {
-            this.bg(theme.list_active)
-                .font_semibold()
-                .text_color(theme.foreground)
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(0.0))
-                        .top(px(5.0))
-                        .bottom(px(5.0))
-                        .w(px(3.0))
-                        .rounded_r(px(2.0))
-                        .bg(theme.primary),
-                )
+            this.bg(theme.list_active).text_color(theme.foreground)
         })
         .when(!selected, |this| {
             this.hover(|style| style.bg(theme.list_hover))
@@ -300,42 +276,23 @@ fn render_row(
             let count_text = spec.unread.to_string();
 
             match spec.badge_tier {
-                BadgeTier::Primary => {
-                    let pill = pill_colors(theme.primary, row_surface);
+                BadgeTier::Primary | BadgeTier::Warning => {
+                    let color = if matches!(spec.badge_tier, BadgeTier::Warning) {
+                        theme.warning
+                    } else {
+                        theme.primary
+                    };
+                    let pill = pill_colors(color, row_surface);
 
                     this.child(
                         div()
                             .flex_none()
                             .min_w(px(20.0))
                             .px(px(6.0))
-                            .py(px(1.0))
-                            .rounded(px(9.0))
+                            .rounded_full()
                             .bg(pill.bg)
-                            .border_1()
-                            .border_color(pill.border)
                             .text_color(pill.fg)
-                            .text_size(px(11.0))
-                            .font_semibold()
-                            .font_features(tabular_nums())
-                            .text_center()
-                            .child(text::text(count_text)),
-                    )
-                }
-                BadgeTier::Warning => {
-                    let pill = pill_colors(theme.warning, row_surface);
-
-                    this.child(
-                        div()
-                            .flex_none()
-                            .min_w(px(20.0))
-                            .px(px(6.0))
-                            .py(px(1.0))
-                            .rounded(px(9.0))
-                            .bg(pill.bg)
-                            .border_1()
-                            .border_color(pill.border)
-                            .text_color(pill.fg)
-                            .text_size(px(11.0))
+                            .text_size(px(12.0))
                             .font_semibold()
                             .font_features(tabular_nums())
                             .text_center()
@@ -347,7 +304,7 @@ fn render_row(
                         .flex_none()
                         .px(px(4.0))
                         .text_color(theme.muted_foreground)
-                        .text_size(px(11.0))
+                        .text_size(px(12.0))
                         .font_normal()
                         .font_features(tabular_nums())
                         .text_right()
@@ -592,7 +549,7 @@ impl SidebarView {
         items.push(CachedSidebarItem::Eyebrow("Focus"));
         items.push(CachedSidebarItem::Row(RowSpec {
             key: "triage".into(),
-            marker: RowMarker::Icon(IconName::SquareCheck, SidebarIconTint::Primary),
+            marker: RowMarker::Icon(IconName::SquareCheck),
             name: "Triage".into(),
             unread: s.triage as i64,
             badge_tier: BadgeTier::Primary,
@@ -607,7 +564,7 @@ impl SidebarView {
         if classifying || unsure_count > 0 {
             items.push(CachedSidebarItem::Row(RowSpec {
                 key: "unsure".into(),
-                marker: RowMarker::Icon(IconName::Flag, SidebarIconTint::Warning),
+                marker: RowMarker::Icon(IconName::Flag),
                 name: "Unsure".into(),
                 unread: unsure_count as i64,
                 badge_tier: BadgeTier::Warning,
@@ -773,20 +730,7 @@ impl Render for SidebarView {
             .pr(px(TRAY_GAP))
             .gap(px(4.0))
             .items_center()
-            .child(
-                Button::new("hide-sidebar")
-                    .ghost()
-                    .small()
-                    .icon(Icon::new(IconName::PanelLeftClose).size_4())
-                    .accessibility_label("Hide sidebar (Ctrl+B)")
-                    .tooltip("Hide sidebar (Ctrl+B)")
-                    .on_click({
-                        let state = state.clone();
-                        move |_, _, cx| {
-                            state.update(cx, |s, cx| s.toggle_sidebar(cx));
-                        }
-                    }),
-            )
+            .child(sidebar_toggle(state.clone(), cx))
             .child(
                 div()
                     .flex_1()
@@ -839,7 +783,7 @@ impl Render for SidebarView {
                                         .py(px(1.0))
                                         .rounded_full()
                                         .bg(cx.theme().primary_foreground.opacity(0.16))
-                                        .text_size(px(11.0))
+                                        .text_size(px(12.0))
                                         .text_color(cx.theme().primary_foreground.opacity(0.9))
                                         .child(text::text(chord)),
                                 )
@@ -923,40 +867,15 @@ mod tests {
         assert_eq!(eyebrow(&[], 0), None);
     }
 
-    #[gpui_kit::test]
-    fn row_icon_color_uses_semantic_theme_hues(cx: &mut gpui_kit::TestAppContext) {
-        cx.update(gpui_kit::init);
-        cx.update(|cx| {
-            let theme = cx.theme();
-
-            assert_eq!(
-                row_icon_color(&SidebarIconTint::Primary, theme),
-                theme.primary
-            );
-            assert_eq!(
-                row_icon_color(&SidebarIconTint::Warning, theme),
-                theme.warning
-            );
-            assert_eq!(
-                row_icon_color(&SidebarIconTint::Role("inbox".into()), theme),
-                theme.blue
-            );
-            assert_eq!(
-                row_icon_color(&SidebarIconTint::Role("trash".into()), theme),
-                theme.danger
-            );
-        });
-    }
-
     #[test]
     fn sidebar_uses_label_dot_for_custom_labels_and_semantic_icon_for_roles() {
         assert_eq!(
             row_marker(Some("inbox"), "Inbox"),
-            RowMarker::Icon(IconName::Inbox, SidebarIconTint::Role("inbox".to_string()))
+            RowMarker::Icon(IconName::Inbox)
         );
         assert_eq!(
             row_marker(Some("trash"), "Trash"),
-            RowMarker::Icon(IconName::Trash, SidebarIconTint::Role("trash".to_string()))
+            RowMarker::Icon(IconName::Trash)
         );
         assert_eq!(
             row_marker(None, "Receipts"),
