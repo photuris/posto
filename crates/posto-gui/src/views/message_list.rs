@@ -34,8 +34,8 @@ use crate::selection::{Click, Selection};
 use crate::state::{Folder, row_key};
 use crate::theme::{ensure_contrast_on, list_sheet_surface, mix_hsla, reader_sheet_surface};
 use crate::views::{
-    CONTROL, RADIUS_MD, RADIUS_SM, SHEET_RADIUS, SHEET_TOGGLE_INSET, account_color, avatar_colors,
-    categorical_color, sheet_border_color, sidebar, soft_chip_colors, text, tray_color,
+    CONTROL, RADIUS_MD, RADIUS_SM, SHEET_RADIUS, account_color, avatar_colors, categorical_color,
+    sheet_border_color, sheet_toggle_inset, sidebar, soft_chip_colors, text, tray_color,
 };
 
 /// Stepped-down subject ink for read rows, clamped to at least 4.5:1 WCAG AA
@@ -1148,7 +1148,7 @@ impl MessageListView {
 }
 
 impl Render for MessageListView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let today = chrono::Local::now().date_naive();
         let (
             list_rev,
@@ -1202,6 +1202,7 @@ impl Render for MessageListView {
         let track_bg = theme.sidebar;
         let active_border = sheet_border_color(theme);
 
+        let inset = sheet_toggle_inset(window);
         let head = h_flex()
             .id("list-head")
             .test_support()
@@ -1209,16 +1210,12 @@ impl Render for MessageListView {
             .h(px(64.0))
             .items_start()
             .pr(px(12.0))
-            .pl(px(if show_local_toggle {
-                SHEET_TOGGLE_INSET
-            } else {
-                12.0
-            }))
+            .pl(if show_local_toggle { inset } else { px(12.0) })
             .gap(px(8.0))
             .when(show_local_toggle, |this| {
                 this.child(
                     div()
-                        .mt(px(SHEET_TOGGLE_INSET))
+                        .mt(inset)
                         .child(sidebar::sidebar_toggle(self.state.clone(), cx)),
                 )
             })

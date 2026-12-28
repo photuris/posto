@@ -21,7 +21,7 @@ use gpui_kit::component::{ActiveTheme as _, Theme as KitTheme};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Hsla, InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _,
-    Styled as _, TestSupportExt as _, Window, div, hsla, px,
+    Pixels, Styled as _, TestSupportExt as _, Window, div, hsla, px,
 };
 
 /// Returns the fixed key bindings owned by modal overlays, popup menus, and
@@ -61,8 +61,6 @@ pub const TRAY_GAP: f32 = 6.0;
 pub const SHEET_INSET: f32 = TRAY_GAP + 1.0;
 /// Equal top and left margins for the sidebar toggle in window coordinates.
 pub const TOGGLE_INSET: f32 = 12.0;
-/// Remaining margin inside the tray and sheet border.
-pub const SHEET_TOGGLE_INSET: f32 = TOGGLE_INSET - SHEET_INSET;
 
 /// Minimum sidebar width in pixels.
 pub const SIDEBAR_MIN_WIDTH: f32 = 180.0;
@@ -102,6 +100,15 @@ pub const MENU_MIN_WIDTH: f32 = 150.0;
 pub const COMPOSER_MAX_WIDTH: f32 = 980.0;
 /// Maximum composer overlay height in pixels.
 pub const COMPOSER_MAX_HEIGHT: f32 = 720.0;
+
+/// GPUI rounds the tray and border separately at fractional display scales.
+fn sheet_inset(window: &Window) -> Pixels {
+    window.pixel_snap(px(TRAY_GAP)) + window.pixel_snap(px(1.0))
+}
+
+fn sheet_toggle_inset(window: &Window) -> Pixels {
+    window.pixel_snap(px(TOGGLE_INSET)) - sheet_inset(window)
+}
 
 /// Computes an accent colour for an avatar or label chip from its 0..360 degree
 /// `hue`.

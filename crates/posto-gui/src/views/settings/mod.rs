@@ -27,8 +27,8 @@ use posto_core::shortcuts::{Action, Keymap};
 use crate::app::AppState;
 use crate::keymap;
 use crate::views::{
-    CONTROL, GAP, HEAD, RADIUS_MD, SETTINGS_MAX_WIDTH, SETTINGS_NAV_WIDTH, SHEET_TOGGLE_INSET,
-    TRAY_GAP, sidebar, text,
+    CONTROL, GAP, HEAD, RADIUS_MD, SETTINGS_MAX_WIDTH, SETTINGS_NAV_WIDTH, TRAY_GAP,
+    sheet_toggle_inset, sidebar, text,
 };
 
 use appearance::AppearancePage;
@@ -509,11 +509,12 @@ impl Render for Settings {
         let compact = inner_width(self.state.read(cx), window) < COMPACT_WIDTH;
         let show_local_toggle = !sidebar_open && enabled_account_count <= 1;
         let top_bar = show_local_toggle.then(|| {
+            let inset = sheet_toggle_inset(window);
             h_flex()
                 .flex_none()
                 .h(px(HEAD + 1.0))
-                .pl(px(SHEET_TOGGLE_INSET))
-                .pt(px(SHEET_TOGGLE_INSET))
+                .pl(inset)
+                .pt(inset)
                 .items_start()
                 .border_b_1()
                 .border_color(cx.theme().border)

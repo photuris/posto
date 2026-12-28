@@ -21,8 +21,8 @@ use crate::keymap;
 use crate::state::Folder;
 use crate::views::input::{Ownership, ValueSync, compact_input, observe_value};
 use crate::views::{
-    CONTROL, HEAD, RADIUS_SM, ROW, SHEET_INSET, SHEET_TOGGLE_INSET, TOGGLE_INSET, account_color,
-    categorical_color, pill_colors, text,
+    CONTROL, HEAD, RADIUS_SM, ROW, TOGGLE_INSET, account_color, categorical_color, pill_colors,
+    sheet_inset, sheet_toggle_inset, text,
 };
 
 /// Maps a mailbox role to its Lucide [`IconName`].
@@ -735,7 +735,7 @@ impl SidebarView {
 }
 
 impl Render for SidebarView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (sidebar_rev, show_settings, compose_chord, enabled_account_ids) = {
             let s = self.state.read(cx);
             let chord = s
@@ -776,7 +776,7 @@ impl Render for SidebarView {
             .flex_none()
             .h(px(HEAD))
             .pl(px(TOGGLE_INSET))
-            .pt(px(SHEET_TOGGLE_INSET))
+            .pt(sheet_toggle_inset(window))
             .pr(px(8.0))
             .gap(px(4.0))
             .items_start()
@@ -882,7 +882,7 @@ impl Render for SidebarView {
             .overflow_hidden()
             .bg(cx.theme().sidebar)
             .text_color(cx.theme().foreground)
-            .pt(px(SHEET_INSET))
+            .pt(sheet_inset(window))
             .child(head)
             .child(compose_cta)
             .child(
