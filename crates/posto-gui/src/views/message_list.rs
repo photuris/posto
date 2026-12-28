@@ -34,8 +34,8 @@ use crate::selection::{Click, Selection};
 use crate::state::{Folder, row_key};
 use crate::theme::{ensure_contrast_on, list_sheet_surface, mix_hsla, reader_sheet_surface};
 use crate::views::{
-    CONTROL, RADIUS_MD, RADIUS_SM, SHEET_RADIUS, account_color, avatar_colors, categorical_color,
-    sheet_border_color, sidebar, soft_chip_colors, text, tray_color,
+    CONTROL, RADIUS_MD, RADIUS_SM, SHEET_RADIUS, SHEET_TOGGLE_INSET, account_color, avatar_colors,
+    categorical_color, sheet_border_color, sidebar, soft_chip_colors, text, tray_color,
 };
 
 /// Stepped-down subject ink for read rows, clamped to at least 4.5:1 WCAG AA
@@ -1209,12 +1209,16 @@ impl Render for MessageListView {
             .h(px(64.0))
             .items_start()
             .pr(px(12.0))
-            .pl(px(if show_local_toggle { 8.0 } else { 12.0 }))
+            .pl(px(if show_local_toggle {
+                SHEET_TOGGLE_INSET
+            } else {
+                12.0
+            }))
             .gap(px(8.0))
             .when(show_local_toggle, |this| {
                 this.child(
                     div()
-                        .mt(px(8.0))
+                        .mt(px(SHEET_TOGGLE_INSET))
                         .child(sidebar::sidebar_toggle(self.state.clone(), cx)),
                 )
             })

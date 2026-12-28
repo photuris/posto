@@ -2526,10 +2526,16 @@ fn sidebar_toggle_stays_at_the_same_point_in_mail_and_settings(cx: &mut TestAppC
                 assert_eq!(toggle.size, size(px(28.0), px(28.0)));
                 assert_eq!(
                     toggle.center(),
-                    Point::new(px(29.0), px(29.0)),
+                    Point::new(px(26.0), px(26.0)),
                     "{id} at {width}, multi={multi}"
                 );
                 assert_eq!(window.try_find("account-scope-bar").is_some(), multi);
+                if multi {
+                    assert_eq!(
+                        window.find("scope-all").bounds().center().y,
+                        toggle.center().y
+                    );
+                }
             })
             .unwrap();
         };
@@ -2590,7 +2596,7 @@ fn account_scope_strip_and_sidebar_disclosure_chevron(cx: &mut TestAppContext) {
                 for id in ["hide-sidebar", "search"] {
                     let bounds = window.find(id).bounds();
                     assert_eq!(bounds.size.height, px(28.0), "{label}: {id}");
-                    assert_eq!(bounds.center().y, px(29.0), "{label}: {id}");
+                    assert_eq!(bounds.center().y, px(26.0), "{label}: {id}");
                 }
                 let compose = window.find("sidebar-compose").bounds();
                 assert_eq!(compose.size.height, px(28.0));

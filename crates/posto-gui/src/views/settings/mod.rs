@@ -27,7 +27,8 @@ use posto_core::shortcuts::{Action, Keymap};
 use crate::app::AppState;
 use crate::keymap;
 use crate::views::{
-    CONTROL, GAP, HEAD, RADIUS_MD, SETTINGS_MAX_WIDTH, SETTINGS_NAV_WIDTH, TRAY_GAP, sidebar, text,
+    CONTROL, GAP, HEAD, RADIUS_MD, SETTINGS_MAX_WIDTH, SETTINGS_NAV_WIDTH, SHEET_TOGGLE_INSET,
+    TRAY_GAP, sidebar, text,
 };
 
 use appearance::AppearancePage;
@@ -511,8 +512,9 @@ impl Render for Settings {
             h_flex()
                 .flex_none()
                 .h(px(HEAD + 1.0))
-                .px(px(8.0))
-                .items_center()
+                .pl(px(SHEET_TOGGLE_INSET))
+                .pt(px(SHEET_TOGGLE_INSET))
+                .items_start()
                 .border_b_1()
                 .border_color(cx.theme().border)
                 .child(sidebar::sidebar_toggle(self.state.clone(), cx))

@@ -6250,15 +6250,15 @@ impl Render for Shell {
                 .flex_none()
                 .w_full()
                 .h(px(crate::views::HEAD + crate::views::SHEET_INSET))
-                .pt(px(crate::views::SHEET_INSET))
+                .pt(px(crate::views::TOGGLE_INSET))
                 .pl(px(if sidebar_open {
                     8.0
                 } else {
-                    crate::views::SHEET_INSET + 8.0
+                    crate::views::TOGGLE_INSET
                 }))
                 .pr(px(8.0))
                 .gap(px(4.0))
-                .items_center()
+                .items_start()
                 .bg(chrome_bg);
 
             if !sidebar_open {

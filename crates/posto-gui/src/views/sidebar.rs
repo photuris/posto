@@ -21,7 +21,8 @@ use crate::keymap;
 use crate::state::Folder;
 use crate::views::input::{Ownership, ValueSync, compact_input, observe_value};
 use crate::views::{
-    CONTROL, HEAD, RADIUS_SM, ROW, SHEET_INSET, account_color, categorical_color, pill_colors, text,
+    CONTROL, HEAD, RADIUS_SM, ROW, SHEET_INSET, SHEET_TOGGLE_INSET, TOGGLE_INSET, account_color,
+    categorical_color, pill_colors, text,
 };
 
 /// Maps a mailbox role to its Lucide [`IconName`].
@@ -774,10 +775,11 @@ impl Render for SidebarView {
             .test_support()
             .flex_none()
             .h(px(HEAD))
-            .pl(px(SHEET_INSET + 8.0))
+            .pl(px(TOGGLE_INSET))
+            .pt(px(SHEET_TOGGLE_INSET))
             .pr(px(8.0))
             .gap(px(4.0))
-            .items_center()
+            .items_start()
             .child(sidebar_toggle(state.clone(), cx))
             .child(
                 div()

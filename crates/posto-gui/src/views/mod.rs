@@ -59,6 +59,10 @@ pub const SHEET_RADIUS: f32 = 10.0;
 pub const TRAY_GAP: f32 = 6.0;
 /// Tray gutter plus the sheet hairline, shared by the sidebar and scope strip.
 pub const SHEET_INSET: f32 = TRAY_GAP + 1.0;
+/// Equal top and left margins for the sidebar toggle in window coordinates.
+pub const TOGGLE_INSET: f32 = 12.0;
+/// Remaining margin inside the tray and sheet border.
+pub const SHEET_TOGGLE_INSET: f32 = TOGGLE_INSET - SHEET_INSET;
 
 /// Minimum sidebar width in pixels.
 pub const SIDEBAR_MIN_WIDTH: f32 = 180.0;
