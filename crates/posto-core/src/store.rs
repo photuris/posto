@@ -87,6 +87,23 @@ macro_rules! unread_sql {
 
 const UNREAD_SQL: &str = unread_sql!();
 
+// Gmail and Proton retain labels when moving mail to Trash or Spam.
+macro_rules! visible_in_label_sql {
+    ($account:literal, $id:literal) => {
+        concat!(
+            "NOT EXISTS (SELECT 1 FROM email_mailboxes em2 \
+             JOIN mailboxes m2 ON m2.account_id = em2.account_id AND m2.id = em2.mailbox_id \
+             WHERE em2.account_id = ",
+            $account,
+            " AND em2.email_id = ",
+            $id,
+            " AND m2.role IN ('trash', 'junk'))"
+        )
+    };
+}
+
+const VISIBLE_IN_LABEL_SQL: &str = visible_in_label_sql!("e.account_id", "e.id");
+
 /// SQL predicate: true when the email `e` has the `$flagged` keyword.
 const FLAGGED_SQL: &str =
     "EXISTS (SELECT 1 FROM json_each(e.keywords_json) WHERE value = '$flagged')";
@@ -824,11 +841,14 @@ const COUNT_EMAIL_SQL: &str = concat!(
     " THEN 1 ELSE 0 END \
      FROM emails e WHERE e.account_id = ?1 AND e.id = ?2), 0), 0) \
      WHERE account_id = ?1 AND id IN (SELECT mailbox_id FROM email_mailboxes \
-     WHERE account_id = ?1 AND email_id = ?2)"
+     WHERE account_id = ?1 AND email_id = ?2) \
+     AND (role IS NOT NULL OR ",
+    visible_in_label_sql!("?1", "?2"),
+    ")"
 );
 
 /// Adds `sign` (1 or -1) for email `id` to the `total` and, when it is unread,
-/// the `unread` of each mailbox it is in, never below 0. Local changes keep the
+/// the `unread` of each mailbox showing it, never below 0. Local changes keep the
 /// stored counts in step this way until the next sync replaces them.
 fn count_email(conn: &Connection, account: &str, id: &str, sign: i64) -> rusqlite::Result<()> {
     conn.prepare_cached(COUNT_EMAIL_SQL)?
@@ -902,11 +922,13 @@ fn list_emails_sql(
     role_filter: bool,
     filter: EmailFilter,
 ) -> String {
-    let filters = filter_clauses(filter);
-    let trash_exclusion = " AND NOT EXISTS (SELECT 1 FROM email_mailboxes em2 \
-         JOIN mailboxes m2 ON m2.account_id = em2.account_id AND m2.id = em2.mailbox_id \
-         WHERE em2.account_id = e.account_id AND em2.email_id = e.id \
-         AND m2.role IN ('trash', 'junk'))";
+    let mut filters = filter_clauses(filter);
+
+    if account_scoped && mailbox_filter == Some(false) {
+        filters.push_str(" AND ");
+        filters.push_str(VISIBLE_IN_LABEL_SQL);
+    }
+
     let role_exists = |param: usize| {
         format!(
             " AND EXISTS (SELECT 1 FROM email_mailboxes emr \
@@ -917,24 +939,21 @@ fn list_emails_sql(
     };
 
     match (account_scoped, mailbox_filter, role_filter) {
-        (true, Some(has_role), true) => {
-            let hide = if has_role { "" } else { trash_exclusion };
+        (true, Some(_), true) => {
             let role = role_exists(3);
 
             format!(
                 "SELECT {EMAIL_COLS} FROM email_mailboxes em \
                  JOIN emails e ON e.account_id = em.account_id AND e.id = em.email_id \
-                 WHERE em.account_id = ?1 AND em.mailbox_id = ?2{hide}{role}{filters} \
+                 WHERE em.account_id = ?1 AND em.mailbox_id = ?2{role}{filters} \
                  ORDER BY e.received_at DESC, e.account_id, e.id LIMIT ?4 OFFSET ?5"
             )
         }
-        (true, Some(has_role), false) => {
-            let hide = if has_role { "" } else { trash_exclusion };
-
+        (true, Some(_), false) => {
             format!(
                 "SELECT {EMAIL_COLS} FROM email_mailboxes em \
                  JOIN emails e ON e.account_id = em.account_id AND e.id = em.email_id \
-                 WHERE em.account_id = ?1 AND em.mailbox_id = ?2{hide}{filters} \
+                 WHERE em.account_id = ?1 AND em.mailbox_id = ?2{filters} \
                  ORDER BY e.received_at DESC, e.account_id, e.id LIMIT ?3 OFFSET ?4"
             )
         }
@@ -948,10 +967,7 @@ fn list_emails_sql(
                      AND em.mailbox_id = ?1) \
                  AND (EXISTS (SELECT 1 FROM mailboxes l \
                          WHERE l.account_id = e.account_id AND l.id = ?1 AND l.role IS NOT NULL) \
-                     OR NOT EXISTS (SELECT 1 FROM email_mailboxes em2 \
-                         JOIN mailboxes m2 ON m2.account_id = em2.account_id AND m2.id = em2.mailbox_id \
-                         WHERE em2.account_id = e.account_id AND em2.email_id = e.id \
-                         AND m2.role IN ('trash', 'junk'))){role}{filters} \
+                     OR {VISIBLE_IN_LABEL_SQL}){role}{filters} \
                  ORDER BY e.received_at DESC, e.account_id, e.id LIMIT ?3 OFFSET ?4"
             )
         }
@@ -963,10 +979,7 @@ fn list_emails_sql(
                      AND em.mailbox_id = ?1) \
                  AND (EXISTS (SELECT 1 FROM mailboxes l \
                          WHERE l.account_id = e.account_id AND l.id = ?1 AND l.role IS NOT NULL) \
-                     OR NOT EXISTS (SELECT 1 FROM email_mailboxes em2 \
-                         JOIN mailboxes m2 ON m2.account_id = em2.account_id AND m2.id = em2.mailbox_id \
-                         WHERE em2.account_id = e.account_id AND em2.email_id = e.id \
-                         AND m2.role IN ('trash', 'junk'))){filters} \
+                     OR {VISIBLE_IN_LABEL_SQL}){filters} \
                  ORDER BY e.received_at DESC, e.account_id, e.id LIMIT ?2 OFFSET ?3"
             )
         }
@@ -3058,11 +3071,11 @@ impl Store {
     pub fn counts(&self, account: &str) -> Result<Vec<(String, i64, i64)>> {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(&format!(
-            "SELECT em.mailbox_id, COUNT(*), \
-             COALESCE(SUM(CASE WHEN {UNREAD_SQL} THEN 1 ELSE 0 END), 0) \
+            "SELECT em.mailbox_id, COUNT(*), COUNT(*) FILTER (WHERE {UNREAD_SQL}) \
              FROM email_mailboxes em JOIN emails e \
                  ON e.account_id = em.account_id AND e.id = em.email_id \
-             WHERE em.account_id = ?1 \
+             LEFT JOIN mailboxes m ON m.account_id = em.account_id AND m.id = em.mailbox_id \
+             WHERE em.account_id = ?1 AND (m.role IS NOT NULL OR {VISIBLE_IN_LABEL_SQL}) \
              GROUP BY em.mailbox_id ORDER BY em.mailbox_id"
         ))?;
         let rows = stmt.query_map([account], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
@@ -3083,14 +3096,13 @@ impl Store {
 
         tx.execute(
             &format!(
-                "UPDATE mailboxes SET \
-                 total = (SELECT COUNT(*) FROM email_mailboxes em \
-                     WHERE em.account_id = mailboxes.account_id \
-                     AND em.mailbox_id = mailboxes.id), \
-                 unread = (SELECT COUNT(*) FROM email_mailboxes em JOIN emails e \
+                "UPDATE mailboxes SET (total, unread) = ( \
+                     SELECT COUNT(*), COUNT(*) FILTER (WHERE {UNREAD_SQL}) \
+                     FROM email_mailboxes em JOIN emails e \
                          ON e.account_id = em.account_id AND e.id = em.email_id \
                      WHERE em.account_id = mailboxes.account_id \
-                     AND em.mailbox_id = mailboxes.id AND {UNREAD_SQL}) \
+                     AND em.mailbox_id = mailboxes.id \
+                     AND (mailboxes.role IS NOT NULL OR {VISIBLE_IN_LABEL_SQL})) \
                  WHERE account_id = ?1"
             ),
             [account],
@@ -3641,6 +3653,32 @@ mod tests {
         assert_eq!(ids("label"), ["kept"]);
         assert_eq!(ids("folder"), ["kept", "trashed"]);
         assert_eq!(ids("trash"), ["trashed"]);
+
+        let counts = |name| {
+            let m = store.mailbox_by_name("a", name).unwrap().unwrap();
+
+            (m.total, m.unread)
+        };
+        store.recount_mailboxes("a").unwrap();
+        assert_eq!(counts("Receipts"), (1, 1));
+        assert_eq!(counts("Work"), (2, 2));
+        assert_eq!(counts("Trash"), (1, 1));
+        assert_eq!(counts("Spam"), (1, 1));
+        assert!(store.counts("a").unwrap().contains(&("label".into(), 1, 1)));
+
+        store
+            .set_mailbox_ids("a", "kept", &["label".into(), "trash".into()])
+            .unwrap();
+        assert_eq!(counts("Receipts"), (0, 0));
+        assert_eq!(counts("Trash"), (2, 2));
+        store.set_keywords("a", "kept", &["$seen".into()]).unwrap();
+        store
+            .set_mailbox_ids("a", "kept", &["label".into()])
+            .unwrap();
+        assert_eq!(counts("Receipts"), (1, 0));
+        store.delete_emails("a", &["trashed".into()]).unwrap();
+        assert_eq!(counts("Receipts"), (1, 0));
+        assert_eq!(counts("Trash"), (0, 0));
     }
 
     #[test]

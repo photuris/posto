@@ -203,9 +203,13 @@ async fn sync_one(
     let current_mailboxes = store.mailboxes(account)?;
     if conn.local_counts() {
         let recount_pending = get_state(store, account, RECOUNT_PENDING)?.is_some();
+        // Older caches included trashed and junk mail in label counts even on a clean delta.
+        let old_label_counts = current_mailboxes.iter().any(|m| m.role.is_none())
+            && get_state(store, account, "visible_label_counts")?.is_none();
         let current_mailbox_ids: HashSet<String> =
             current_mailboxes.iter().map(|m| m.id.clone()).collect();
         if recount_pending
+            || old_label_counts
             || report.initial
             || report.emails_added > 0
             || report.emails_updated > 0
@@ -214,6 +218,9 @@ async fn sync_one(
             || current_mailbox_ids != prior_mailbox_ids
         {
             store.recount_mailboxes(account)?;
+            if old_label_counts {
+                store.set_account_state(account, "visible_label_counts", "1")?;
+            }
             store.set_account_state(account, RECOUNT_PENDING, "")?;
         }
     }

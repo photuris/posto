@@ -432,6 +432,49 @@ async fn two_gmail_accounts_stay_apart() {
 }
 
 #[tokio::test]
+async fn unchanged_gmail_sync_repairs_old_label_counts_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let store = Store::open_memory().unwrap();
+    let conn = connection(&server, "me@gmail.com").await;
+    let messages = [
+        ("m1", json!(["Label_1", "TRASH", "UNREAD"])),
+        ("m2", json!(["Label_1", "TRASH", "UNREAD"])),
+        ("m3", json!(["Label_1", "TRASH"])),
+    ];
+    serve(&server, "me@gmail.com", "500", &messages).await;
+    sync(dir.path(), &["g"], "g", &store, &conn).await.unwrap();
+    let counts = |id| {
+        let m = mailbox(&store, "g", id);
+
+        (m.total, m.unread)
+    };
+    assert_eq!(counts("Label_1"), (0, 0));
+    assert_eq!(counts("TRASH"), (3, 2));
+
+    // Earlier versions counted all three retained labels.
+    let stale = Mailbox {
+        total: 3,
+        unread: 2,
+        ..mailbox(&store, "g", "Label_1")
+    };
+    store
+        .upsert_mailboxes(std::slice::from_ref(&stale))
+        .unwrap();
+    store
+        .set_account_state("g", "visible_label_counts", "")
+        .unwrap();
+    mount(&server, "GET", "/history", 200, json!({"historyId": "500"})).await;
+    sync(dir.path(), &["g"], "g", &store, &conn).await.unwrap();
+    assert_eq!(counts("Label_1"), (0, 0));
+    assert_eq!(counts("TRASH"), (3, 2));
+
+    store.upsert_mailboxes(&[stale]).unwrap();
+    sync(dir.path(), &["g"], "g", &store, &conn).await.unwrap();
+    assert_eq!(counts("Label_1"), (3, 2), "clean sync skips the recount");
+}
+
+#[tokio::test]
 async fn gmail_actions_follow_the_folder_rules() {
     let dir = tempfile::tempdir().unwrap();
     let server = MockServer::start().await;
